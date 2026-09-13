@@ -9,6 +9,6 @@
     "noEmitOnError": true,
     "lib": ["ES2022", "DOM", "DOM.Iterable"]
   },
-  "include": ["runtime/**/*.mts"],
-  "exclude": ["runtime/**/*.test.mts", "runtime/test-fixture.mts", "dist", "node_modules"]
+  "include": ["runtime/**/*.mts", "testing/**/*.mts", "examples/**/*.mts"],
+  "exclude": ["**/*.test.mts", "runtime/test-fixture.mts", "dist", "node_modules"]
 }

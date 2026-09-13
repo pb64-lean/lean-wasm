@@ -2,9 +2,18 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import test from "node:test";
 import { ManifestError, WasmAbiError, WasmCallError } from "./errors.mjs";
-import { LeanWasmRuntime, loadLeanWasm } from "./loader.mjs";
+import { LeanWasmRuntime, loadLeanWasm, loadLeanWasmManifest } from "./loader.mjs";
 import type { EmscriptenModuleOptions } from "./loader.mjs";
 import { echoFixture, emscriptenEchoFixture } from "./test-fixture.mjs";
+
+const fixtureWasm = echoFixture();
+const fixtureGlue = new TextEncoder().encode("export default function fixture() {}");
+const fixtureChecksums = {
+  glue: createHash("sha256").update(fixtureGlue).digest("hex"),
+  wasm: createHash("sha256").update(fixtureWasm).digest("hex"),
+};
+const fetchFixture = (async input =>
+  new Response(String(input).endsWith(".mjs") ? fixtureGlue : fixtureWasm, { status: 200 })) as typeof globalThis.fetch;
 
 const validManifest = () => ({
   schemaVersion: 1,
@@ -16,6 +25,7 @@ const validManifest = () => ({
   wordBits: 32,
   profile: "application",
   files: { glue: "fixture.mjs", wasm: "fixture.wasm", types: "fixture.d.mts" },
+  sha256: fixtureChecksums,
   features: { memoryGrowth: true, threads: false, exceptions: "wasm" },
   capabilities: ["timer"],
   entryModule: "Fixture.Main",
@@ -40,10 +50,16 @@ test("the Emscripten loader exchanges UTF-8 safely across memory growth", async 
     return emscriptenEchoFixture();
   });
   assert.equal(factoryOptions?.noInitialRun, true);
-  const originalBuffer = runtime.memory.buffer;
-  assert.equal(runtime.invokeText("A🦀é\0z"), "A🦀é\0z");
-  assert.notEqual(runtime.memory.buffer, originalBuffer);
-  assert.deepEqual(runtime.invokeBytes(Uint8Array.of(0, 1, 2, 255)), Uint8Array.of(0, 1, 2, 255));
+  const originalMemoryBytes = runtime.memoryByteLength;
+  assert.equal(runtime.invokeText("﻿A🦀é\0z"), "﻿A🦀é\0z");
+  assert.ok(runtime.memoryByteLength > originalMemoryBytes);
+  assert.equal(runtime.sharedMemory, false);
+  assert.deepEqual(runtime.invokeBytes(Uint8Array.of(0, 1, 2, 127)), Uint8Array.of(0, 1, 2, 127));
+  assert.throws(() => runtime.invokeBytes(Uint8Array.of(0xff)), /Lean call input is not valid UTF-8/);
+  assert.throws(() => runtime.invokeBytes(Uint8Array.of(0xc0, 0x80)), /Lean call input is not valid UTF-8/);
+  assert.throws(() => runtime.invokeText("\ud800"), /Lean call input contains an unpaired UTF-16 surrogate/);
+  assert.throws(() => runtime.invokeText("\udc00"), /Lean call input contains an unpaired UTF-16 surrogate/);
+  assert.throws(() => runtime.invokeText("\ud800A"), /Lean call input contains an unpaired UTF-16 surrogate/);
   runtime.dispose();
   assert.throws(() => runtime.invokeText("closed"), /runtime is closed/);
   runtime.dispose();
@@ -96,8 +112,10 @@ test("manifest loading imports generated glue and directs its factory to the dec
   let factoryOptions: EmscriptenModuleOptions | undefined;
   const loaded = await loadLeanWasm(validManifest(), {
     baseUrl: "https://example.test/assets/fixture.manifest.json",
-    importModule: async specifier => {
+    fetch: fetchFixture,
+    importModule: async (specifier, verifiedSource) => {
       imported.push(specifier);
+      assert.deepEqual(verifiedSource, fixtureGlue);
       return {
         default: async (options?: EmscriptenModuleOptions) => {
           factoryOptions = options;
@@ -113,38 +131,167 @@ test("manifest loading imports generated glue and directs its factory to the dec
   loaded.runtime.dispose();
 });
 
-test("a declared checksum is verified before the Wasm bytes reach the factory", async () => {
-  const bytes = echoFixture();
-  const checksum = createHash("sha256").update(bytes).digest("hex");
-  let received: BufferSource | undefined;
-  const fetchImpl = (async () => new Response(bytes, { status: 200 })) as typeof globalThis.fetch;
-  const loaded = await loadLeanWasm({ ...validManifest(), sha256: { wasm: checksum } }, {
-    baseUrl: "https://example.test/fixture.manifest.json",
-    fetch: fetchImpl,
-    importModule: async () => ({
-      default: async (options?: EmscriptenModuleOptions) => {
-        received = options?.wasmBinary;
-        return emscriptenEchoFixture(options?.wasmBinary ?? bytes);
-      },
-    }),
+test("relative artifacts resolve beside the final redirected manifest URL", async () => {
+  const redirectedManifest = new Response(JSON.stringify(validManifest()), { status: 200 });
+  Object.defineProperty(redirectedManifest, "url", {
+    value: "https://cdn.example.test/releases/v1/fixture.manifest.json",
   });
+  const fetched: string[] = [];
+  const fetchRedirect = (async input => {
+    const url = String(input);
+    fetched.push(url);
+    if (url === "https://app.example.test/latest/fixture.manifest.json") return redirectedManifest;
+    return fetchFixture(input);
+  }) as typeof globalThis.fetch;
+  const loaded = await loadLeanWasm("https://app.example.test/latest/fixture.manifest.json", {
+    fetch: fetchRedirect,
+    importModule: async (specifier, verifiedSource) => {
+      assert.equal(specifier, "https://cdn.example.test/releases/v1/fixture.mjs");
+      assert.deepEqual(verifiedSource, fixtureGlue);
+      return { default: async () => emscriptenEchoFixture() };
+    },
+  });
+  assert.deepEqual(fetched, [
+    "https://app.example.test/latest/fixture.manifest.json",
+    "https://cdn.example.test/releases/v1/fixture.mjs",
+    "https://cdn.example.test/releases/v1/fixture.wasm",
+  ]);
+  loaded.runtime.dispose();
+});
+
+test("a validated manifest can be shared with a worker using its final response base", async () => {
+  const redirectedManifest = new Response(JSON.stringify(validManifest()), { status: 200 });
+  Object.defineProperty(redirectedManifest, "url", {
+    value: "https://cdn.example.test/releases/v2/fixture.manifest.json",
+  });
+  const controller = new AbortController();
+  let observedSignal: AbortSignal | null | undefined;
+  const fetched = (async (_input, init) => {
+    observedSignal = init?.signal;
+    return redirectedManifest;
+  }) as typeof globalThis.fetch;
+  const loaded = await loadLeanWasmManifest("https://app.example.test/current/fixture.manifest.json", {
+    expected: { profile: "application", threads: false },
+    fetch: fetched,
+    signal: controller.signal,
+  });
+  assert.equal(observedSignal, controller.signal);
+  assert.equal(loaded.baseUrl?.href, "https://cdn.example.test/releases/v2/fixture.manifest.json");
+  assert.equal(loaded.manifest.id, "fixture");
+  assert.ok(Object.isFrozen(loaded.manifest));
+
+  const aborted = new AbortController();
+  const reason = new Error("deployment was cancelled");
+  aborted.abort(reason);
+  await assert.rejects(
+    () => loadLeanWasmManifest(new Response(JSON.stringify(validManifest())), { signal: aborted.signal }),
+    error => error === reason,
+  );
+});
+
+test("fetched manifests reject nested and escaped duplicate keys and ill-formed Unicode", async () => {
+  const encoded = JSON.stringify(validManifest());
+  const nestedDuplicate = encoded.replace(
+    '"glue":"fixture.mjs"',
+    '"glue":"fixture.mjs","glue":"shadow.mjs"',
+  );
+  await assert.rejects(
+    () => loadLeanWasmManifest(new Response(nestedDuplicate)),
+    error => error instanceof ManifestError && /duplicate object key/.test(error.message),
+  );
+
+  const escapedDuplicate = encoded.replace(
+    '"schemaVersion":1',
+    '"schemaVersion":1,"schema\\u0056ersion":1',
+  );
+  await assert.rejects(
+    () => loadLeanWasmManifest(new Response(escapedDuplicate)),
+    error => error instanceof ManifestError && /duplicate object key/.test(error.message),
+  );
+
+  const unpairedSurrogate = encoded.replace(
+    '"leanVersion":"4.31.0"',
+    '"leanVersion":"\\ud800"',
+  );
+  await assert.rejects(
+    () => loadLeanWasmManifest(new Response(unpairedSurrogate)),
+    error => error instanceof ManifestError && /unpaired UTF-16 surrogate/.test(error.message),
+  );
+
+  const pairedSurrogate = encoded.replace(
+    '"leanVersion":"4.31.0"',
+    '"leanVersion":"4.31.0 \\ud83d\\ude80"',
+  );
+  const unicodeManifest = await loadLeanWasmManifest(new Response(pairedSurrogate));
+  assert.equal(unicodeManifest.manifest.leanVersion, "4.31.0 🚀");
+});
+
+test("a declared checksum is verified before the Wasm bytes reach the factory", async () => {
+  let received: BufferSource | undefined;
+  let importedSource: Uint8Array | undefined;
+  const loaded = await loadLeanWasm(validManifest(), {
+    baseUrl: "https://example.test/fixture.manifest.json",
+    fetch: fetchFixture,
+    importModule: async (_specifier, verifiedSource) => {
+      importedSource = verifiedSource;
+      return {
+        default: async (options?: EmscriptenModuleOptions) => {
+          received = options?.wasmBinary;
+          return emscriptenEchoFixture(options?.wasmBinary ?? fixtureWasm);
+        },
+      };
+    },
+  });
+  assert.deepEqual(importedSource, fixtureGlue);
   assert.ok(received instanceof ArrayBuffer);
   assert.equal(loaded.runtime.invokeText("verified"), "verified");
   loaded.runtime.dispose();
 
-  await assert.rejects(() => loadLeanWasm({ ...validManifest(), sha256: { wasm: "0".repeat(64) } }, {
+  await assert.rejects(() => loadLeanWasm({ ...validManifest(), sha256: { ...fixtureChecksums, wasm: "0".repeat(64) } }, {
     baseUrl: "https://example.test/fixture.manifest.json",
-    fetch: fetchImpl,
+    fetch: fetchFixture,
     importModule: async () => ({ default: async () => emscriptenEchoFixture() }),
   }), /SHA-256 mismatch/);
+});
+
+test("manifest, glue, and Wasm downloads are bounded before deployment", async () => {
+  const manifestJson = JSON.stringify(validManifest());
+  await assert.rejects(() => loadLeanWasm(new Response(manifestJson, { status: 200 }), {
+    baseUrl: "https://example.test/fixture.manifest.json",
+    maxManifestBytes: new TextEncoder().encode(manifestJson).byteLength - 1,
+    fetch: fetchFixture,
+  }), /deployment manifest exceeds/);
+
+  await assert.rejects(() => loadLeanWasm(validManifest(), {
+    baseUrl: "https://example.test/fixture.manifest.json",
+    maxGlueBytes: fixtureGlue.byteLength - 1,
+    fetch: fetchFixture,
+    importModule: async () => { throw new Error("oversized glue must not be imported"); },
+  }), /Emscripten glue exceeds/);
+
+  await assert.rejects(() => loadLeanWasm(validManifest(), {
+    baseUrl: "https://example.test/fixture.manifest.json",
+    maxWasmBytes: fixtureWasm.byteLength - 1,
+    fetch: fetchFixture,
+    importModule: async () => { throw new Error("oversized Wasm must not import glue"); },
+  }), /WebAssembly module exceeds/);
 });
 
 test("manifest loading requires bases and a default Emscripten factory", async () => {
   await assert.rejects(() => loadLeanWasm(validManifest(), { importModule: async () => ({}) }), ManifestError);
   await assert.rejects(() => loadLeanWasm(validManifest(), {
     baseUrl: "https://example.test/fixture.manifest.json",
+    fetch: fetchFixture,
     importModule: async () => ({}),
   }), /default module factory/);
+  await assert.rejects(() => loadLeanWasm({
+    ...validManifest(),
+    exports: [...validManifest().exports, "_missing_declared_export"],
+  }, {
+    baseUrl: "https://example.test/fixture.manifest.json",
+    fetch: fetchFixture,
+    importModule: async () => ({ default: async () => emscriptenEchoFixture() }),
+  }), /does not provide declared export _missing_declared_export/);
 });
 
 test("the AOT loader fails closed for dynamic and development manifests", async () => {
@@ -156,4 +303,12 @@ test("the AOT loader fails closed for dynamic and development manifests", async 
     baseUrl: "https://example.test/fixture.manifest.json",
     importModule: async () => { throw new Error("must not import glue"); },
   }), /does not support the development deployment profile/);
+
+  await assert.rejects(() => loadLeanWasm({
+    ...validManifest(),
+    features: { ...validManifest().features, threads: true },
+  }, {
+    baseUrl: "https://example.test/fixture.manifest.json",
+    importModule: async () => { throw new Error("must not import glue"); },
+  }), /does not support shared-memory threaded applications/);
 });

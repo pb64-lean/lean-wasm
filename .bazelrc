@@ -1,0 +1,7 @@
+try-import %workspace%/.bazelrc.user
+try-import %workspace%/.bazelrc.local
+
+common --enable_bzlmod
+common --lockfile_mode=error
+build --experimental_retain_test_configuration_across_testonly
+test --test_output=errors

@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="dark">
+    <title>Lean/Wasm runtime lab</title>
+    <link rel="stylesheet" href="./styles.css">
+    <script type="module" src="./client.mjs"></script>
+  </head>
+  <body>
+    <header class="site-header">
+      <a class="brand" href="#top" aria-label="Lean Wasm runtime lab home">
+        <span class="brand-mark" aria-hidden="true">λ</span>
+        <span>lean-wasm</span>
+      </a>
+      <span class="build-tag">AOT · wasm32</span>
+    </header>
+
+    <main id="top">
+      <section class="hero" aria-labelledby="hero-title">
+        <p class="eyebrow">Lean 4 in the browser</p>
+        <h1 id="hero-title">Native Lean semantics,<br><span>compiled to WebAssembly.</span></h1>
+        <p class="lede">This page loads an application statically linked with Lean's runtime and <code>Std</code>. Every counter transition and rendered summary below is computed by Lean in this tab.</p>
+        <div class="runtime-state">
+          <span id="runtime-indicator" class="indicator" aria-hidden="true"></span>
+          <span id="runtime-status" role="status" aria-live="polite">Loading Lean runtime…</span>
+        </div>
+      </section>
+
+      <section id="application" class="workspace" aria-label="Interactive Lean application" aria-busy="true">
+        <article class="counter-card">
+          <div class="card-heading">
+            <div>
+              <p class="eyebrow">Application state</p>
+              <h2>Exact integer counter</h2>
+            </div>
+            <button id="reset" class="secondary" type="button" disabled>Reset</button>
+          </div>
+
+          <output id="count" class="count" aria-label="Current count">—</output>
+          <p id="summary" class="summary">Waiting for Lean…</p>
+
+          <div class="controls" aria-label="Counter controls">
+            <button id="decrement" class="action" type="button" disabled>
+              <span aria-hidden="true">−</span><span>Decrease</span>
+            </button>
+            <button id="increment" class="action primary" type="button" disabled>
+              <span aria-hidden="true">+</span><span>Increase</span>
+            </button>
+          </div>
+
+          <label class="step-control" for="step">
+            <span>Step size</span>
+            <input id="step" type="number" inputmode="numeric" min="1" max="1000" disabled>
+          </label>
+          <p id="application-error" class="error" role="alert" hidden></p>
+        </article>
+
+        <aside class="inspection" aria-labelledby="inspection-title">
+          <div class="card-heading">
+            <div>
+              <p class="eyebrow">Loaded artifact</p>
+              <h2 id="inspection-title">Runtime inspection</h2>
+            </div>
+          </div>
+          <dl>
+            <div><dt>Lean</dt><dd id="lean-version">—</dd></div>
+            <div><dt>Target</dt><dd id="target">—</dd></div>
+            <div><dt>Memory</dt><dd id="memory">—</dd></div>
+            <div><dt>Threads</dt><dd id="threads">—</dd></div>
+            <div><dt>Conformance</dt><dd id="conformance">—</dd></div>
+            <div><dt>Host bridge</dt><dd id="host-bridge">—</dd></div>
+            <div><dt>Modules</dt><dd id="modules">—</dd></div>
+            <div><dt>Revision</dt><dd id="revision">—</dd></div>
+          </dl>
+          <div class="trace">
+            <h3>Transition trace</h3>
+            <ol id="trace" aria-live="polite"><li>Waiting for runtime</li></ol>
+          </div>
+        </aside>
+      </section>
+    </main>
+
+    <footer>
+      <p>The browser receives generated JavaScript glue and WebAssembly. It does not receive Lean source, <code>.olean</code>, or <code>.ir</code> files.</p>
+    </footer>
+  </body>
+</html>

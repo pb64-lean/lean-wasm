@@ -1,0 +1,130 @@
+load("@aspect_rules_js//js:defs.bzl", "js_binary")
+load("@aspect_rules_ts//ts:defs.bzl", "ts_project")
+load("@bazel_lib//lib:copy_to_directory.bzl", "copy_to_directory")
+load("@rules_lean//lean:defs.bzl", "lean_library", "lean_test")
+load("//bazel/lean_wasm:defs.bzl", "lean_wasm_binary")
+load("//bazel/lean_wasm:testing.bzl", "browser_test")
+
+package(default_visibility = ["//visibility:public"])
+
+lean_library(
+    name = "counter_lean",
+    srcs = ["Counter.lean"],
+    strip_module_prefix = "examples/counter",
+    deps = [
+        "//lean/LeanWasm:Conformance",
+        "//lean/LeanWasm:Core",
+    ],
+)
+
+lean_test(
+    name = "counter_test",
+    size = "small",
+    srcs = ["CounterTest.lean"],
+    strip_module_prefix = "examples/counter",
+    deps = [":counter_lean"],
+)
+
+lean_wasm_binary(
+    name = "counter_wasm",
+    bundle_id = "lean-wasm.counter",
+    dispatch_function = "lean_wasm_counter_dispatch",
+    entry_module = "Counter",
+    lean = ":counter_lean",
+    capabilities = [
+        "dom",
+        "monotonic-clock",
+    ],
+    uses_lean_api = True,
+)
+
+ts_project(
+    name = "client_ts",
+    srcs = ["client.mts"],
+    declaration = True,
+    extends = "//:tsconfig",
+    transpiler = "tsc",
+    tsconfig = {},
+    deps = ["//runtime"],
+)
+
+ts_project(
+    name = "worker_ts",
+    srcs = ["worker.mts"],
+    declaration = True,
+    extends = "//:tsconfig",
+    transpiler = "tsc",
+    tsconfig = {},
+    deps = ["//runtime"],
+)
+
+ts_project(
+    name = "serve_ts",
+    srcs = ["serve.mts"],
+    declaration = True,
+    extends = "//:tsconfig",
+    transpiler = "tsc",
+    tsconfig = {},
+    deps = [
+        "//:node_modules/@types/node",
+        "//testing:static_server",
+    ],
+)
+
+ts_project(
+    name = "browser_test_ts",
+    testonly = True,
+    srcs = ["browser.test.mts"],
+    declaration = True,
+    extends = "//:tsconfig",
+    transpiler = "tsc",
+    tsconfig = {},
+    deps = [
+        "//:node_modules/@types/node",
+        "//testing:browser",
+        "//testing:static_server",
+    ],
+)
+
+copy_to_directory(
+    name = "site",
+    srcs = [
+        "index.html",
+        "styles.css",
+        ":client_ts",
+        ":worker_ts",
+        ":counter_wasm",
+        "//runtime",
+    ],
+    include_srcs_patterns = [
+        "examples/counter/*.css",
+        "examples/counter/*.html",
+        "examples/counter/*.json",
+        "examples/counter/*.mjs",
+        "examples/counter/*.wasm",
+        "runtime/*.mjs",
+    ],
+    root_paths = [],
+)
+
+js_binary(
+    name = "serve",
+    data = [
+        ":serve_ts",
+        ":site",
+        "//testing:static_server",
+    ],
+    entry_point = "serve.mjs",
+)
+
+browser_test(
+    name = "browser_test",
+    size = "medium",
+    src = "browser.test.mjs",
+    data = [
+        ":browser_test_ts",
+        ":site",
+        "//testing:browser",
+        "//testing:static_server",
+    ],
+)

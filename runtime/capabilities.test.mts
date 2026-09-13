@@ -33,6 +33,84 @@ test("timer and fetch capabilities propagate cancellation", async () => {
   await assert.rejects(fetching, error => error === reason);
 });
 
+test("fetch stops reading and cancels a streamed body at its byte limit", async () => {
+  let cancelled = false;
+  let pulls = 0;
+  const stream = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      pulls += 1;
+      controller.enqueue(pulls === 1 ? Uint8Array.of(1, 2, 3) : Uint8Array.of(4, 5, 6));
+    },
+    cancel() { cancelled = true; },
+  }, { highWaterMark: 0 });
+  const fetchImpl = (async () => new Response(stream)) as typeof globalThis.fetch;
+  await assert.rejects(
+    () => createFetchCapability(fetchImpl, 5).request({ url: "https://example.test/large" }),
+    (error: unknown) => error instanceof CapabilityError && error.code === "limit",
+  );
+  assert.equal(cancelled, true);
+  assert.equal(pulls, 2);
+});
+
+test("fetch cancellation actively releases a stalled response-body reader", async () => {
+  let started!: () => void;
+  const reading = new Promise<void>(resolve => { started = resolve; });
+  let cancelled = false;
+  const stream = new ReadableStream<Uint8Array>({
+    pull() { started(); },
+    cancel() { cancelled = true; },
+  }, { highWaterMark: 0 });
+  const fetchImpl = (async () => new Response(stream)) as typeof globalThis.fetch;
+  const controller = new AbortController();
+  const reason = new Error("response read cancelled");
+  const request = createFetchCapability(fetchImpl).request(
+    { url: "https://example.test/stalled" },
+    { signal: controller.signal },
+  );
+  await reading;
+  controller.abort(reason);
+  await assert.rejects(request, error => error === reason);
+  assert.equal(cancelled, true);
+
+  const completedController = new AbortController();
+  const completedReason = new Error("cancelled as fetch completed");
+  const completedFetch = (async () => {
+    completedController.abort(completedReason);
+    return new Response(null);
+  }) as typeof globalThis.fetch;
+  await assert.rejects(
+    createFetchCapability(completedFetch).request(
+      { url: "https://example.test/empty" },
+      { signal: completedController.signal },
+    ),
+    error => error === completedReason,
+  );
+});
+
+test("fetch omits empty GET and HEAD bodies and rejects nonempty ones", async () => {
+  const calls: RequestInit[] = [];
+  const fetchImpl = (async (_input: string | URL | Request, init?: RequestInit) => {
+    calls.push(init ?? {});
+    return new Response(Uint8Array.of(1), { status: 200 });
+  }) as typeof globalThis.fetch;
+  const capability = createFetchCapability(fetchImpl);
+  await capability.request({ url: "https://example.test/get", method: "GET", body: new Uint8Array() });
+  await capability.request({ url: "https://example.test/head", method: "HEAD", body: new Uint8Array() });
+  assert.equal(calls[0]?.body, undefined);
+  assert.equal(calls[1]?.body, undefined);
+  await assert.rejects(
+    () => capability.request({ url: "https://example.test/get", method: "GET", body: Uint8Array.of(1) }),
+    (error: unknown) => error instanceof CapabilityError && error.code === "invalid-input",
+  );
+  for (const method of ["CONNECT", "trace", "TrAcK", "bad method"]) {
+    await assert.rejects(
+      () => capability.request({ url: "https://example.test/forbidden", method }),
+      (error: unknown) => error instanceof CapabilityError && error.code === "invalid-input",
+    );
+  }
+  assert.equal(calls.length, 2);
+});
+
 test("monotonic clock and secure random adapters enforce their contracts", () => {
   const readings = [1.5, 1.25, 2];
   const clock = createMonotonicClockCapability({ now: () => readings.shift()! });
@@ -87,13 +165,18 @@ test("DOM resources use generation-tagged handles and scope event listeners", as
     removed = 0;
     readonly attributes = new Map<string, string>();
     readonly children: FakeElement[] = [];
-    readonly listeners = new Map<string, EventListener>();
+    readonly listeners = new Map<string, { listener: EventListener; capture: boolean }>();
     setAttribute(name: string, value: string): void { this.attributes.set(name, value); }
     appendChild(child: FakeElement): FakeElement { this.children.push(child); return child; }
     remove(): void { this.removed += 1; }
-    addEventListener(type: string, listener: EventListener): void { this.listeners.set(type, listener); }
-    removeEventListener(type: string, listener: EventListener): void {
-      if (this.listeners.get(type) === listener) this.listeners.delete(type);
+    addEventListener(type: string, listener: EventListener, options?: boolean | AddEventListenerOptions): void {
+      const capture = typeof options === "boolean" ? options : Boolean(options?.capture);
+      this.listeners.set(type, { listener, capture });
+    }
+    removeEventListener(type: string, listener: EventListener, options?: boolean | EventListenerOptions): void {
+      const capture = typeof options === "boolean" ? options : Boolean(options?.capture);
+      const registered = this.listeners.get(type);
+      if (registered?.listener === listener && registered.capture === capture) this.listeners.delete(type);
     }
   }
   const existing = new FakeElement();
@@ -111,10 +194,19 @@ test("DOM resources use generation-tagged handles and scope event listeners", as
   dom.setAttribute(child, "role", "button");
   dom.appendChild(parent, child);
   const listener = () => {};
-  dom.addEventListener(child, "click", listener, scope);
+  const listenerOptions = { capture: false };
+  dom.addEventListener(child, "click", listener, scope, listenerOptions);
+  listenerOptions.capture = true;
+  const inactiveScope = new ResourceScope();
+  await inactiveScope.dispose();
+  assert.throws(
+    () => dom.addEventListener(child, "mouseover", () => {}, inactiveScope),
+    (error: unknown) => error instanceof HandleError,
+  );
+  assert.equal(created[0]!.listeners.has("mouseover"), false);
   assert.equal(created[0]!.textContent, "Run");
   assert.equal(existing.children[0], created[0]);
-  assert.equal(created[0]!.listeners.get("click"), listener);
+  assert.equal(created[0]!.listeners.get("click")?.listener, listener);
 
   await scope.dispose();
   assert.equal(created[0]!.removed, 1);

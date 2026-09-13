@@ -1,0 +1,39 @@
+load("@aspect_rules_js//js:defs.bzl", "js_library")
+load("@aspect_rules_ts//ts:defs.bzl", "ts_project")
+
+package(default_visibility = ["//visibility:public"])
+
+ts_project(
+    name = "static_server_ts",
+    srcs = ["static-server.mts"],
+    declaration = True,
+    extends = "//:tsconfig",
+    transpiler = "tsc",
+    tsconfig = {},
+    deps = ["//:node_modules/@types/node"],
+)
+
+js_library(
+    name = "static_server",
+    srcs = [":static_server_ts"],
+)
+
+ts_project(
+    name = "browser_ts",
+    testonly = True,
+    srcs = ["browser.mts"],
+    declaration = True,
+    extends = "//:tsconfig",
+    transpiler = "tsc",
+    tsconfig = {},
+    deps = [
+        "//:node_modules/@types/node",
+        "//:node_modules/playwright-core",
+    ],
+)
+
+js_library(
+    name = "browser",
+    testonly = True,
+    srcs = [":browser_ts"],
+)

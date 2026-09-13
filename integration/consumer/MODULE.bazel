@@ -1,0 +1,61 @@
+"""Standalone Bzlmod consumer of lean-wasm's public build API."""
+
+module(
+    name = "lean-wasm-consumer",
+    version = "0.0.0",
+    bazel_compatibility = [">=8.0.0"],
+)
+
+bazel_dep(
+    name = "lean-wasm",
+    version = "0.1.0",
+)
+local_path_override(
+    module_name = "lean-wasm",
+    path = "../..",
+)
+
+# Overrides are selected only by the root module. Keep this revision aligned
+# with the rules_lean revision required by lean-wasm.
+bazel_dep(name = "rules_lean", version = "0.1.0")
+archive_override(
+    module_name = "rules_lean",
+    integrity = "sha256-uOKwWzQTFRRrLlL70Vl/LYGln6g+Kx7in5bGr01GkV8=",
+    strip_prefix = "rules_lean-945812c9b672f4eda9ac9ea87c2129d7a6842ce6",
+    urls = [
+        "https://github.com/pb64-lean/rules_lean/archive/945812c9b672f4eda9ac9ea87c2129d7a6842ce6.tar.gz",
+    ],
+)
+
+# The native Lean toolchain elaborates the application and emits C. It must
+# match the Lean revision used to build the wasm32 runtime below.
+lean = use_extension("@rules_lean//lean:extensions.bzl", "lean")
+lean.nix_toolchain(
+    name = "lean4",
+    attr = "lean4_upstream_std",
+    nix_file = "@rules_lean//:nixpkgs.nix",
+    nix_file_deps = ["@rules_lean//:nixpkgs.json"],
+)
+use_repo(lean, "lean4_toolchain")
+register_toolchains("@lean4_toolchain//:all")
+
+# Toolchain registration is a root-module responsibility. lean-wasm's own
+# registration is a development dependency and is intentionally not inherited.
+wasm_runtime = use_extension(
+    "@lean-wasm//bazel/lean_wasm:extensions.bzl",
+    "lean_wasm",
+)
+wasm_runtime.runtime(
+    name = "lean_wasm_runtime",
+    host_lean = "@lean4_toolchain//:bin/lean",
+    nix_file = "@lean-wasm//bazel/lean_wasm:runtime.nix",
+    nix_file_deps = [
+        "@lean-wasm//bazel/lean_wasm:patches/0001-emscripten-pthreads-follow-multi-thread.patch",
+        "@lean-wasm//bazel/lean_wasm:patches/0002-emscripten-event-loop-stub-abi.patch",
+        "@lean-wasm//bazel/lean_wasm:patches/0003-emscripten-os-group-stub-abi.patch",
+        "@lean-wasm//bazel/lean_wasm:patches/0004-emscripten-temp-path-stub-abi.patch",
+        "@lean-wasm//bazel/lean_wasm:patches/0005-wasm-erased-argument-abi.patch",
+    ],
+)
+use_repo(wasm_runtime, "lean_wasm_runtime")
+register_toolchains("@lean_wasm_runtime//:toolchain")

@@ -15,6 +15,7 @@ RUNTIME_SRCS = [
     "manifest.mts",
     "runtime-worker.mts",
     "scope.mts",
+    "strict-json.mts",
     "vfs.mts",
     "worker-client.mts",
     "worker-host.mts",

@@ -1,0 +1,51 @@
+load("@aspect_rules_js//js:defs.bzl", "js_test")
+load("@aspect_rules_ts//ts:defs.bzl", "ts_project")
+load("@rules_lean//lean:defs.bzl", "lean_library")
+load("//bazel/lean_wasm:defs.bzl", "lean_wasm_binary")
+
+package(default_visibility = ["//visibility:private"])
+
+lean_library(
+    name = "json_dispatcher",
+    srcs = ["JsonDispatcher.lean"],
+    strip_module_prefix = package_name(),
+)
+
+lean_wasm_binary(
+    name = "json_dispatcher_wasm",
+    bundle_id = "lean-wasm.test.json-dispatcher",
+    dispatch_function = "lean_wasm_json_dispatch",
+    entry_module = "JsonDispatcher",
+    lean = ":json_dispatcher",
+    uses_lean_api = True,
+)
+
+filegroup(
+    name = "json_dispatcher_types",
+    srcs = [":json_dispatcher_wasm"],
+    output_group = "types",
+)
+
+ts_project(
+    name = "json_dispatcher_test_ts",
+    testonly = True,
+    srcs = [
+        "json_dispatcher.test.mts",
+        ":json_dispatcher_types",
+    ],
+    declaration = True,
+    extends = "//:tsconfig",
+    transpiler = "tsc",
+    tsconfig = {},
+    deps = ["//:node_modules/@types/node"],
+)
+
+js_test(
+    name = "json_dispatcher_test",
+    size = "small",
+    data = [
+        ":json_dispatcher_test_ts",
+        ":json_dispatcher_wasm",
+    ],
+    entry_point = "json_dispatcher.test.mjs",
+)

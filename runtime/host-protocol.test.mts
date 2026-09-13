@@ -37,7 +37,72 @@ test("host wire codecs preserve UInt64 identifiers and canonical base64url bytes
   if (decoded.operation.kind === "fetch") assert.deepEqual(decodeBase64Url(decoded.operation.request.body), bytes);
 });
 
+test("wire encoders enforce the aggregate JSON scalar limit", () => {
+  const encodedRequest = encodeHostRequest(request());
+  assert.equal(encodeHostRequest(request(), { maxJsonChars: [...encodedRequest].length }), encodedRequest);
+  assert.throws(
+    () => encodeHostRequest(request(), { maxJsonChars: [...encodedRequest].length - 1 }),
+    /host request exceeds .* Unicode scalar values/,
+  );
+
+  const completion = {
+    version: 1 as const,
+    requestId: "1",
+    kind: "success" as const,
+    value: { kind: "text" as const, value: "🚀" },
+  };
+  const encodedCompletion = encodeHostCompletion(completion);
+  assert.equal(
+    encodeHostCompletion(completion, { maxJsonChars: [...encodedCompletion].length }),
+    encodedCompletion,
+  );
+  assert.throws(
+    () => encodeHostCompletion(completion, { maxJsonChars: [...encodedCompletion].length - 1 }),
+    /host completion exceeds .* Unicode scalar values/,
+  );
+});
+
+test("storage, file, and DOM allocation requests decode to strict typed operations", () => {
+  assert.deepEqual(decodeHostRequest({
+    ...request(),
+    operation: { kind: "storageRemove", area: "local", key: "counter" },
+  }).operation, { kind: "storageRemove", area: "local", key: "counter" });
+  assert.deepEqual(decodeHostRequest({
+    ...request(),
+    operation: { kind: "writeFile", path: "/state.bin", contents: "AP-BgA" },
+  }).operation, { kind: "writeFile", path: "/state.bin", contents: "AP-BgA" });
+  assert.deepEqual(decodeHostRequest({
+    ...request(),
+    operation: { kind: "removeFile", path: "/state.bin" },
+  }).operation, { kind: "removeFile", path: "/state.bin" });
+  assert.deepEqual(decodeHostRequest({
+    ...request(),
+    operation: { kind: "domQuery", selector: "#application" },
+  }).operation, { kind: "domQuery", selector: "#application" });
+  assert.deepEqual(decodeHostRequest({
+    ...request(),
+    operation: { kind: "domCreate", tagName: "output" },
+  }).operation, { kind: "domCreate", tagName: "output" });
+
+  assert.throws(() => decodeHostRequest({
+    ...request(),
+    operation: { kind: "writeFile", path: "/state.bin", contents: "AB" },
+  }), /not canonical/);
+  assert.throws(() => decodeHostRequest({
+    ...request(),
+    operation: { kind: "domQuery", selector: "#application", extra: true },
+  }), /unknown field extra/);
+  assert.throws(() => decodeHostRequest({
+    ...request(),
+    operation: { kind: "domCreate", tagName: "" },
+  }), /between 1 and 256/);
+});
+
 test("host request decoding rejects noncanonical values and unknown fields", () => {
+  assert.throws(() => decodeHostRequest({
+    ...request(),
+    operation: { ...request().operation, request: { ...request().operation.request, version: "HTTP/2.0" } },
+  }), /unsupported value/);
   assert.throws(() => decodeBase64Url("AA=="), HostProtocolError);
   assert.throws(() => decodeBase64Url("AB"), /not canonical/);
   assert.throws(() => decodeHostRequest({ ...request(), requestId: "01" }), /canonical/);
@@ -50,6 +115,53 @@ test("host request decoding rejects noncanonical values and unknown fields", () 
   assert.throws(() => decodeHostRequest({ ...request(), operation: {
     kind: "domCall", target: { slot: 1, generation: 1 }, operation: "remove", payload: {},
   } }), /must be null/);
+  assert.throws(() => decodeHostRequest({
+    ...request(),
+    operation: { ...request().operation, request: { ...request().operation.request, version: "HTTP/2" } },
+  }), /unsupported value/);
+  assert.doesNotThrow(() => decodeHostRequest({
+    ...request(),
+    operation: { kind: "consoleWrite", level: "info", message: "🚀" },
+  }, { maxTextScalars: 1 }));
+  assert.throws(() => decodeHostRequest({
+    ...request(),
+    operation: { kind: "consoleWrite", level: "info", message: "🚀x" },
+  }, { maxTextScalars: 1 }), /Unicode scalar values/);
+  assert.throws(() => decodeHostRequest({
+    ...request(),
+    operation: { kind: "consoleWrite", level: "info", message: "\ud800" },
+  }), /unpaired UTF-16 surrogate/);
+  assert.throws(
+    () => decodeHostRequest(JSON.stringify({
+      ...request(),
+      operation: { kind: "consoleWrite", level: "info", message: "valid" },
+    }).replace('"message":"valid"', '"message":"\\ud800"')),
+    error => error instanceof HostProtocolError && /unpaired UTF-16 surrogate/.test(error.message),
+  );
+  const unicodeJson = JSON.stringify({
+    ...request(),
+    operation: { kind: "consoleWrite", level: "info", message: "🚀" },
+  });
+  const unicodeJsonScalars = [...unicodeJson].length;
+  assert.doesNotThrow(() => decodeHostRequest(unicodeJson, { maxJsonChars: unicodeJsonScalars }));
+  assert.throws(() => decodeHostRequest(unicodeJson, { maxJsonChars: unicodeJsonScalars - 1 }), /Unicode scalar values/);
+  const encoded = encodeHostRequest(request());
+  assert.throws(() => decodeHostRequest(
+    encoded.replace('"requestId":', '"requestId":"1","request\\u0049d":'),
+  ), /duplicate object key/);
+  assert.doesNotThrow(() => decodeHostRequest(encoded.replace('"version":', '"vers\\u0069on":')));
+  const escapedJson = JSON.stringify({
+    ...request(),
+    operation: { kind: "consoleWrite", level: "info", message: "quote=\" slash=\\ newline=\n rocket=🚀" },
+  });
+  const escapedRequest = decodeHostRequest(escapedJson);
+  assert.equal(escapedRequest.operation.kind, "consoleWrite");
+  if (escapedRequest.operation.kind === "consoleWrite") {
+    assert.equal(escapedRequest.operation.message, "quote=\" slash=\\ newline=\n rocket=🚀");
+  }
+  assert.throws(() => decodeHostRequest(
+    escapedJson.replace('"message":', '"message":"first","mess\\u0061ge":'),
+  ), /duplicate object key/);
 });
 
 test("success and typed failure completions round-trip strictly", () => {
@@ -77,4 +189,24 @@ test("success and typed failure completions round-trip strictly", () => {
   };
   assert.deepEqual(decodeHostCompletion(encodeHostCompletion(failure)), failure);
   assert.throws(() => decodeHostCompletion({ ...failure, error: { code: "other", message: "bad" } }), /unsupported value/);
+  assert.throws(() => decodeHostCompletion({
+    version: 1,
+    requestId: "5",
+    kind: "success",
+    value: {
+      kind: "fetchResponse",
+      value: { url: "https://example.test", status: 0, statusText: "", headers: [], body: "" },
+    },
+  }), /three-digit HTTP status/);
+  assert.throws(() => decodeHostCompletion({
+    ...success,
+    value: { ...success.value, value: { ...success.value.value, statusText: "bad\nphrase" } },
+  }), /valid HTTP reason phrase/);
+  assert.throws(() => decodeHostCompletion({
+    ...success,
+    value: {
+      ...success.value,
+      value: { ...success.value.value, headers: [{ name: "x-test", value: " leading" }] },
+    },
+  }), /canonical HTTP field value/);
 });

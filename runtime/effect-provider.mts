@@ -31,6 +31,7 @@ import type { ScopedResource } from "./scope.mjs";
 export interface BrowserEffectProviderOptions extends HostProtocolLimits {
   readonly allowedCapabilities: readonly BrowserCapabilityName[];
   readonly parentScope?: ResourceScope;
+  /** A caller-owned table shared with worker handles or a custom DOM capability. */
   readonly handles?: OpaqueHandleTable;
 }
 
@@ -71,7 +72,7 @@ export class BrowserEffectProvider implements ScopedResource {
   readonly #allowed: ReadonlySet<BrowserCapabilityName>;
   readonly #limits: HostProtocolLimits;
   readonly #maxBinaryBytes: number;
-  readonly #maxTextChars: number;
+  readonly #maxTextScalars: number;
   readonly #root: ResourceScope;
   readonly #scopeHandles: OpaqueHandleTable;
   readonly #handles: OpaqueHandleTable;
@@ -93,21 +94,21 @@ export class BrowserEffectProvider implements ScopedResource {
     this.#limits = {
       ...(options.maxJsonChars === undefined ? {} : { maxJsonChars: options.maxJsonChars }),
       ...(options.maxBinaryBytes === undefined ? {} : { maxBinaryBytes: options.maxBinaryBytes }),
-      ...(options.maxTextChars === undefined ? {} : { maxTextChars: options.maxTextChars }),
+      ...(options.maxTextScalars === undefined ? {} : { maxTextScalars: options.maxTextScalars }),
       ...(options.maxHeaders === undefined ? {} : { maxHeaders: options.maxHeaders }),
     };
     this.#maxBinaryBytes = options.maxBinaryBytes ?? DEFAULT_HOST_BINARY_LIMIT;
-    this.#maxTextChars = options.maxTextChars ?? 1024 * 1024;
+    this.#maxTextScalars = options.maxTextScalars ?? 1024 * 1024;
     if (!Number.isSafeInteger(this.#maxBinaryBytes) || this.#maxBinaryBytes <= 0) throw new RangeError("maxBinaryBytes must be a positive safe integer");
-    if (!Number.isSafeInteger(this.#maxTextChars) || this.#maxTextChars <= 0) throw new RangeError("maxTextChars must be a positive safe integer");
+    if (!Number.isSafeInteger(this.#maxTextScalars) || this.#maxTextScalars <= 0) throw new RangeError("maxTextScalars must be a positive safe integer");
     this.#root = options.parentScope === undefined ? new ResourceScope() : options.parentScope.fork();
     this.#scopeHandles = OpaqueHandleTable.scoped(this.#root);
     const domHandles = capabilities.dom?.handles;
     if (options.handles !== undefined && domHandles !== undefined && options.handles !== domHandles) {
       throw new TypeError("effect provider handles must match the DOM capability handle table");
     }
-    this.#handles = options.handles ?? domHandles ?? new OpaqueHandleTable();
-    if (this.#handles !== this.#scopeHandles) this.#root.use(this.#handles);
+    const borrowedHandles = options.handles ?? domHandles;
+    this.#handles = borrowedHandles ?? this.#root.use(new OpaqueHandleTable());
   }
 
   get closed(): boolean { return this.#closed; }
@@ -128,8 +129,12 @@ export class BrowserEffectProvider implements ScopedResource {
   /** Aborts in-flight effects in the scope, releases its resources, and invalidates its wire handle. */
   async closeScope(scope: OpaqueHandle, reason: unknown = abortError("host scope was disposed")): Promise<void> {
     const resource = this.#scopeHandles.get<ResourceScope>(scope, "host-object");
-    await resource.dispose(reason);
-    await this.#scopeHandles.release(scope);
+    try {
+      await resource.dispose(reason);
+    } finally {
+      // release invalidates the wire handle before it awaits the (idempotent) scope cleanup
+      await this.#scopeHandles.release(scope);
+    }
   }
 
   retainDomNode(scope: OpaqueHandle, node: Element, removeOnDispose = false): OpaqueHandle {
@@ -203,7 +208,10 @@ export class BrowserEffectProvider implements ScopedResource {
     }
   }
 
-  async #dispatch(operation: HostOperationWire, context: CapabilityContext): Promise<HostValueWire> {
+  async #dispatch(
+    operation: HostOperationWire,
+    context: CapabilityContext & { readonly scope: ResourceScope },
+  ): Promise<HostValueWire> {
     switch (operation.kind) {
       case "consoleWrite": {
         this.#requireAllowed("console");
@@ -226,11 +234,16 @@ export class BrowserEffectProvider implements ScopedResource {
       }
       case "fetch": {
         this.#requireAllowed("fetch");
+        const body = decodeBase64Url(operation.request.body, "fetch request body", this.#limits.maxBinaryBytes);
+        const bodyForbidden = operation.request.method === "GET" || operation.request.method === "HEAD";
+        if (bodyForbidden && body.byteLength !== 0) {
+          throw new HostProtocolError(`${operation.request.method} requests cannot contain a body`);
+        }
         const response = await this.#required("fetch", this.#capabilities.fetch).request({
           url: operation.request.url,
           method: operation.request.method,
           headers: operation.request.headers.map(header => [header.name, header.value] as const),
-          body: decodeBase64Url(operation.request.body, "fetch request body", this.#limits.maxBinaryBytes),
+          ...(bodyForbidden ? {} : { body }),
         }, context);
         return { kind: "fetchResponse", value: {
           url: response.url,
@@ -250,6 +263,11 @@ export class BrowserEffectProvider implements ScopedResource {
         await this.#required("storage", this.#capabilities.storage).set(operation.area, operation.key, operation.value);
         return { kind: "unit" };
       }
+      case "storageRemove": {
+        this.#requireAllowed("storage");
+        await this.#required("storage", this.#capabilities.storage).remove(operation.area, operation.key);
+        return { kind: "unit" };
+      }
       case "randomBytes": {
         this.#requireAllowed("random");
         const count = parseDecimal(operation.count, "random byte count");
@@ -267,6 +285,27 @@ export class BrowserEffectProvider implements ScopedResource {
         this.#requireAllowed("virtual-filesystem");
         const result = await this.#required("virtual-filesystem", this.#capabilities.virtualFileSystem).readFile(operation.path, context);
         return { kind: "bytes", value: this.#encodeBytes(result, "file result") };
+      }
+      case "writeFile": {
+        this.#requireAllowed("virtual-filesystem");
+        const contents = decodeBase64Url(operation.contents, "file contents", this.#limits.maxBinaryBytes);
+        await this.#required("virtual-filesystem", this.#capabilities.virtualFileSystem).writeFile(operation.path, contents, context);
+        return { kind: "unit" };
+      }
+      case "removeFile": {
+        this.#requireAllowed("virtual-filesystem");
+        await this.#required("virtual-filesystem", this.#capabilities.virtualFileSystem).removeFile(operation.path, context);
+        return { kind: "unit" };
+      }
+      case "domQuery": {
+        this.#requireAllowed("dom");
+        const result = this.#required("dom", this.#capabilities.dom).querySelector(operation.selector, context.scope);
+        return result === null ? { kind: "unit" } : { kind: "handle", value: result };
+      }
+      case "domCreate": {
+        this.#requireAllowed("dom");
+        const result = this.#required("dom", this.#capabilities.dom).createElement(operation.tagName, context.scope);
+        return { kind: "handle", value: result };
       }
       case "domCall": {
         this.#requireAllowed("dom");
@@ -324,7 +363,8 @@ export class BrowserEffectProvider implements ScopedResource {
   }
 
   #message(error: unknown): string {
-    return message(error).slice(0, this.#maxTextChars);
+    const validUnicode = new TextDecoder().decode(new TextEncoder().encode(message(error)));
+    return [...validUnicode].slice(0, this.#maxTextScalars).join("");
   }
 
   #assertOpen(): void {

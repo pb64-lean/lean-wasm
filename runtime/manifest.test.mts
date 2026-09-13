@@ -13,6 +13,7 @@ const valid = () => ({
   wordBits: 32,
   profile: "application",
   files: { glue: "application.mjs", wasm: "application.wasm", types: "application.d.mts" },
+  sha256: { glue: "0".repeat(64), wasm: "1".repeat(64) },
   features: { memoryGrowth: true, threads: false, exceptions: "wasm" },
   capabilities: ["fetch", "timer"],
   entryModule: "Example.Main",
@@ -27,6 +28,7 @@ test("manifest validation normalizes and freezes a compatible application", () =
   assert.ok(Object.isFrozen(manifest));
   assert.ok(Object.isFrozen(manifest.features));
   assert.ok(Object.isFrozen(manifest.files));
+  assert.ok(Object.isFrozen(manifest.sha256));
   assert.ok(Object.isFrozen(manifest.capabilities));
   assert.ok(Object.isFrozen(manifest.modules));
   assert.ok(Object.isFrozen(manifest.exports));
@@ -34,13 +36,23 @@ test("manifest validation normalizes and freezes a compatible application", () =
 
 test("manifest validation rejects incompatible ABI, target, capabilities and artifacts", () => {
   assert.throws(() => validateManifest({ ...valid(), runtimeAbi: 2 }), ManifestError);
+  const { sha256: _sha256, ...withoutIntegrity } = valid();
+  assert.throws(() => validateManifest(withoutIntegrity), /must authenticate/);
   assert.throws(() => validateManifest({ ...valid(), wordBits: 64 }), ManifestError);
   assert.throws(() => validateManifest({ ...valid(), capabilities: ["timer", "timer"] }), ManifestError);
   assert.throws(() => validateManifest({ ...valid(), capabilities: ["process"] }), ManifestError);
   assert.throws(() => validateManifest({ ...valid(), features: { memoryGrowth: true, threads: false, exceptions: "javascript" } }), ManifestError);
   assert.throws(() => validateManifest({ ...valid(), entryModule: "Missing" }), ManifestError);
-  assert.throws(() => validateManifest({ ...valid(), sha256: { wasm: "bad" } }), ManifestError);
+  assert.throws(() => validateManifest({ ...valid(), sha256: { glue: "0".repeat(64), wasm: "bad" } }), ManifestError);
+  assert.throws(() => validateManifest({ ...valid(), sha256: { wasm: "0".repeat(64) } }), ManifestError);
+  assert.throws(() => validateManifest({ ...valid(), exports: ["not-an-export"] }), /invalid Emscripten export/);
   assert.throws(() => validateManifest({ ...valid(), moduleData: ["Init.olean"] }), ManifestError);
+  assert.throws(() => validateManifest({ ...valid(), memory: { initial: 1 } }), /unknown field memory/);
+  assert.throws(() => validateManifest({ ...valid(), files: { ...valid().files, map: "application.map" } }), /unknown field map/);
+  assert.throws(
+    () => validateManifest({ ...valid(), files: { ...valid().files, glue: "\ud800.mjs" } }),
+    error => error instanceof ManifestError && /unpaired UTF-16 surrogate/.test(error.message),
+  );
   assert.throws(() => validateManifest(valid(), { leanRevision: "0".repeat(40) }), /Lean revision mismatch/);
 });
 
@@ -48,4 +60,8 @@ test("dynamic and development manifests may declare version-matched module data"
   const manifest = validateManifest({ ...valid(), profile: "development", moduleData: ["Init.olean", "Init.ir"] });
   assert.deepEqual(manifest.moduleData, ["Init.olean", "Init.ir"]);
   assert.ok(Object.isFrozen(manifest.moduleData));
+  assert.throws(
+    () => validateManifest({ ...valid(), profile: "development", moduleData: ["Init.ir", "Init.ir"] }),
+    /manifest\.moduleData contains duplicates/,
+  );
 });

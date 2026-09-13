@@ -1,0 +1,156 @@
+# Architecture and support contract
+
+## Host and target graphs
+
+Lean source is elaborated and checked by the native, revision-pinned Lean
+toolchain. `rules_lean` retains the generated application C closure. The
+`lean_wasm_binary` rule recompiles that closure with Emscripten and statically
+links wasm32 builds of `Init`, `Std`, executable `Lean`, the Lean runtime and
+initialization support, and libuv.
+
+The target libraries are produced from the pinned Lean source tree with Lean's
+maintained `stdlib.make` source-to-C pipeline. This avoids both the bootstrapping
+`stage0` C snapshot, which can lag the source tree, and replaying installed `.ir`
+files, which no longer retain every postponed body after their original build.
+The Nix build verifies the host compiler revision before generating current C,
+then compiles `Init`, `Std`, and executable `Lean` code with the same pointer
+width, exception model, allocator, and threading profile as the runtime.
+
+The resulting application deployment contains:
+
+```text
+manifest.json ── identifies ──> Emscripten module factory (.mjs)
+                                      │
+                                      └── instantiates application.wasm
+                                                │
+                     length-delimited UTF-8 ABI │
+                                                ▼
+                                      compiled Lean dispatcher
+```
+
+`.olean` and `.ir` remain build inputs. They are deployment inputs only for the
+separate dynamic or development profiles.
+
+## Stable application ABI
+
+Runtime ABI 1 exposes initialization, allocation, invocation, result inspection,
+result disposal, and finalization functions. Requests and results are byte spans;
+the default application convention treats them as strict UTF-8 strings.
+`invokeText` rejects unpaired JavaScript UTF-16 surrogates rather than allowing
+`TextEncoder` to replace them silently. Returned data is copied before its result
+handle is released. Every span and configured size limit is checked on the
+JavaScript side, and the loader refreshes Emscripten's heap view after memory
+growth.
+
+The Emscripten factory remains part of the deployment. The `.wasm` file is not a
+standalone WASI module: it has imports supplied by generated glue and the browser
+environment. `instantiateRaw` exists only for deliberately standalone modules
+that expose the same low-level ABI.
+
+Module initializers run once before invocation. A runtime instance cannot be
+reinitialized after finalization. The loader checks the exported runtime ABI and
+the actual shared-memory mode. The build records SHA-256 digests for the final
+Emscripten glue and Wasm, and the loader executes the manifest-bound glue bytes
+and gives the manifest-bound Wasm bytes to its factory without a second fetch.
+The digests bind a bundle and detect mixed or corrupt assets; authenticity is
+rooted in how the application obtains the manifest, normally HTTPS or an
+embedded trusted value.
+The worker example fetches and bounds that manifest once on the main thread,
+then passes the validated value and its final redirect URL to the worker. The
+same object therefore governs both the main-thread capability allowlist and the
+worker's authenticated artifact load, including during a rolling deployment.
+The default browser importer uses a temporary `blob:` module URL, so a strict
+production Content Security Policy must permit `blob:` in `script-src`; a custom
+importer receives the authenticated bytes and is responsible for executing them.
+Manifest validation checks the declared target,
+word width, exception mode, Lean revision, and capability requirements. The
+JSON decoder rejects duplicate keys after escape decoding, unpaired surrogate
+escapes, and more than 128 nested containers before schema validation. The
+Bazel link separately proves that generated application C and the wasm32 runtime
+come from the same Lean commit; the browser conformance report then observes the
+32-bit `USize` behavior of the produced module.
+
+## Browser capabilities
+
+The TypeScript host represents fetch, timers, monotonic time, storage, random
+bytes, console output, worker calls, virtual-file reads and mutations, and DOM
+operations as explicit capabilities. DOM query and creation return handles owned
+by the request scope; a query with no match returns the typed unit value.
+Applications can inject replacements for deterministic tests or omit capabilities
+they do not grant. Missing capabilities fail with typed errors.
+
+The manifest capability list is an allowlist for this typed effect protocol. It
+is not a general browser sandbox: Emscripten glue still imports the facilities
+needed to instantiate Wasm, locate its module, and report stdout, stderr, or
+aborts, and a target can explicitly link an Emscripten JavaScript library.
+Deployments that run adversarial code must also inventory module imports and use
+appropriate browser isolation.
+
+The Fetch adapter preserves the standard HTTP method, headers, and body. A
+`Std.Http.Request` uses `.v11` as a version-neutral compatibility sentinel because
+Fetch neither accepts a requested HTTP version nor reveals the negotiated
+response version. Responses expose `Std.Http.Status`, `Std.Http.Headers`, and the
+body separately; callers supply a version if they convert one to
+`Std.Http.Response`.
+
+Fetch and virtual-file operations have byte limits. Timers, fetches, and worker
+calls accept cancellation. DOM nodes, worker endpoints and other JavaScript
+values use opaque generation-tagged handles retained by resource scopes.
+Disposing a scope first aborts its work and then releases resources in reverse
+acquisition order. A stale handle cannot name a later value that reuses the same
+slot. A provider borrows an injected or DOM-owned handle table: disposal releases
+that provider's scoped entries without invalidating a table shared by another
+provider.
+
+Manifest, Emscripten glue, and Wasm downloads also have configurable limits
+which are enforced while their response streams are read. The defaults are 1,
+64, and 512 MiB respectively.
+
+DOM event listeners remain application-adapter owned in this profile. The current
+wire is a one-request/one-completion protocol and has no safe way to push an
+unbounded event stream into synchronous Lean or to define reentrancy. A generic
+listener operation needs a bounded event queue, a pull or subscription protocol,
+event-payload schemas, overflow behavior, and scope-driven listener cancellation;
+the runtime does not claim those semantics before they are implemented.
+
+The current AOT dispatcher is synchronous. Asynchronous browser work is performed
+by the TypeScript capability or worker layers and fed back into an application's
+explicit state machine. Disposing a worker rejects pending calls and aborts
+cooperative handlers. JavaScript cannot interrupt a synchronous Lean invocation;
+long computations should run in a worker that the host can terminate.
+
+The virtual filesystem adapter refers to an Emscripten-mounted filesystem. It
+does not grant access to the user's host filesystem. Fetch and WebSockets are the
+appropriate browser transports; native TCP, process creation, and dynamic native
+libraries are outside the application profile.
+
+## Profiles
+
+| Profile | Status | Deployment contract |
+| --- | --- | --- |
+| AOT application | Implemented | Static module graph, generated Emscripten factory and wasm32 module; no Lean module data in the browser. |
+| Worker-hosted AOT | Implemented | The same application runtime behind correlated binary worker requests, cancellation and explicit disposal. |
+| Shared-memory threads | Unavailable | Requires a separately built runtime, cross-origin isolation and scheduling/deadlock conformance. |
+| Dynamic modules | Contract only | Requires executable module-data loading, symbol resolution, initializer tracking and exact ABI validation. |
+| Browser development | Contract only | Requires the compiler/elaborator/kernel bundle and exact `.olean`/`.ir` artifact set described separately. |
+| Direct JavaScript backend | Out of scope | Would require a new LCNF backend and compatible value, arithmetic, string, ownership and exception semantics. |
+
+The AOT loader rejects non-application manifests. This prevents a manifest from
+claiming support that its loader does not implement.
+
+## Assurance boundary
+
+The conformance application differentially exercises representation-sensitive
+behavior: arbitrary `Nat` and `Int`, wrapping `UInt64` and target-width `USize`,
+UTF-8 scalar/byte behavior, aliased array updates, higher-order closures, thunks,
+mutable references, algebraic `Except`, current `Std.HashMap` and `Std.Http` code,
+and a module from executable `Lean`. Module initialization separately performs
+and catches a real `IO` exception before the runtime accepts calls. Chromium
+tests execute this report, the typed
+asynchronous host protocol, and an interactive Lean reducer through the generated
+deployment.
+
+These tests establish concrete compatibility evidence. They do not prove the C
+backend, Emscripten, Blink, or the host adapter correct. A visual theorem still
+needs the semantic-view preservation and browser-model correspondence assumed by
+that theorem.

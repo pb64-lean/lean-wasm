@@ -56,6 +56,28 @@ test("the effect provider executes a binary fetch and returns a typed completion
   await provider.dispose();
 });
 
+test("the effect provider sends GET without a body and rejects a nonempty GET body", async () => {
+  let receivedBody: Uint8Array | undefined = Uint8Array.of(9);
+  const provider = new BrowserEffectProvider({
+    fetch: { async request(input) {
+      receivedBody = input.body;
+      return { url: input.url, status: 200, statusText: "OK", headers: [], body: new Uint8Array() };
+    } },
+  }, { allowedCapabilities: ["fetch"] });
+  const scope = provider.openScope();
+  const get = await provider.handle(request(scope, "3", { kind: "fetch", request: {
+    url: "https://example.test/get", method: "GET", version: "HTTP/1.1", headers: [], body: "",
+  } }));
+  assert.equal(get.kind, "success");
+  assert.equal(receivedBody, undefined);
+  const invalid = await provider.handle(request(scope, "4", { kind: "fetch", request: {
+    url: "https://example.test/get", method: "GET", version: "HTTP/1.1", headers: [], body: "AQ",
+  } }));
+  assert.equal(invalid.kind, "failure");
+  if (invalid.kind === "failure") assert.equal(invalid.error.code, "malformed");
+  await provider.dispose();
+});
+
 test("sleep supports request-id cancellation and scope disposal", async () => {
   const starts: Array<() => void> = [];
   const started = (): Promise<void> => new Promise(resolve => starts.push(resolve));
@@ -92,6 +114,56 @@ test("sleep supports request-id cancellation and scope disposal", async () => {
   await provider.dispose();
 });
 
+test("scope handles are invalidated even when a retained resource cleanup fails", async () => {
+  const provider = new BrowserEffectProvider({}, { allowedCapabilities: ["worker"] });
+  const scope = provider.openScope();
+  provider.retainWorker(scope, { async call() { return new Uint8Array(); } }, async () => {
+    throw new Error("worker cleanup failed");
+  });
+  await assert.rejects(() => provider.closeScope(scope), /cleanup failed/);
+  await assert.rejects(() => provider.closeScope(scope), /stale or was never allocated/);
+  await provider.dispose();
+});
+
+test("storage removal and virtual-file mutations return unit and preserve bytes", async () => {
+  const actions: string[] = [];
+  let written: Uint8Array | undefined;
+  const provider = new BrowserEffectProvider({
+    storage: {
+      async get() { return null; },
+      async set() {},
+      async remove(area, key) { actions.push(`storage:${area}:${key}`); },
+    },
+    virtualFileSystem: {
+      async readFile() { return new Uint8Array(); },
+      async writeFile(path, contents) {
+        actions.push(`write:${path}`);
+        written = Uint8Array.from(contents);
+      },
+      async removeFile(path) { actions.push(`remove:${path}`); },
+    },
+  }, { allowedCapabilities: ["storage", "virtual-filesystem"] });
+  const scope = provider.openScope();
+
+  const removedStorage = await provider.handle(request(scope, "11", {
+    kind: "storageRemove", area: "session", key: "draft",
+  }));
+  const wroteFile = await provider.handle(request(scope, "12", {
+    kind: "writeFile", path: "/draft.bin", contents: encodeBase64Url(Uint8Array.of(0, 1, 254, 255)),
+  }));
+  const removedFile = await provider.handle(request(scope, "13", {
+    kind: "removeFile", path: "/draft.bin",
+  }));
+
+  for (const completion of [removedStorage, wroteFile, removedFile]) {
+    assert.equal(completion.kind, "success");
+    if (completion.kind === "success") assert.equal(completion.value.kind, "unit");
+  }
+  assert.deepEqual(actions, ["storage:session:draft", "write:/draft.bin", "remove:/draft.bin"]);
+  assert.deepEqual(written, Uint8Array.of(0, 1, 254, 255));
+  await provider.dispose();
+});
+
 test("DOM calls resolve retained handles and invalidate removed nodes", async () => {
   class FakeElement {
     textContent: string | null = null;
@@ -104,9 +176,51 @@ test("DOM calls resolve retained handles and invalidate removed nodes", async ()
     addEventListener(): void {}
     removeEventListener(): void {}
   }
-  const dom = createDomCapability({} as Document);
+  const queriedElement = new FakeElement();
+  const createdElements: FakeElement[] = [];
+  const dom = createDomCapability({
+    querySelector(selector: string): FakeElement | null {
+      return selector === "#application" ? queriedElement : null;
+    },
+    createElement(): FakeElement {
+      const element = new FakeElement();
+      createdElements.push(element);
+      return element;
+    },
+  } as unknown as Document);
   const provider = new BrowserEffectProvider({ dom }, { allowedCapabilities: ["dom"] });
   const scope = provider.openScope();
+
+  const queried = await provider.handle(request(scope, "20", {
+    kind: "domQuery", selector: "#application",
+  }));
+  assert.equal(queried.kind, "success");
+  if (queried.kind !== "success" || queried.value.kind !== "handle") {
+    throw new Error("DOM query did not return a handle");
+  }
+  await provider.handle(request(scope, "21", {
+    kind: "domCall", target: queried.value.value, operation: "setText", payload: { value: "Ready" },
+  }));
+  assert.equal(queriedElement.textContent, "Ready");
+
+  const missing = await provider.handle(request(scope, "22", {
+    kind: "domQuery", selector: "#missing",
+  }));
+  assert.equal(missing.kind, "success");
+  if (missing.kind === "success") assert.equal(missing.value.kind, "unit");
+
+  const created = await provider.handle(request(scope, "23", {
+    kind: "domCreate", tagName: "output",
+  }));
+  assert.equal(created.kind, "success");
+  if (created.kind !== "success" || created.value.kind !== "handle") {
+    throw new Error("DOM creation did not return a handle");
+  }
+  await provider.handle(request(scope, "24", {
+    kind: "domCall", target: created.value.value, operation: "setAttribute", payload: { name: "role", value: "status" },
+  }));
+  assert.equal(createdElements[0]?.attributes.get("role"), "status");
+
   const parentElement = new FakeElement();
   const childElement = new FakeElement();
   const parent = provider.retainDomNode(scope, parentElement as unknown as Element);
@@ -133,9 +247,49 @@ test("DOM calls resolve retained handles and invalidate removed nodes", async ()
   assert.equal(stale.kind, "failure");
   if (stale.kind === "failure") assert.equal(stale.error.code, "invalidHandle");
   await provider.dispose();
+  assert.equal(createdElements[0]?.removed, true);
+  assert.equal(queriedElement.removed, false);
 });
 
-test("allowed capabilities are a least-authority boundary and malformed input is typed", async () => {
+test("providers borrow a shared capability handle table without disposing it", async () => {
+  class FakeElement {
+    textContent: string | null = null;
+    setAttribute(): void {}
+    appendChild(): FakeElement { return this; }
+    remove(): void {}
+    addEventListener(): void {}
+    removeEventListener(): void {}
+  }
+  const element = new FakeElement();
+  const dom = createDomCapability({
+    querySelector(): FakeElement { return element; },
+    createElement(): FakeElement { return new FakeElement(); },
+  } as unknown as Document);
+  const capabilities = { dom };
+  const first = new BrowserEffectProvider(capabilities, { allowedCapabilities: ["dom"] });
+  const second = new BrowserEffectProvider(capabilities, { allowedCapabilities: ["dom"] });
+  const firstScope = first.openScope();
+  const secondScope = second.openScope();
+  const firstNode = first.retainDomNode(firstScope, element as unknown as Element);
+  const secondNode = second.retainDomNode(secondScope, element as unknown as Element);
+
+  await first.dispose();
+  assert.equal(dom.handles.disposed, false);
+  assert.equal(dom.handles.has(firstNode), false);
+  assert.equal(dom.handles.has(secondNode, "dom-node"), true);
+
+  const completion = await second.handle(request(secondScope, "31", {
+    kind: "domCall", target: secondNode, operation: "setText", payload: { value: "still live" },
+  }));
+  assert.equal(completion.kind, "success");
+  assert.equal(element.textContent, "still live");
+  await second.dispose();
+  assert.equal(dom.handles.disposed, false);
+  assert.equal(dom.handles.size, 0);
+  await dom.handles.dispose();
+});
+
+test("the effect-protocol allowlist rejects unavailable operations and malformed input is typed", async () => {
   let called = false;
   const provider = new BrowserEffectProvider({
     fetch: { async request() { called = true; throw new Error("must not run"); } },

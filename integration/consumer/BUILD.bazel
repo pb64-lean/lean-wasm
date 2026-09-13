@@ -1,0 +1,23 @@
+"""A minimal external consumer of lean_wasm_binary."""
+
+load("@lean-wasm//bazel/lean_wasm:defs.bzl", "lean_wasm_binary")
+load("@rules_lean//lean:defs.bzl", "lean_library")
+
+package(default_visibility = ["//visibility:private"])
+
+lean_library(
+    name = "app",
+    srcs = ["App.lean"],
+    # The fixture is also parseable as a package in lean-wasm's source tree.
+    strip_module_prefix = package_name(),
+)
+
+lean_wasm_binary(
+    name = "app_wasm",
+    bundle_id = "lean-wasm.consumer",
+    dispatch_function = "lean_wasm_consumer_dispatch",
+    entry_module = "App",
+    lean = ":app",
+    # This fixture deliberately imports only Init.
+    uses_lean_api = False,
+)

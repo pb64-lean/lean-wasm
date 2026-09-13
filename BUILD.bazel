@@ -1,0 +1,37 @@
+"""Public library and development targets."""
+
+load("@lean_wasm_npm//:defs.bzl", "npm_link_all_packages")
+load("@rules_lean//lean:defs.bzl", "lean_lsp_server")
+load("@aspect_rules_ts//ts:defs.bzl", "ts_config")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files([
+    "MODULE.bazel",
+    "LICENSE",
+    "README.md",
+    "lean-toolchain",
+    "package.json",
+    "pnpm-lock.yaml",
+    "pnpm-workspace.yaml",
+    "tsconfig.json",
+])
+
+npm_link_all_packages(name = "node_modules")
+
+ts_config(
+    name = "tsconfig",
+    src = "tsconfig.json",
+)
+
+lean_lsp_server(
+    name = "lean_lsp",
+    testonly = True,
+    deps = [
+        "//examples/conformance:conformance_test",
+        "//examples/counter:counter_test",
+        "//examples/development-profile:development_profile_test",
+        "//lean:LeanWasm",
+        "//lean/LeanWasm:Development",
+    ],
+)

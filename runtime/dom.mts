@@ -35,6 +35,26 @@ function wrap<Result>(action: () => Result): Result {
   }
 }
 
+function listenerOptions(options?: boolean | AddEventListenerOptions): {
+  readonly add: boolean | AddEventListenerOptions | undefined;
+  readonly capture: boolean;
+} {
+  if (typeof options === "boolean") return { add: options, capture: options };
+  if (options === undefined) return { add: undefined, capture: false };
+  return wrap(() => {
+    const capture = Boolean(options.capture);
+    return {
+      add: Object.freeze({
+        capture,
+        once: Boolean(options.once),
+        passive: Boolean(options.passive),
+        ...(options.signal === undefined ? {} : { signal: options.signal }),
+      }),
+      capture,
+    };
+  });
+}
+
 export function createDomCapability(document: Document, handles = new OpaqueHandleTable()): DomCapability {
   if (document === null || typeof document !== "object") throw new CapabilityError("dom", "unavailable", "document is unavailable");
   const element = (handle: OpaqueHandle): Element => handles.get<Element>(handle, "dom-node");
@@ -73,8 +93,22 @@ export function createDomCapability(document: Document, handles = new OpaqueHand
       if (typeof listener !== "function") throw new CapabilityError("dom", "invalid-input", "event listener must be a function");
       const targetElement = element(target);
       const eventType = nonEmpty(type, "event type");
-      wrap(() => targetElement.addEventListener(eventType, listener, options));
-      return handles.retain(scope, "callback", listener, () => targetElement.removeEventListener(eventType, listener, options));
+      const normalized = listenerOptions(options);
+      const handle = handles.retain(
+        scope,
+        "callback",
+        listener,
+        () => targetElement.removeEventListener(eventType, listener, normalized.capture),
+      );
+      try {
+        wrap(() => targetElement.addEventListener(eventType, listener, normalized.add));
+        return handle;
+      } catch (error) {
+        // The cleanup is synchronous for this handle and also invalidates it before
+        // the rejected promise becomes observable.
+        void handles.release(handle).catch(() => undefined);
+        throw error;
+      }
     },
   });
 }

@@ -1,7 +1,7 @@
 import { abortReason, WorkerProtocolError } from "./errors.mjs";
 import type { CapabilityContext, WorkerCapability } from "./capabilities.mjs";
 import type { ResourceScope, ScopedResource } from "./scope.mjs";
-import { cancelMessage, DEFAULT_WORKER_MESSAGE_LIMIT, parseWorkerMessage, requestMessage } from "./worker-protocol.mjs";
+import { cancelMessage, DEFAULT_WORKER_MESSAGE_LIMIT, parseWorkerMessage, requestMessage, validateWorkerMethod } from "./worker-protocol.mjs";
 import type { WorkerTransport } from "./worker-transport.mjs";
 
 export interface WorkerClientOptions {
@@ -32,7 +32,11 @@ export class WorkerClient implements ScopedResource, WorkerCapability {
     if (!Number.isSafeInteger(this.#limit) || this.#limit <= 0) throw new RangeError("maxMessageBytes must be a positive safe integer");
     this.#ownWorker = options.ownWorker ?? false;
     this.#removeMessageListener = transport.onMessage(message => this.#receive(message));
-    this.#removeErrorListener = transport.onError?.(error => this.#fail(error));
+    const removeErrorListener = transport.onError?.(error => this.#break(
+      new WorkerProtocolError("transport-failed", "worker transport failed", error),
+    ));
+    this.#removeErrorListener = removeErrorListener;
+    if (this.#closed) removeErrorListener?.();
   }
 
   static scoped(scope: ResourceScope, transport: WorkerTransport, options: WorkerClientOptions = {}): WorkerClient {
@@ -44,6 +48,8 @@ export class WorkerClient implements ScopedResource, WorkerCapability {
 
   call(method: string, body: Uint8Array, context: CapabilityContext = {}): Promise<Uint8Array> {
     if (this.#closed) return Promise.reject(new WorkerProtocolError("closed", "worker client is closed"));
+    try { validateWorkerMethod(method); }
+    catch (error) { return Promise.reject(error); }
     if (!(body instanceof Uint8Array)) return Promise.reject(new WorkerProtocolError("invalid-body", "worker request body must be a Uint8Array"));
     if (body.byteLength > this.#limit) return Promise.reject(new WorkerProtocolError("message-limit", `worker request exceeds ${this.#limit} bytes`));
     if (context.signal?.aborted) return Promise.reject(abortReason(context.signal));
@@ -54,7 +60,10 @@ export class WorkerClient implements ScopedResource, WorkerCapability {
       const aborted = signal === undefined ? undefined : () => {
         if (!this.#pending.delete(requestId)) return;
         signal.removeEventListener("abort", aborted!);
-        try { this.#transport.post(cancelMessage(requestId)); } catch {}
+        try { this.#transport.post(cancelMessage(requestId)); }
+        catch (error) {
+          this.#break(new WorkerProtocolError("send-failed", "could not cancel worker request", error));
+        }
         reject(abortReason(signal));
       };
       this.#pending.set(requestId, { resolve, reject, ...(signal === undefined ? {} : { signal, aborted }) });
@@ -62,18 +71,13 @@ export class WorkerClient implements ScopedResource, WorkerCapability {
       try {
         this.#transport.post(requestMessage(requestId, method, copy), [copy.buffer as ArrayBuffer]);
       } catch (error) {
-        this.#settle(requestId, pending => pending.reject(new WorkerProtocolError("send-failed", "could not send worker request", error)));
+        this.#break(new WorkerProtocolError("send-failed", "could not send worker request", error));
       }
     });
   }
 
   dispose(): void {
-    if (this.#closed) return;
-    this.#closed = true;
-    this.#removeMessageListener();
-    this.#removeErrorListener?.();
-    this.#fail(new WorkerProtocolError("closed", "worker client was disposed"));
-    if (this.#ownWorker) this.#transport.terminate?.();
+    this.#break(new WorkerProtocolError("closed", "worker client was disposed"));
   }
 
   #allocateId(): number {
@@ -87,7 +91,7 @@ export class WorkerClient implements ScopedResource, WorkerCapability {
   #receive(value: unknown): void {
     let message;
     try { message = parseWorkerMessage(value, this.#limit); }
-    catch (error) { this.#fail(error); return; }
+    catch (error) { this.#break(error); return; }
     if (message === null || message.kind !== "response") return;
     this.#settle(message.id, pending => {
       if (message.ok) pending.resolve(Uint8Array.from(message.body));
@@ -105,5 +109,16 @@ export class WorkerClient implements ScopedResource, WorkerCapability {
 
   #fail(error: unknown): void {
     for (const requestId of [...this.#pending.keys()]) this.#settle(requestId, pending => pending.reject(error));
+  }
+
+  #break(error: unknown): void {
+    if (this.#closed) return;
+    this.#closed = true;
+    this.#removeMessageListener();
+    this.#removeErrorListener?.();
+    this.#fail(error);
+    if (this.#ownWorker) {
+      try { this.#transport.terminate?.(); } catch {}
+    }
   }
 }

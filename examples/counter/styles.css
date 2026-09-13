@@ -1,0 +1,252 @@
+:root {
+  color: #ecf4f1;
+  background: #07110f;
+  font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  font-synthesis: none;
+  --ink-muted: #91a9a1;
+  --line: #1d3530;
+  --panel: #0d1c18;
+  --panel-raised: #122620;
+  --mint: #65e6b7;
+  --mint-dark: #143a2f;
+  --danger: #ff9c8d;
+}
+
+* { box-sizing: border-box; }
+
+html { min-width: 320px; scroll-behavior: smooth; }
+
+body {
+  margin: 0;
+  min-height: 100vh;
+  background:
+    radial-gradient(circle at 12% 12%, rgb(60 174 137 / 12%), transparent 34rem),
+    linear-gradient(#07110f, #091512 70%, #07110f);
+}
+
+button, input { font: inherit; }
+
+button { color: inherit; }
+
+.site-header {
+  width: min(1120px, calc(100% - 40px));
+  margin: 0 auto;
+  padding: 26px 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  border-bottom: 1px solid var(--line);
+}
+
+.brand {
+  display: inline-flex;
+  gap: 10px;
+  align-items: center;
+  color: inherit;
+  font-weight: 750;
+  letter-spacing: -.02em;
+  text-decoration: none;
+}
+
+.brand-mark {
+  display: grid;
+  width: 32px;
+  height: 32px;
+  place-items: center;
+  color: #07110f;
+  background: var(--mint);
+  border-radius: 9px;
+  font-family: Georgia, serif;
+  font-size: 21px;
+}
+
+.build-tag, .eyebrow {
+  color: var(--mint);
+  font-size: .72rem;
+  font-weight: 800;
+  letter-spacing: .14em;
+  text-transform: uppercase;
+}
+
+main {
+  width: min(1120px, calc(100% - 40px));
+  margin: 0 auto;
+}
+
+.hero { padding: clamp(72px, 10vw, 132px) 0 64px; }
+
+.hero .eyebrow { margin: 0 0 20px; }
+
+h1 {
+  max-width: 920px;
+  margin: 0;
+  color: #f5fbf8;
+  font-size: clamp(3rem, 7vw, 6.6rem);
+  line-height: .94;
+  letter-spacing: -.065em;
+}
+
+h1 span { color: var(--ink-muted); }
+
+.lede {
+  max-width: 680px;
+  margin: 32px 0 0;
+  color: #b3c5bf;
+  font-size: clamp(1.05rem, 2vw, 1.25rem);
+  line-height: 1.65;
+}
+
+code {
+  padding: .08em .3em;
+  color: #c4f8e4;
+  background: rgb(101 230 183 / 9%);
+  border-radius: 5px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: .9em;
+}
+
+.runtime-state {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  margin-top: 34px;
+  color: var(--ink-muted);
+  font-size: .9rem;
+}
+
+.indicator {
+  width: 9px;
+  height: 9px;
+  background: #deb865;
+  border-radius: 50%;
+  box-shadow: 0 0 0 5px rgb(222 184 101 / 10%);
+}
+
+.ready .indicator { background: var(--mint); box-shadow: 0 0 0 5px rgb(101 230 183 / 10%); }
+.failed .indicator { background: var(--danger); box-shadow: 0 0 0 5px rgb(255 156 141 / 10%); }
+
+.workspace {
+  display: grid;
+  grid-template-columns: minmax(0, 1.35fr) minmax(300px, .8fr);
+  gap: 20px;
+  padding-bottom: 80px;
+}
+
+.counter-card, .inspection {
+  background: linear-gradient(145deg, rgb(18 38 32 / 96%), rgb(11 25 21 / 96%));
+  border: 1px solid var(--line);
+  border-radius: 24px;
+  box-shadow: 0 28px 80px rgb(0 0 0 / 22%);
+}
+
+.counter-card { padding: clamp(24px, 5vw, 48px); }
+.inspection { padding: 28px; }
+
+.card-heading {
+  display: flex;
+  gap: 20px;
+  align-items: flex-start;
+  justify-content: space-between;
+}
+
+.card-heading .eyebrow { margin: 0 0 9px; }
+h2 { margin: 0; font-size: 1.35rem; letter-spacing: -.025em; }
+
+.secondary {
+  padding: 8px 14px;
+  background: transparent;
+  border: 1px solid #345047;
+  border-radius: 9px;
+  cursor: pointer;
+}
+
+.secondary:hover:not(:disabled) { border-color: var(--mint); }
+
+.count {
+  display: block;
+  max-width: 100%;
+  margin: clamp(54px, 8vw, 90px) 0 4px;
+  overflow: hidden;
+  color: #f4fcf9;
+  font-size: clamp(4.5rem, 12vw, 9rem);
+  font-variant-numeric: tabular-nums;
+  font-weight: 760;
+  letter-spacing: -.075em;
+  line-height: .9;
+  text-overflow: ellipsis;
+}
+
+.summary { margin: 18px 0 42px; color: var(--ink-muted); }
+
+.controls { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+
+.action {
+  display: flex;
+  min-height: 62px;
+  gap: 10px;
+  align-items: center;
+  justify-content: center;
+  background: #172b25;
+  border: 1px solid #29433b;
+  border-radius: 13px;
+  cursor: pointer;
+  font-weight: 700;
+}
+
+.action span:first-child { font-size: 1.45rem; line-height: 1; }
+.action:hover:not(:disabled) { background: #1b342c; border-color: #42675c; }
+.action.primary { color: #07110f; background: var(--mint); border-color: var(--mint); }
+.action.primary:hover:not(:disabled) { background: #7cf0c5; }
+
+button:focus-visible, input:focus-visible { outline: 3px solid #d0ffed; outline-offset: 3px; }
+button:disabled, input:disabled { cursor: wait; opacity: .42; }
+
+.step-control {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-top: 22px;
+  color: var(--ink-muted);
+  font-size: .9rem;
+}
+
+.step-control input {
+  width: 104px;
+  padding: 10px 12px;
+  color: #ecf4f1;
+  background: #091612;
+  border: 1px solid #345047;
+  border-radius: 9px;
+  text-align: right;
+}
+
+.error { margin: 18px 0 0; color: var(--danger); }
+
+.inspection dl { margin: 34px 0; }
+.inspection dl div { display: grid; grid-template-columns: 88px 1fr; gap: 12px; padding: 13px 0; border-bottom: 1px solid var(--line); }
+.inspection dt { color: var(--ink-muted); }
+.inspection dd { margin: 0; overflow-wrap: anywhere; color: #dbe8e3; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .86rem; }
+
+.trace { margin-top: 30px; }
+.trace h3 { margin: 0 0 14px; font-size: .9rem; }
+.trace ol { max-height: 132px; margin: 0; padding-left: 24px; overflow: auto; color: var(--ink-muted); font: .8rem/1.7 ui-monospace, SFMono-Regular, Menlo, monospace; }
+
+footer {
+  width: min(1120px, calc(100% - 40px));
+  margin: 0 auto;
+  padding: 28px 0 48px;
+  color: #6f8980;
+  border-top: 1px solid var(--line);
+  font-size: .84rem;
+}
+
+@media (max-width: 760px) {
+  .workspace { grid-template-columns: 1fr; }
+  .hero { padding-top: 64px; }
+  .build-tag { display: none; }
+  .inspection { order: -1; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html { scroll-behavior: auto; }
+}

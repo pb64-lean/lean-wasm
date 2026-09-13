@@ -1,0 +1,18 @@
+package(default_visibility = ["//visibility:public"])
+
+toolchain_type(name = "toolchain_type")
+
+exports_files([
+    "defs.bzl",
+    "extensions.bzl",
+    "testing.bzl",
+    "providers.bzl",
+    "repositories.bzl",
+    "runtime.nix",
+    "toolchain.bzl",
+    "patches/0001-emscripten-pthreads-follow-multi-thread.patch",
+    "patches/0002-emscripten-event-loop-stub-abi.patch",
+    "patches/0003-emscripten-os-group-stub-abi.patch",
+    "patches/0004-emscripten-temp-path-stub-abi.patch",
+    "patches/0005-wasm-erased-argument-abi.patch",
+])

@@ -1,0 +1,27 @@
+load("@rules_lean//lean:defs.bzl", "lean_binary", "lean_test")
+load("//bazel/lean_wasm:defs.bzl", "lean_wasm_binary")
+
+package(default_visibility = ["//visibility:public"])
+
+lean_binary(
+    name = "conformance",
+    srcs = ["Main.lean"],
+    strip_module_prefix = "examples/conformance",
+    deps = ["//lean:LeanWasm"],
+)
+
+lean_test(
+    name = "conformance_test",
+    size = "small",
+    srcs = ["Test.lean"],
+    strip_module_prefix = "examples/conformance",
+    deps = ["//lean:LeanWasm"],
+)
+
+lean_wasm_binary(
+    name = "conformance_wasm",
+    bundle_id = "lean-wasm.conformance",
+    entry_module = "LeanWasm",
+    lean = "//lean:LeanWasm",
+    uses_lean_api = True,
+)

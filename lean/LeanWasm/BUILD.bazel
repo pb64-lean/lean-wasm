@@ -1,0 +1,27 @@
+load("@rules_lean//lean:defs.bzl", "lean_library")
+
+package(default_visibility = ["//visibility:public"])
+
+lean_library(
+    name = "Core",
+    srcs = [
+        "Browser.lean",
+        "Json.lean",
+        "Protocol.lean",
+    ],
+    strip_module_prefix = "lean",
+)
+
+lean_library(
+    name = "Conformance",
+    srcs = ["Conformance.lean"],
+    strip_module_prefix = "lean",
+    deps = [":Core"],
+)
+
+lean_library(
+    name = "Development",
+    srcs = ["Development.lean"],
+    strip_module_prefix = "lean",
+    deps = [":Core"],
+)

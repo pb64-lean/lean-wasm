@@ -1,0 +1,11 @@
+load("@rules_lean//lean:defs.bzl", "lean_test")
+
+package(default_visibility = ["//visibility:public"])
+
+lean_test(
+    name = "development_profile_test",
+    size = "small",
+    srcs = ["DevelopmentProfileTest.lean"],
+    strip_module_prefix = "examples/development-profile",
+    deps = ["//lean/LeanWasm:Development"],
+)

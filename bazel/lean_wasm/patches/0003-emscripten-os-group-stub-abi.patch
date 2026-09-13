@@ -1,0 +1,6 @@
+diff --git a/src/runtime/uv/system.cpp b/src/runtime/uv/system.cpp
+--- a/src/runtime/uv/system.cpp
++++ b/src/runtime/uv/system.cpp
+@@ -636 +636 @@ extern "C" LEAN_EXPORT lean_obj_res lean_uv_os_get_passwd() {
+-extern "C" LEAN_EXPORT lean_obj_res lean_uv_os_get_group() {
++extern "C" LEAN_EXPORT lean_obj_res lean_uv_os_get_group(uint64_t gid) {

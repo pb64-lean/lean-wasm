@@ -1,0 +1,6 @@
+bazel-*
+.lake/
+dist/
+node_modules/
+.bazelrc.local
+.bazelrc.user

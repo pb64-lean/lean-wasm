@@ -1,0 +1,76 @@
+"""Bazel module for Lean programs compiled to WebAssembly."""
+
+module(
+    name = "lean-wasm",
+    version = "0.1.0",
+    bazel_compatibility = [">=8.0.0"],
+    compatibility_level = 1,
+)
+
+bazel_dep(name = "rules_lean", version = "0.1.0")
+archive_override(
+    module_name = "rules_lean",
+    integrity = "sha256-uOKwWzQTFRRrLlL70Vl/LYGln6g+Kx7in5bGr01GkV8=",
+    strip_prefix = "rules_lean-945812c9b672f4eda9ac9ea87c2129d7a6842ce6",
+    urls = ["https://github.com/pb64-lean/rules_lean/archive/945812c9b672f4eda9ac9ea87c2129d7a6842ce6.tar.gz"],
+)
+
+bazel_dep(name = "rules_cc", version = "0.2.17")
+bazel_dep(name = "aspect_rules_js", version = "3.4.1")
+bazel_dep(name = "aspect_rules_ts", version = "3.10.1")
+bazel_dep(name = "rules_nodejs", version = "6.7.5")
+bazel_dep(name = "bazel_lib", version = "3.7.2")
+
+lean = use_extension("@rules_lean//lean:extensions.bzl", "lean", dev_dependency = True)
+lean.nix_toolchain(
+    name = "lean4",
+    attr = "lean4_upstream_std",
+    nix_file = "@rules_lean//:nixpkgs.nix",
+    nix_file_deps = ["@rules_lean//:nixpkgs.json"],
+)
+use_repo(lean, "lean4_toolchain")
+register_toolchains("@lean4_toolchain//:all", dev_dependency = True)
+
+wasm_runtime = use_extension(
+    "//bazel/lean_wasm:extensions.bzl",
+    "lean_wasm",
+    dev_dependency = True,
+)
+wasm_runtime.runtime(
+    name = "lean_wasm_runtime",
+    host_lean = "@lean4_toolchain//:bin/lean",
+    nix_file = "//bazel/lean_wasm:runtime.nix",
+    nix_file_deps = [
+        "//bazel/lean_wasm:patches/0001-emscripten-pthreads-follow-multi-thread.patch",
+        "//bazel/lean_wasm:patches/0002-emscripten-event-loop-stub-abi.patch",
+        "//bazel/lean_wasm:patches/0003-emscripten-os-group-stub-abi.patch",
+        "//bazel/lean_wasm:patches/0004-emscripten-temp-path-stub-abi.patch",
+        "//bazel/lean_wasm:patches/0005-wasm-erased-argument-abi.patch",
+    ],
+)
+use_repo(wasm_runtime, "lean_wasm_runtime")
+register_toolchains("@lean_wasm_runtime//:toolchain", dev_dependency = True)
+
+browsers = use_extension("//bazel/lean_wasm:testing.bzl", "browsers", dev_dependency = True)
+use_repo(browsers, "lean_wasm_browsers")
+
+node = use_extension("@rules_nodejs//nodejs:extensions.bzl", "node")
+node.toolchain(node_version = "22.16.0")
+use_repo(node, "nodejs_toolchains")
+register_toolchains("@nodejs_toolchains//:all")
+
+typescript = use_extension("@aspect_rules_ts//ts:extensions.bzl", "typescript")
+typescript.deps(version_from = "//:package.json")
+use_repo(typescript, "npm_typescript")
+
+pnpm = use_extension("@aspect_rules_js//npm:extensions.bzl", "pnpm")
+pnpm.pnpm(pnpm_version_from = "//:package.json")
+use_repo(pnpm, "pnpm")
+
+npm = use_extension("@aspect_rules_js//npm:extensions.bzl", "npm")
+npm.npm_translate_lock(
+    name = "lean_wasm_npm",
+    pnpm_lock = "//:pnpm-lock.yaml",
+    verify_node_modules_ignored = "//:.bazelignore",
+)
+use_repo(npm, "lean_wasm_npm")

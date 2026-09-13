@@ -1,0 +1,39 @@
+"""Providers shared by the Lean WebAssembly rules."""
+
+LeanWasmToolchainInfo = provider(
+    doc = "A wasm32 Emscripten compiler plus a matching Lean runtime.",
+    fields = {
+        "emcc": "FilesToRunProvider for the selected Emscripten compiler.",
+        "sha256sum": "FilesToRunProvider for a SHA-256 digest tool with coreutils-compatible output.",
+        "headers": "depset[File] containing the Lean runtime headers.",
+        "include_roots": "List of execution-root paths passed to emcc with -I.",
+        "init": "depset[File] containing the wasm32 Init archive or objects.",
+        "std": "depset[File] containing the wasm32 Std archive or objects.",
+        "lean": "depset[File] containing executable wasm32 Lean library archives or objects.",
+        "runtime": "depset[File] containing the wasm32 Lean runtime archives or objects.",
+        "js_libraries": "depset[File] containing Emscripten --js-library inputs.",
+        "compile_opts": "List of flags used for every generated-C compile.",
+        "linkopts": "List of flags used for the final Emscripten link.",
+        "execution_requirements": "Execution requirements applied to Emscripten and revision-check actions.",
+        "environment": "Emscripten ENVIRONMENT setting.",
+        "profile": "Runtime profile; currently always single_threaded.",
+        "emscripten_version": "Pinned Emscripten version represented by this toolchain.",
+        "lean_version": "Pinned Lean version represented by Init, Std, Lean, and the runtime.",
+        "lean_commit": "Exact Lean source commit represented by Init, Std, Lean, and the runtime.",
+        "runtime_abi": "Numeric Lean/Wasm host ABI version.",
+    },
+)
+
+LeanWasmBundleInfo = provider(
+    doc = "The four deployable outputs of a lean_wasm_binary target.",
+    fields = {
+        "module": "The generated ECMAScript module (.mjs).",
+        "wasm": "The WebAssembly module (.wasm).",
+        "types": "TypeScript declarations for the host interface (.d.mts).",
+        "manifest": "Machine-readable build and compatibility manifest.",
+        "module_names": "Direct Lean module names on the input target.",
+        "lean_commit": "Exact Lean commit used by the runtime.",
+        "runtime_abi": "Numeric Lean/Wasm host ABI version.",
+        "requires_cross_origin_isolation": "Whether deployment requires cross-origin isolation.",
+    },
+)

@@ -171,6 +171,67 @@ function storageFromGlobal(name: "localStorage" | "sessionStorage"): Storage | n
   }
 }
 
+async function readBoundedResponseBody(
+  response: Response,
+  limit: number,
+  signal?: AbortSignal,
+): Promise<Uint8Array> {
+  if (signal?.aborted) throw abortReason(signal);
+  const declaredHeader = response.headers.get("content-length");
+  if (declaredHeader !== null) {
+    const declaredLength = Number(declaredHeader);
+    if (Number.isSafeInteger(declaredLength) && declaredLength >= 0 && declaredLength > limit) {
+      try { await response.body?.cancel(); } catch {}
+      throw new CapabilityError("fetch", "limit", `fetch response exceeds ${limit} bytes`);
+    }
+  }
+  if (response.body === null) return new Uint8Array();
+
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let length = 0;
+  let aborted = false;
+  const abort = (): void => {
+    aborted = true;
+    void reader.cancel(abortReason(signal!)).catch(() => undefined);
+  };
+  signal?.addEventListener("abort", abort, { once: true });
+  if (signal?.aborted) abort();
+  try {
+    for (;;) {
+      if (aborted) throw abortReason(signal!);
+      const result = await reader.read();
+      if (aborted) throw abortReason(signal!);
+      if (result.done) break;
+      if (!(result.value instanceof Uint8Array)) {
+        throw new CapabilityError("fetch", "failed", "fetch response stream returned a non-byte chunk");
+      }
+      if (result.value.byteLength > limit - length) {
+        try { await reader.cancel(); } catch {}
+        throw new CapabilityError("fetch", "limit", `fetch response exceeds ${limit} bytes`);
+      }
+      const chunk = Uint8Array.from(result.value);
+      chunks.push(chunk);
+      length += chunk.byteLength;
+    }
+  } catch (error) {
+    if (aborted || signal?.aborted) throw abortReason(signal!);
+    if (error instanceof CapabilityError) throw error;
+    throw new CapabilityError("fetch", "failed", "could not read the fetch response body", error);
+  } finally {
+    signal?.removeEventListener("abort", abort);
+    reader.releaseLock();
+  }
+
+  const bytes = new Uint8Array(length);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return bytes;
+}
+
 export function createFetchCapability(fetchImpl: typeof globalThis.fetch, maxBytes?: number): FetchCapability {
   if (typeof fetchImpl !== "function") throw new CapabilityError("fetch", "unavailable", "fetch is unavailable");
   const limit = validByteLimit(maxBytes);
@@ -182,11 +243,23 @@ export function createFetchCapability(fetchImpl: typeof globalThis.fetch, maxByt
       if (context.signal?.aborted) throw abortReason(context.signal);
       const headers = new Headers();
       for (const [name, value] of input.headers ?? []) headers.append(name, value);
-      const body = input.body === undefined ? undefined : Uint8Array.from(input.body).buffer;
+      const method = input.method ?? "GET";
+      if (typeof method !== "string" || !/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(method)) {
+        throw new CapabilityError("fetch", "invalid-input", "fetch method must be a non-empty HTTP token");
+      }
+      const normalizedMethod = method.toUpperCase();
+      if (normalizedMethod === "CONNECT" || normalizedMethod === "TRACE" || normalizedMethod === "TRACK") {
+        throw new CapabilityError("fetch", "invalid-input", `${normalizedMethod} is forbidden by browser Fetch`);
+      }
+      const bodyForbidden = normalizedMethod === "GET" || normalizedMethod === "HEAD";
+      if (bodyForbidden && input.body !== undefined && input.body.byteLength !== 0) {
+        throw new CapabilityError("fetch", "invalid-input", `${normalizedMethod} requests cannot contain a body`);
+      }
+      const body = input.body === undefined || bodyForbidden ? undefined : Uint8Array.from(input.body).buffer;
       let response: Response;
       try {
         response = await fetchImpl(input.url, {
-          method: input.method,
+          method,
           headers,
           body,
           credentials: input.credentials,
@@ -197,13 +270,7 @@ export function createFetchCapability(fetchImpl: typeof globalThis.fetch, maxByt
         if (context.signal?.aborted) throw abortReason(context.signal);
         throw new CapabilityError("fetch", "failed", `fetch failed for ${input.url}`, error);
       }
-      const declaredLength = Number(response.headers.get("content-length"));
-      if (Number.isFinite(declaredLength) && declaredLength > limit) {
-        try { await response.body?.cancel(); } catch {}
-        throw new CapabilityError("fetch", "limit", `fetch response exceeds ${limit} bytes`);
-      }
-      const bytes = new Uint8Array(await response.arrayBuffer());
-      if (bytes.byteLength > limit) throw new CapabilityError("fetch", "limit", `fetch response exceeds ${limit} bytes`);
+      const bytes = await readBoundedResponseBody(response, limit, context.signal);
       return Object.freeze({
         url: response.url,
         status: response.status,

@@ -1,0 +1,17 @@
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -175,2 +175,11 @@ if(CMAKE_SYSTEM_NAME MATCHES "Emscripten")
+-  set(EMSCRIPTEN_SETTINGS "-s ALLOW_MEMORY_GROWTH=1 -fwasm-exceptions -pthread -flto")
+-  string(APPEND LEANC_EXTRA_CC_FLAGS " -pthread")
++  set(EMSCRIPTEN_SETTINGS "-s ALLOW_MEMORY_GROWTH=1 -fwasm-exceptions -flto")
++  if(MULTI_THREAD)
++    string(APPEND EMSCRIPTEN_SETTINGS " -pthread")
++  endif()
++  # Generated C needs Lean's wasm32 scalar-literal layout and the same Wasm
++  # exception model, but remains in ordinary object files so each application
++  # link does not re-optimize all of Init/Std/Lean as one enormous LTO unit.
++  string(APPEND LEANC_EXTRA_CC_FLAGS " -DLEAN_EMSCRIPTEN -fwasm-exceptions")
++  if(MULTI_THREAD)
++    string(APPEND LEANC_EXTRA_CC_FLAGS " -pthread")
++  endif()

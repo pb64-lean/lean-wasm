@@ -15,6 +15,7 @@ interface HandleSlot {
   kind: OpaqueHandleKind | undefined;
   value: unknown | undefined;
   cleanup: HandleCleanup<unknown> | undefined;
+  unregister: (() => void) | undefined;
 }
 
 function u32(value: unknown, label: string): number {
@@ -24,9 +25,8 @@ function u32(value: unknown, label: string): number {
   return value as number;
 }
 
-function nextGeneration(value: number): number {
-  const next = (value + 1) >>> 0;
-  return next === 0 ? 1 : next;
+function nextGeneration(value: number): number | undefined {
+  return value === 0xffffffff ? undefined : value + 1;
 }
 
 /**
@@ -60,13 +60,19 @@ export class OpaqueHandleTable implements ScopedResource {
     if (!scope.active) throw new HandleError("invalid-handle", "cannot retain a value in an inactive resource scope");
     if (value === undefined) throw new TypeError("opaque handle values cannot be undefined");
     const slotIndex = this.#free.pop() ?? this.#slots.length;
-    const slot = this.#slots[slotIndex] ?? { generation: 1, kind: undefined, value: undefined, cleanup: undefined };
+    const slot = this.#slots[slotIndex] ?? {
+      generation: 1,
+      kind: undefined,
+      value: undefined,
+      cleanup: undefined,
+      unregister: undefined,
+    };
     slot.kind = kind;
     slot.value = value;
     slot.cleanup = cleanup as HandleCleanup<unknown> | undefined;
     this.#slots[slotIndex] = slot;
     const handle = Object.freeze({ slot: slotIndex, generation: slot.generation });
-    scope.defer(() => this.#releaseIfPresent(handle));
+    slot.unregister = scope.defer(() => this.#releaseIfPresent(handle));
     return handle;
   }
 
@@ -128,11 +134,20 @@ export class OpaqueHandleTable implements ScopedResource {
   async #releaseSlot(index: number, slot: HandleSlot): Promise<void> {
     const value = slot.value;
     const cleanup = slot.cleanup;
+    slot.unregister?.();
     slot.value = undefined;
     slot.kind = undefined;
     slot.cleanup = undefined;
-    slot.generation = nextGeneration(slot.generation);
-    this.#free.push(index);
+    slot.unregister = undefined;
+    const generation = nextGeneration(slot.generation);
+    if (generation === undefined) {
+      // Retire an exhausted slot permanently so a 32-bit generation can never
+      // wrap around and make an ancient handle valid again.
+      slot.generation = 0;
+    } else {
+      slot.generation = generation;
+      this.#free.push(index);
+    }
     if (cleanup !== undefined) await cleanup(value);
   }
 }

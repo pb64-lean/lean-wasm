@@ -1,4 +1,5 @@
 import { ManifestError } from "./errors.mjs";
+import { hasUnpairedUtf16Surrogate } from "./strict-json.mjs";
 
 export const MANIFEST_SCHEMA_VERSION = 1 as const;
 export const RUNTIME_ABI_VERSION = 1 as const;
@@ -30,6 +31,7 @@ export interface LeanWasmManifest {
     readonly types: string;
   };
   readonly sha256?: {
+    readonly glue: string;
     readonly wasm: string;
   };
   readonly features: {
@@ -69,8 +71,18 @@ function object(value: unknown, label: string): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
+function exactObject(value: unknown, label: string, fields: readonly string[]): Record<string, unknown> {
+  const result = object(value, label);
+  const allowed = new Set(fields);
+  for (const key of Object.keys(result)) {
+    if (!allowed.has(key)) throw new ManifestError(`${label} contains unknown field ${key}`);
+  }
+  return result;
+}
+
 function string(value: unknown, label: string): string {
   if (typeof value !== "string" || value.length === 0) throw new ManifestError(`${label} must be a non-empty string`);
+  if (hasUnpairedUtf16Surrogate(value)) throw new ManifestError(`${label} contains an unpaired UTF-16 surrogate`);
   return value;
 }
 
@@ -85,7 +97,11 @@ function stringArray(value: unknown, label: string): string[] {
 }
 
 export function validateManifest(value: unknown, expected: ManifestExpectations = {}): LeanWasmManifest {
-  const input = object(value, "manifest");
+  const input = exactObject(value, "manifest", [
+    "schemaVersion", "runtimeAbi", "id", "leanVersion", "leanRevision", "target", "wordBits",
+    "profile", "files", "sha256", "features", "capabilities", "entryModule", "modules", "exports",
+    "moduleData",
+  ]);
   if (input.schemaVersion !== MANIFEST_SCHEMA_VERSION) {
     throw new ManifestError(`unsupported manifest schema ${String(input.schemaVersion)}`);
   }
@@ -103,13 +119,13 @@ export function validateManifest(value: unknown, expected: ManifestExpectations 
     throw new ManifestError(`unsupported deployment profile ${String(input.profile)}`);
   }
   const profile = input.profile as DeploymentProfile;
-  const filesInput = object(input.files, "manifest.files");
+  const filesInput = exactObject(input.files, "manifest.files", ["glue", "wasm", "types"]);
   const files = Object.freeze({
     glue: string(filesInput.glue, "manifest.files.glue"),
     wasm: string(filesInput.wasm, "manifest.files.wasm"),
     types: string(filesInput.types, "manifest.files.types"),
   });
-  const featuresInput = object(input.features, "manifest.features");
+  const featuresInput = exactObject(input.features, "manifest.features", ["memoryGrowth", "threads", "exceptions"]);
   if (featuresInput.exceptions !== "wasm") {
     throw new ManifestError(`unsupported exception model ${String(featuresInput.exceptions)}`);
   }
@@ -123,23 +139,36 @@ export function validateManifest(value: unknown, expected: ManifestExpectations 
   for (const capability of declaredCapabilities) {
     if (!capabilities.has(capability)) throw new ManifestError(`unsupported browser capability ${capability}`);
   }
-  let sha256: Readonly<{ wasm: string }> | undefined;
+  let sha256: Readonly<{ glue: string; wasm: string }> | undefined;
   if (input.sha256 !== undefined) {
-    const checksums = object(input.sha256, "manifest.sha256");
+    const checksums = exactObject(input.sha256, "manifest.sha256", ["glue", "wasm"]);
+    const glue = string(checksums.glue, "manifest.sha256.glue").toLowerCase();
     const wasm = string(checksums.wasm, "manifest.sha256.wasm").toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(glue)) throw new ManifestError("manifest.sha256.glue must contain 64 hexadecimal characters");
     if (!/^[0-9a-f]{64}$/.test(wasm)) throw new ManifestError("manifest.sha256.wasm must contain 64 hexadecimal characters");
-    sha256 = Object.freeze({ wasm });
+    sha256 = Object.freeze({ glue, wasm });
+  }
+  if (profile === "application" && sha256 === undefined) {
+    throw new ManifestError("application manifests must authenticate both Emscripten glue and WebAssembly");
   }
   const entryModule = input.entryModule === undefined ? undefined : string(input.entryModule, "manifest.entryModule");
   const modules = Object.freeze(stringArray(input.modules, "manifest.modules"));
   if (new Set(modules).size !== modules.length) throw new ManifestError("manifest.modules contains duplicates");
   const exports = Object.freeze(stringArray(input.exports, "manifest.exports"));
   if (new Set(exports).size !== exports.length) throw new ManifestError("manifest.exports contains duplicates");
+  for (const name of exports) {
+    if (!/^_[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
+      throw new ManifestError(`manifest.exports contains invalid Emscripten export ${name}`);
+    }
+  }
   if (entryModule !== undefined && !modules.includes(entryModule)) {
     throw new ManifestError("manifest.entryModule must name a module in manifest.modules");
   }
   let moduleData: readonly string[] | undefined;
   if (input.moduleData !== undefined) moduleData = Object.freeze(stringArray(input.moduleData, "manifest.moduleData"));
+  if (moduleData !== undefined && new Set(moduleData).size !== moduleData.length) {
+    throw new ManifestError("manifest.moduleData contains duplicates");
+  }
   if (profile === "application" && moduleData !== undefined && moduleData.length !== 0) {
     throw new ManifestError("application manifests cannot ship Lean module data");
   }

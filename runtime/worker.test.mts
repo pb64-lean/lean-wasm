@@ -10,6 +10,7 @@ import type { WorkerTransport } from "./worker-transport.mjs";
 class LoopbackTransport implements WorkerTransport {
   peer?: LoopbackTransport;
   readonly listeners = new Set<(message: unknown) => void>();
+  readonly errorListeners = new Set<(error: unknown) => void>();
   terminated = false;
 
   post(message: unknown, transfer: readonly Transferable[] = []): void {
@@ -25,6 +26,15 @@ class LoopbackTransport implements WorkerTransport {
   onMessage(listener: (message: unknown) => void): () => void {
     this.listeners.add(listener);
     return () => { this.listeners.delete(listener); };
+  }
+
+  onError(listener: (error: unknown) => void): () => void {
+    this.errorListeners.add(listener);
+    return () => { this.errorListeners.delete(listener); };
+  }
+
+  fail(error: unknown): void {
+    for (const listener of [...this.errorListeners]) listener(error);
   }
 
   terminate(): void { this.terminated = true; }
@@ -95,4 +105,44 @@ test("worker protocol validates identifiers, methods, and message limits", () =>
     body: Uint8Array.of(1, 2),
   }, 1), /exceeds 1 byte/);
   assert.equal(parseWorkerMessage({ protocol: "another/protocol", id: 1, kind: "cancel" }), null);
+});
+
+test("worker transport and protocol failures close clients deterministically", async () => {
+  const [clientTransport] = transportPair();
+  const client = new WorkerClient(clientTransport);
+  await assert.rejects(() => client.call("bad method", Uint8Array.of()), /unsupported characters/);
+  assert.equal(client.closed, false);
+  const pending = client.call("echo", Uint8Array.of(1));
+  clientTransport.fail(new Error("worker crashed"));
+  await assert.rejects(pending, (error: unknown) =>
+    error instanceof WorkerProtocolError && error.code === "transport-failed");
+  assert.equal(client.closed, true);
+  await assert.rejects(() => client.call("echo", Uint8Array.of()), /worker client is closed/);
+});
+
+test("worker hosts answer malformed correlated requests and contain post failures", async () => {
+  const [clientTransport, hostTransport] = transportPair();
+  const received: unknown[] = [];
+  clientTransport.onMessage(message => received.push(message));
+  const host = new WorkerHost(hostTransport, { echo: body => body });
+  clientTransport.post({
+    protocol: "lean-wasm/worker/1",
+    kind: "request",
+    id: 7,
+    method: "bad method",
+    body: Uint8Array.of(),
+  });
+  await new Promise<void>(resolve => setTimeout(resolve, 0));
+  assert.equal((received[0] as { id: number }).id, 7);
+  assert.equal((received[0] as { ok: boolean }).ok, false);
+
+  hostTransport.terminated = true;
+  assert.doesNotThrow(() => hostTransport.listeners.forEach(listener => listener({
+    protocol: "lean-wasm/worker/1",
+    kind: "request",
+    id: 8,
+    method: "missing",
+    body: Uint8Array.of(),
+  })));
+  assert.equal(host.disposed, true);
 });

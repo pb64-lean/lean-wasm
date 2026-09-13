@@ -12,15 +12,24 @@ export class ResourceScope implements ScopedResource {
   readonly #cleanups: Cleanup[] = [];
   #state: ResourceScopeState = "active";
   #disposal?: Promise<void>;
+  #detachParent?: () => void;
 
   get signal(): AbortSignal { return this.#controller.signal; }
   get state(): ResourceScopeState { return this.#state; }
   get active(): boolean { return this.#state === "active"; }
 
-  defer(cleanup: Cleanup): void {
+  /** Registers a cleanup and returns an idempotent function that unregisters it. */
+  defer(cleanup: Cleanup): () => void {
     if (typeof cleanup !== "function") throw new TypeError("cleanup must be a function");
     if (!this.active) throw new Error("resource scope is not active");
     this.#cleanups.push(cleanup);
+    let registered = true;
+    return () => {
+      if (!registered) return;
+      registered = false;
+      const index = this.#cleanups.indexOf(cleanup);
+      if (index !== -1) this.#cleanups.splice(index, 1);
+    };
   }
 
   use<Resource extends ScopedResource>(resource: Resource): Resource {
@@ -30,7 +39,7 @@ export class ResourceScope implements ScopedResource {
 
   fork(): ResourceScope {
     const child = new ResourceScope();
-    this.defer(() => child.dispose());
+    child.#detachParent = this.defer(() => child.dispose());
     return child;
   }
 
@@ -45,8 +54,12 @@ export class ResourceScope implements ScopedResource {
   dispose(reason?: unknown): Promise<void> {
     if (this.#disposal !== undefined) return this.#disposal;
     this.#state = "disposing";
+    // Install the single disposal promise before abort dispatch. Abort listeners
+    // run synchronously and are allowed to call dispose themselves.
+    this.#disposal = Promise.resolve().then(() => this.#runCleanups());
+    this.#detachParent?.();
+    this.#detachParent = undefined;
     this.#controller.abort(reason);
-    this.#disposal = this.#runCleanups();
     return this.#disposal;
   }
 

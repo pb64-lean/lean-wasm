@@ -1,12 +1,14 @@
 import { HostProtocolError } from "./errors.mjs";
 import type { OpaqueHandle } from "./handles.mjs";
+import { parseStrictJson, StrictJsonError } from "./strict-json.mjs";
 
 export const HOST_PROTOCOL_VERSION = 1 as const;
 export const DEFAULT_HOST_JSON_LIMIT = 16 * 1024 * 1024;
 export const DEFAULT_HOST_BINARY_LIMIT = 8 * 1024 * 1024;
 
 export type HostErrorCode = "malformed" | "unavailable" | "invalidHandle" | "disposed" | "cancelled" | "hostException";
-export type HttpVersionWire = "HTTP/1.0" | "HTTP/1.1" | "HTTP/2.0" | "HTTP/3.0";
+/** Fetch has no protocol-version selector; HTTP/1.1 is the wire-format sentinel for Std.Http. */
+export type HttpVersionWire = "HTTP/1.1";
 export type ConsoleLevelWire = "debug" | "info" | "warning" | "error";
 export type StorageAreaWire = "session" | "local";
 
@@ -32,9 +34,14 @@ export type HostOperationWire =
   | { readonly kind: "fetch"; readonly request: HostFetchRequestWire }
   | { readonly kind: "storageGet"; readonly area: StorageAreaWire; readonly key: string }
   | { readonly kind: "storageSet"; readonly area: StorageAreaWire; readonly key: string; readonly value: string }
+  | { readonly kind: "storageRemove"; readonly area: StorageAreaWire; readonly key: string }
   | { readonly kind: "randomBytes"; readonly count: string }
   | { readonly kind: "workerCall"; readonly worker: OpaqueHandle; readonly payload: string }
   | { readonly kind: "readFile"; readonly path: string }
+  | { readonly kind: "writeFile"; readonly path: string; readonly contents: string }
+  | { readonly kind: "removeFile"; readonly path: string }
+  | { readonly kind: "domQuery"; readonly selector: string }
+  | { readonly kind: "domCreate"; readonly tagName: string }
   | HostDomCallWire;
 
 export interface HostRequestWire {
@@ -66,16 +73,17 @@ export type HostCompletionWire =
   | { readonly version: typeof HOST_PROTOCOL_VERSION; readonly requestId: string; readonly kind: "failure"; readonly error: HostFailureWire };
 
 export interface HostProtocolLimits {
+  /** Maximum JSON document length in Unicode scalar values. */
   readonly maxJsonChars?: number;
   readonly maxBinaryBytes?: number;
-  readonly maxTextChars?: number;
+  readonly maxTextScalars?: number;
   readonly maxHeaders?: number;
 }
 
 interface RequiredLimits {
   readonly maxJsonChars: number;
   readonly maxBinaryBytes: number;
-  readonly maxTextChars: number;
+  readonly maxTextScalars: number;
   readonly maxHeaders: number;
 }
 
@@ -83,7 +91,7 @@ const u64Maximum = (1n << 64n) - 1n;
 const base64Alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 const base64Values = new Map([...base64Alphabet].map((character, index) => [character, index]));
 const hostErrorCodes = new Set<HostErrorCode>(["malformed", "unavailable", "invalidHandle", "disposed", "cancelled", "hostException"]);
-const httpVersions = new Set<HttpVersionWire>(["HTTP/1.0", "HTTP/1.1", "HTTP/2.0", "HTTP/3.0"]);
+const httpVersions = new Set<HttpVersionWire>(["HTTP/1.1"]);
 const consoleLevels = new Set<ConsoleLevelWire>(["debug", "info", "warning", "error"]);
 const storageAreas = new Set<StorageAreaWire>(["session", "local"]);
 
@@ -97,7 +105,7 @@ function resolveLimits(options: HostProtocolLimits): RequiredLimits {
   return {
     maxJsonChars: positive(options.maxJsonChars, DEFAULT_HOST_JSON_LIMIT, "maxJsonChars"),
     maxBinaryBytes: positive(options.maxBinaryBytes, DEFAULT_HOST_BINARY_LIMIT, "maxBinaryBytes"),
-    maxTextChars: positive(options.maxTextChars, 1024 * 1024, "maxTextChars"),
+    maxTextScalars: positive(options.maxTextScalars, 1024 * 1024, "maxTextScalars"),
     maxHeaders: positive(options.maxHeaders, 256, "maxHeaders"),
   };
 }
@@ -111,9 +119,25 @@ function record(value: unknown, label: string, fields: readonly string[]): Recor
   return result;
 }
 
+function scalarLength(value: string, label: string): number {
+  let count = 0;
+  for (let index = 0; index < value.length; count += 1) {
+    const first = value.charCodeAt(index++);
+    if (first >= 0xd800 && first <= 0xdbff) {
+      const second = value.charCodeAt(index++);
+      if (!(second >= 0xdc00 && second <= 0xdfff)) throw new HostProtocolError(`${label} contains an unpaired UTF-16 surrogate`);
+    } else if (first >= 0xdc00 && first <= 0xdfff) {
+      throw new HostProtocolError(`${label} contains an unpaired UTF-16 surrogate`);
+    }
+  }
+  return count;
+}
+
 function text(value: unknown, label: string, maximum: number, allowEmpty = true): string {
-  if (typeof value !== "string" || value.length > maximum || (!allowEmpty && value.length === 0)) {
-    throw new HostProtocolError(`${label} must be ${allowEmpty ? "at most" : "between 1 and"} ${maximum} characters`);
+  if (typeof value !== "string") throw new HostProtocolError(`${label} must be text`);
+  const length = scalarLength(value, label);
+  if (length > maximum || (!allowEmpty && length === 0)) {
+    throw new HostProtocolError(`${label} must contain ${allowEmpty ? "at most" : "between 1 and"} ${maximum} Unicode scalar values`);
   }
   return value;
 }
@@ -149,8 +173,8 @@ function header(value: unknown, label: string, maximum: number): HostHeaderWire 
   const name = text(input.name, `${label}.name`, 256, false);
   if (!/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(name)) throw new HostProtocolError(`${label}.name is not an HTTP token`);
   const valueText = text(input.value, `${label}.value`, maximum);
-  if (valueText.includes(String.fromCharCode(0)) || valueText.includes(String.fromCharCode(13)) || valueText.includes(String.fromCharCode(10))) {
-    throw new HostProtocolError(`${label}.value contains a forbidden control character`);
+  if (!/^(?:|[\x21-\x7e]|[\x21-\x7e][\t\x20-\x7e]*[\x21-\x7e])$/.test(valueText)) {
+    throw new HostProtocolError(`${label}.value is not a canonical HTTP field value`);
   }
   return Object.freeze({ name, value: valueText });
 }
@@ -193,7 +217,7 @@ export function decodeBase64Url(value: unknown, label = "base64url value", maxim
 
 function decodeHeaderArray(value: unknown, label: string, options: RequiredLimits): readonly HostHeaderWire[] {
   if (!Array.isArray(value) || value.length > options.maxHeaders) throw new HostProtocolError(`${label} must contain at most ${options.maxHeaders} entries`);
-  return Object.freeze(value.map((item, index) => header(item, `${label}[${index}]`, options.maxTextChars)));
+  return Object.freeze(value.map((item, index) => header(item, `${label}[${index}]`, options.maxTextScalars)));
 }
 
 function fetchRequest(value: unknown, options: RequiredLimits): HostFetchRequestWire {
@@ -203,7 +227,7 @@ function fetchRequest(value: unknown, options: RequiredLimits): HostFetchRequest
   const body = text(input.body, "host request operation.request.body", Math.ceil(options.maxBinaryBytes * 4 / 3));
   decodeBase64Url(body, "host request operation.request.body", options.maxBinaryBytes);
   return Object.freeze({
-    url: text(input.url, "host request operation.request.url", options.maxTextChars, false),
+    url: text(input.url, "host request operation.request.url", options.maxTextScalars, false),
     method,
     version: choice(input.version, "host request operation.request.version", httpVersions),
     headers: decodeHeaderArray(input.headers, "host request operation.request.headers", options),
@@ -217,7 +241,7 @@ function decodeOperation(value: unknown, options: RequiredLimits): HostOperation
   switch (kind) {
     case "consoleWrite": {
       const input = record(value, "host request operation", ["kind", "level", "message"]);
-      return Object.freeze({ kind, level: choice(input.level, "host request operation.level", consoleLevels), message: text(input.message, "host request operation.message", options.maxTextChars) });
+      return Object.freeze({ kind, level: choice(input.level, "host request operation.level", consoleLevels), message: text(input.message, "host request operation.message", options.maxTextScalars) });
     }
     case "monotonicNanos": record(value, "host request operation", ["kind"]); return Object.freeze({ kind });
     case "sleep": {
@@ -228,11 +252,15 @@ function decodeOperation(value: unknown, options: RequiredLimits): HostOperation
     case "fetch": { const input = record(value, "host request operation", ["kind", "request"]); return Object.freeze({ kind, request: fetchRequest(input.request, options) }); }
     case "storageGet": {
       const input = record(value, "host request operation", ["kind", "area", "key"]);
-      return Object.freeze({ kind, area: choice(input.area, "host request operation.area", storageAreas), key: text(input.key, "host request operation.key", options.maxTextChars) });
+      return Object.freeze({ kind, area: choice(input.area, "host request operation.area", storageAreas), key: text(input.key, "host request operation.key", options.maxTextScalars) });
     }
     case "storageSet": {
       const input = record(value, "host request operation", ["kind", "area", "key", "value"]);
-      return Object.freeze({ kind, area: choice(input.area, "host request operation.area", storageAreas), key: text(input.key, "host request operation.key", options.maxTextChars), value: text(input.value, "host request operation.value", options.maxTextChars) });
+      return Object.freeze({ kind, area: choice(input.area, "host request operation.area", storageAreas), key: text(input.key, "host request operation.key", options.maxTextScalars), value: text(input.value, "host request operation.value", options.maxTextScalars) });
+    }
+    case "storageRemove": {
+      const input = record(value, "host request operation", ["kind", "area", "key"]);
+      return Object.freeze({ kind, area: choice(input.area, "host request operation.area", storageAreas), key: text(input.key, "host request operation.key", options.maxTextScalars) });
     }
     case "randomBytes": {
       const input = record(value, "host request operation", ["kind", "count"]);
@@ -246,19 +274,34 @@ function decodeOperation(value: unknown, options: RequiredLimits): HostOperation
       return Object.freeze({ kind, worker: handle(input.worker, "host request operation.worker"), payload });
     }
     case "readFile": { const input = record(value, "host request operation", ["kind", "path"]); return Object.freeze({ kind, path: text(input.path, "host request operation.path", 4096, false) }); }
+    case "writeFile": {
+      const input = record(value, "host request operation", ["kind", "path", "contents"]);
+      const contents = text(input.contents, "host request operation.contents", Math.ceil(options.maxBinaryBytes * 4 / 3));
+      decodeBase64Url(contents, "host request operation.contents", options.maxBinaryBytes);
+      return Object.freeze({ kind, path: text(input.path, "host request operation.path", 4096, false), contents });
+    }
+    case "removeFile": { const input = record(value, "host request operation", ["kind", "path"]); return Object.freeze({ kind, path: text(input.path, "host request operation.path", 4096, false) }); }
+    case "domQuery": {
+      const input = record(value, "host request operation", ["kind", "selector"]);
+      return Object.freeze({ kind, selector: text(input.selector, "host request operation.selector", 4096, false) });
+    }
+    case "domCreate": {
+      const input = record(value, "host request operation", ["kind", "tagName"]);
+      return Object.freeze({ kind, tagName: text(input.tagName, "host request operation.tagName", 256, false) });
+    }
     case "domCall": {
       const input = record(value, "host request operation", ["kind", "target", "operation", "payload"]);
       const target = handle(input.target, "host request operation.target");
       switch (input.operation) {
         case "setText": {
           const payload = record(input.payload, "host request operation.payload", ["value"]);
-          return Object.freeze({ kind, target, operation: input.operation, payload: Object.freeze({ value: text(payload.value, "host request operation.payload.value", options.maxTextChars) }) });
+          return Object.freeze({ kind, target, operation: input.operation, payload: Object.freeze({ value: text(payload.value, "host request operation.payload.value", options.maxTextScalars) }) });
         }
         case "setAttribute": {
           const payload = record(input.payload, "host request operation.payload", ["name", "value"]);
           return Object.freeze({ kind, target, operation: input.operation, payload: Object.freeze({
             name: text(payload.name, "host request operation.payload.name", 256, false),
-            value: text(payload.value, "host request operation.payload.value", options.maxTextChars),
+            value: text(payload.value, "host request operation.payload.value", options.maxTextScalars),
           }) });
         }
         case "appendChild": {
@@ -276,9 +319,15 @@ function decodeOperation(value: unknown, options: RequiredLimits): HostOperation
 }
 
 function parseJson(value: string, options: RequiredLimits, label: string): unknown {
-  if (value.length > options.maxJsonChars) throw new HostProtocolError(`${label} exceeds ${options.maxJsonChars} characters`);
-  try { return JSON.parse(value) as unknown; }
-  catch (error) { throw new HostProtocolError(`${label} is not valid JSON`, error); }
+  if (scalarLength(value, label) > options.maxJsonChars) {
+    throw new HostProtocolError(`${label} exceeds ${options.maxJsonChars} Unicode scalar values`);
+  }
+  try {
+    return parseStrictJson(value);
+  } catch (error) {
+    if (error instanceof StrictJsonError) throw new HostProtocolError(`${label} ${error.message}`, error);
+    throw new HostProtocolError(`${label} is not valid JSON`, error);
+  }
 }
 
 export function decodeHostRequest(value: unknown, optionsInput: HostProtocolLimits = {}): HostRequestWire {
@@ -292,15 +341,21 @@ export function decodeHostRequest(value: unknown, optionsInput: HostProtocolLimi
 
 function fetchResponse(value: unknown, options: RequiredLimits): HostFetchResponseWire {
   const input = record(value, "host completion fetch response", ["url", "status", "statusText", "headers", "body"]);
-  if (!Number.isInteger(input.status) || (input.status as number) < 0 || (input.status as number) > 999) {
-    throw new HostProtocolError("host completion fetch response.status is invalid");
+  if (!Number.isInteger(input.status) || (input.status as number) < 100 || (input.status as number) > 999) {
+    throw new HostProtocolError("host completion fetch response.status must be a three-digit HTTP status");
   }
   const body = text(input.body, "host completion fetch response.body", Math.ceil(options.maxBinaryBytes * 4 / 3));
   decodeBase64Url(body, "host completion fetch response.body", options.maxBinaryBytes);
   return Object.freeze({
-    url: text(input.url, "host completion fetch response.url", options.maxTextChars),
+    url: text(input.url, "host completion fetch response.url", options.maxTextScalars),
     status: input.status as number,
-    statusText: text(input.statusText, "host completion fetch response.statusText", 1024),
+    statusText: (() => {
+      const value = text(input.statusText, "host completion fetch response.statusText", 1024);
+      if (!/^[\t\x20-\x7e]*$/.test(value)) {
+        throw new HostProtocolError("host completion fetch response.statusText is not a valid HTTP reason phrase");
+      }
+      return value;
+    })(),
     headers: decodeHeaderArray(input.headers, "host completion fetch response.headers", options),
     body,
   });
@@ -313,7 +368,7 @@ function decodeHostValue(value: unknown, options: RequiredLimits): HostValueWire
     case "unit": record(value, "host completion value", ["kind"]); return Object.freeze({ kind });
     case "text": {
       const input = record(value, "host completion value", ["kind", "value"]);
-      return Object.freeze({ kind, value: text(input.value, "host completion value.value", options.maxTextChars) });
+      return Object.freeze({ kind, value: text(input.value, "host completion value.value", options.maxTextScalars) });
     }
     case "bytes": {
       const input = record(value, "host completion value", ["kind", "value"]);
@@ -360,7 +415,7 @@ export function decodeHostCompletion(value: unknown, optionsInput: HostProtocolL
       kind,
       error: Object.freeze({
         code: choice(error.code, "host completion.error.code", hostErrorCodes),
-        message: text(error.message, "host completion.error.message", options.maxTextChars),
+        message: text(error.message, "host completion.error.message", options.maxTextScalars),
       }),
     });
   }
@@ -368,18 +423,30 @@ export function decodeHostCompletion(value: unknown, optionsInput: HostProtocolL
 }
 
 export function encodeHostRequest(value: HostRequestWire, options: HostProtocolLimits = {}): string {
-  return JSON.stringify(decodeHostRequest(value, options));
+  const encoded = JSON.stringify(decodeHostRequest(value, options));
+  const maximum = resolveLimits(options).maxJsonChars;
+  if (scalarLength(encoded, "host request") > maximum) {
+    throw new HostProtocolError(`host request exceeds ${maximum} Unicode scalar values`);
+  }
+  return encoded;
 }
 
 export function encodeHostCompletion(value: HostCompletionWire, options: HostProtocolLimits = {}): string {
-  return JSON.stringify(decodeHostCompletion(value, options));
+  const encoded = JSON.stringify(decodeHostCompletion(value, options));
+  const maximum = resolveLimits(options).maxJsonChars;
+  if (scalarLength(encoded, "host completion") > maximum) {
+    throw new HostProtocolError(`host completion exceeds ${maximum} Unicode scalar values`);
+  }
+  return encoded;
 }
 
 export function tryReadRequestId(value: unknown, maxJsonChars = DEFAULT_HOST_JSON_LIMIT): string | undefined {
   let candidate = value;
   if (typeof value === "string") {
-    if (value.length > maxJsonChars) return undefined;
-    try { candidate = JSON.parse(value) as unknown; } catch { return undefined; }
+    try {
+      if (scalarLength(value, "host request") > maxJsonChars) return undefined;
+      candidate = parseStrictJson(value);
+    } catch { return undefined; }
   }
   if (candidate === null || typeof candidate !== "object" || Array.isArray(candidate)) return undefined;
   const requestId = (candidate as Record<string, unknown>).requestId;

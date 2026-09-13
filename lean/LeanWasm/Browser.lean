@@ -1,0 +1,591 @@
+import LeanWasm.Protocol
+import LeanWasm.Json
+import Std.Http.Data
+
+namespace LeanWasm.Browser
+
+inductive Capability where
+  | console
+  | monotonicClock
+  | timer
+  | fetch
+  | storage
+  | random
+  | worker
+  | virtualFileSystem
+  | dom
+  deriving BEq, DecidableEq, Repr
+
+def Capability.wireName : Capability → String
+  | .console => "console"
+  | .monotonicClock => "monotonic-clock"
+  | .timer => "timer"
+  | .fetch => "fetch"
+  | .storage => "storage"
+  | .random => "random"
+  | .worker => "worker"
+  | .virtualFileSystem => "virtual-filesystem"
+  | .dom => "dom"
+
+structure CapabilitySet where
+  values : Array Capability := #[]
+  deriving BEq, Repr
+
+def CapabilitySet.supports (set : CapabilitySet) (capability : Capability) : Bool :=
+  set.values.any (· == capability)
+
+/-- A generation prevents a stale JavaScript handle from naming a reused slot. -/
+structure Handle where
+  slot : UInt32
+  generation : UInt32
+  deriving BEq, DecidableEq, Repr
+
+structure Scope where
+  slot : UInt32
+  generation : UInt32
+  deriving BEq, DecidableEq, Repr
+
+inductive ResourceKind where
+  | callback
+  | timer
+  | fetch
+  | worker
+  | file
+  | domNode
+  | hostObject
+  deriving BEq, DecidableEq, Repr
+
+structure RetainedResource where
+  scope : Scope
+  handle : Handle
+  kind : ResourceKind
+  deriving BEq, Repr
+
+inductive ConsoleLevel where
+  | debug
+  | info
+  | warning
+  | error
+  deriving BEq, DecidableEq, Repr
+
+/--
+The URL is separate because browser Fetch accepts absolute URL forms and schemes beyond the HTTP
+request-target grammar. Method, headers, and body retain their `Std.Http` representations. The
+separate URL is authoritative over the request head's URI, and process-local `extensions` metadata
+is not serialized. The request-line version must be `.v11`, used only as a compatibility sentinel:
+Fetch chooses the transport protocol and does not expose a version selector.
+-/
+structure FetchRequest where
+  url : String
+  request : Std.Http.Request ByteArray
+
+/--
+The final URL records redirects. Fetch does not expose the negotiated HTTP version, so this type
+retains the standard status and headers without inventing a response-line version.
+-/
+structure FetchResponse where
+  url : String
+  status : Std.Http.Status
+  headers : Std.Http.Headers := .empty
+  body : ByteArray
+
+/-- Build a standard response only when the caller can supply an appropriate protocol version. -/
+def FetchResponse.toHttpResponse (response : FetchResponse) (version : Std.Http.Version) :
+    Std.Http.Response ByteArray := {
+  line := { status := response.status, version, headers := response.headers }
+  body := response.body
+}
+
+inductive StorageArea where
+  | session
+  | local
+  deriving BEq, DecidableEq, Repr
+
+/-- DOM mutations applied to an existing generation-tagged node handle. -/
+inductive DomOperation where
+  | setText (value : String)
+  | setAttribute (name value : String)
+  | appendChild (child : Handle)
+  | remove
+  deriving BEq, Repr
+
+inductive HostCall where
+  | consoleWrite (level : ConsoleLevel) (message : String)
+  | monotonicNanos
+  | sleep (milliseconds : UInt64)
+  | fetch (request : FetchRequest)
+  | storageGet (area : StorageArea) (key : String)
+  | storageSet (area : StorageArea) (key value : String)
+  | storageRemove (area : StorageArea) (key : String)
+  | randomBytes (count : Nat)
+  | workerCall (worker : Handle) (payload : ByteArray)
+  | readFile (path : String)
+  | writeFile (path : String) (contents : ByteArray)
+  | removeFile (path : String)
+  /-- Returns `.handle` for a match and `.unit` when no element matches. -/
+  | domQuery (selector : String)
+  /-- Creates a detached element and returns its scope-owned `.handle`. -/
+  | domCreate (tagName : String)
+  | domCall (target : Handle) (operation : DomOperation)
+
+def HostCall.capability : HostCall → Capability
+  | .consoleWrite _ _ => .console
+  | .monotonicNanos => .monotonicClock
+  | .sleep _ => .timer
+  | .fetch _ => .fetch
+  | .storageGet _ _ | .storageSet _ _ _ | .storageRemove _ _ => .storage
+  | .randomBytes _ => .random
+  | .workerCall _ _ => .worker
+  | .readFile _ | .writeFile _ _ | .removeFile _ => .virtualFileSystem
+  | .domQuery _ | .domCreate _ | .domCall _ _ => .dom
+
+structure HostRequest where
+  requestId : UInt64
+  scope : Scope
+  call : HostCall
+
+inductive HostValue where
+  | unit
+  | text (value : String)
+  | bytes (value : ByteArray)
+  | timestamp (nanoseconds : UInt64)
+  | fetchResponse (value : FetchResponse)
+  | handle (value : Handle)
+
+inductive HostErrorCode where
+  | malformed
+  | unavailable
+  | invalidHandle
+  | disposed
+  | cancelled
+  | hostException
+  deriving BEq, DecidableEq, Repr
+
+structure HostError where
+  code : HostErrorCode
+  message : String
+  deriving BEq, Repr
+
+inductive HostCompletion where
+  | success (requestId : UInt64) (value : HostValue)
+  | failure (requestId : UInt64) (error : HostError)
+
+namespace Wire
+
+def version : UInt32 := 1
+
+private def handleJson (handle : Handle) : String :=
+  "{\"slot\":" ++ toString handle.slot ++
+  ",\"generation\":" ++ toString handle.generation ++ "}"
+
+private def scopeJson (scope : Scope) : String :=
+  "{\"slot\":" ++ toString scope.slot ++
+  ",\"generation\":" ++ toString scope.generation ++ "}"
+
+private def base64Alphabet : Array Char :=
+  "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_".toList.toArray
+
+private def base64Digit (value : Nat) : Char :=
+  base64Alphabet[value % 64]!
+
+/-- RFC 4648 base64url without padding, used for byte strings in the host protocol. -/
+def base64Url (bytes : ByteArray) : String := Id.run do
+  let mut output := ""
+  let mut index := 0
+  while index < bytes.size do
+    let first := bytes[index]!.toNat
+    let hasSecond := index + 1 < bytes.size
+    let hasThird := index + 2 < bytes.size
+    let second := if hasSecond then bytes[index + 1]!.toNat else 0
+    let third := if hasThird then bytes[index + 2]!.toNat else 0
+    output := output.push (base64Digit (first / 4))
+    output := output.push (base64Digit ((first % 4) * 16 + second / 16))
+    if hasSecond then
+      output := output.push (base64Digit ((second % 16) * 4 + third / 64))
+    if hasThird then
+      output := output.push (base64Digit (third % 64))
+    index := index + 3
+  return output
+
+private def base64Value? (character : Char) : Option Nat :=
+  if 'A' ≤ character && character ≤ 'Z' then
+    some (character.val - 'A'.val).toNat
+  else if 'a' ≤ character && character ≤ 'z' then
+    some ((character.val - 'a'.val).toNat + 26)
+  else if '0' ≤ character && character ≤ '9' then
+    some ((character.val - '0'.val).toNat + 52)
+  else if character == '-' then
+    some 62
+  else if character == '_' then
+    some 63
+  else
+    none
+
+/-- Decode canonical RFC 4648 base64url without padding, with a pre-allocation byte limit. -/
+def decodeBase64Url (encoded : String) (maximumBytes : Nat := 8 * 1024 * 1024) :
+    Except String ByteArray := do
+  if encoded.length % 4 == 1 then
+    throw "base64url value has an invalid length"
+  let decodedSize := encoded.length * 6 / 8
+  if decodedSize > maximumBytes then
+    throw s!"base64url value exceeds {maximumBytes} decoded bytes"
+  let mut output := ByteArray.mk #[]
+  let mut accumulator := 0
+  let mut bits := 0
+  for character in encoded.toList do
+    let some value := base64Value? character
+      | throw "base64url value contains an invalid character"
+    accumulator := accumulator * 64 + value
+    bits := bits + 6
+    if bits ≥ 8 then
+      bits := bits - 8
+      output := output.push ((accumulator / (2 ^ bits)) % 256).toUInt8
+      accumulator := accumulator % (2 ^ bits)
+  if accumulator != 0 || base64Url output != encoded then
+    throw "base64url value is not canonical"
+  return output
+
+private def headerJson (header : Std.Http.Header.Name × Std.Http.Header.Value) : String :=
+  "{\"name\":" ++ LeanWasm.Wire.jsonString (toString header.1) ++
+  ",\"value\":" ++ LeanWasm.Wire.jsonString (toString header.2) ++ "}"
+
+private def fetchRequestJson (request : FetchRequest) : String :=
+  let headers := request.request.line.headers.toList.map headerJson
+  "{\"url\":" ++ LeanWasm.Wire.jsonString request.url ++
+  ",\"method\":" ++ LeanWasm.Wire.jsonString (toString request.request.line.method) ++
+  ",\"version\":" ++ LeanWasm.Wire.jsonString (toString request.request.line.version) ++
+  ",\"headers\":[" ++ String.intercalate "," headers ++ "]" ++
+  ",\"body\":" ++ LeanWasm.Wire.jsonString (base64Url request.request.body) ++ "}"
+
+private def domOperationJson : DomOperation → String × String
+  | .setText value =>
+    ("setText", "{\"value\":" ++ LeanWasm.Wire.jsonString value ++ "}")
+  | .setAttribute name value =>
+    ("setAttribute", "{\"name\":" ++ LeanWasm.Wire.jsonString name ++
+      ",\"value\":" ++ LeanWasm.Wire.jsonString value ++ "}")
+  | .appendChild child =>
+    ("appendChild", "{\"child\":" ++ handleJson child ++ "}")
+  | .remove => ("remove", "null")
+
+private def operationJson : HostCall → String
+  | .consoleWrite level message =>
+    let level := match level with
+      | .debug => "debug"
+      | .info => "info"
+      | .warning => "warning"
+      | .error => "error"
+    "{\"kind\":\"consoleWrite\",\"level\":" ++ LeanWasm.Wire.jsonString level ++
+      ",\"message\":" ++ LeanWasm.Wire.jsonString message ++ "}"
+  | .monotonicNanos => "{\"kind\":\"monotonicNanos\"}"
+  | .sleep milliseconds =>
+    "{\"kind\":\"sleep\",\"milliseconds\":\"" ++ toString milliseconds ++ "\"}"
+  | .fetch request => "{\"kind\":\"fetch\",\"request\":" ++ fetchRequestJson request ++ "}"
+  | .storageGet area key =>
+    let area := match area with | .session => "session" | .local => "local"
+    "{\"kind\":\"storageGet\",\"area\":\"" ++ area ++
+      "\",\"key\":" ++ LeanWasm.Wire.jsonString key ++ "}"
+  | .storageSet area key value =>
+    let area := match area with | .session => "session" | .local => "local"
+    "{\"kind\":\"storageSet\",\"area\":\"" ++ area ++
+      "\",\"key\":" ++ LeanWasm.Wire.jsonString key ++
+      ",\"value\":" ++ LeanWasm.Wire.jsonString value ++ "}"
+  | .storageRemove area key =>
+    let area := match area with | .session => "session" | .local => "local"
+    "{\"kind\":\"storageRemove\",\"area\":\"" ++ area ++
+      "\",\"key\":" ++ LeanWasm.Wire.jsonString key ++ "}"
+  | .randomBytes count =>
+    "{\"kind\":\"randomBytes\",\"count\":\"" ++ toString count ++ "\"}"
+  | .workerCall worker payload =>
+    "{\"kind\":\"workerCall\",\"worker\":" ++ handleJson worker ++
+      ",\"payload\":" ++ LeanWasm.Wire.jsonString (base64Url payload) ++ "}"
+  | .readFile path =>
+    "{\"kind\":\"readFile\",\"path\":" ++ LeanWasm.Wire.jsonString path ++ "}"
+  | .writeFile path contents =>
+    "{\"kind\":\"writeFile\",\"path\":" ++ LeanWasm.Wire.jsonString path ++
+      ",\"contents\":" ++ LeanWasm.Wire.jsonString (base64Url contents) ++ "}"
+  | .removeFile path =>
+    "{\"kind\":\"removeFile\",\"path\":" ++ LeanWasm.Wire.jsonString path ++ "}"
+  | .domQuery selector =>
+    "{\"kind\":\"domQuery\",\"selector\":" ++ LeanWasm.Wire.jsonString selector ++ "}"
+  | .domCreate tagName =>
+    "{\"kind\":\"domCreate\",\"tagName\":" ++ LeanWasm.Wire.jsonString tagName ++ "}"
+  | .domCall target operation =>
+    let (operation, payload) := domOperationJson operation
+    "{\"kind\":\"domCall\",\"target\":" ++ handleJson target ++
+      ",\"operation\":" ++ LeanWasm.Wire.jsonString operation ++
+      ",\"payload\":" ++ payload ++ "}"
+
+/-- Encode a typed host request for the asynchronous TypeScript effect provider. -/
+def HostRequest.encode (request : HostRequest) : Except String String := do
+  match request.call with
+  | .fetch fetchRequest =>
+    match fetchRequest.request.line.version with
+    | .v11 => pure ()
+    | _ => throw "browser Fetch requests require the HTTP/1.1 compatibility sentinel"
+  | _ => pure ()
+  return "{\"version\":" ++ toString version ++
+    ",\"requestId\":\"" ++ toString request.requestId ++ "\"" ++
+    ",\"scope\":" ++ scopeJson request.scope ++
+    ",\"operation\":" ++ operationJson request.call ++ "}"
+
+/-- Resource limits applied before and while decoding a host completion. -/
+structure CompletionDecodeLimits where
+  /-- Maximum encoded JSON input length in Unicode scalar values. -/
+  maxJsonChars : Nat := 16 * 1024 * 1024
+  maxBinaryBytes : Nat := 8 * 1024 * 1024
+  maxTextScalars : Nat := 1024 * 1024
+  maxHeaders : Nat := 256
+  maxDepth : Nat := 128
+
+private abbrev JsonMembers := Array (String × LeanWasm.Json.Value)
+
+private def jsonMembers (value : LeanWasm.Json.Value) (label : String) :
+    Except String JsonMembers :=
+  match value with
+  | .object members => pure members
+  | _ => throw s!"{label} must be an object"
+
+private def uniqueField (members : JsonMembers) (label name : String) :
+    Except String LeanWasm.Json.Value := do
+  let found := members.filter (fun member => member.1 == name)
+  match found.toList with
+  | [] => throw s!"{label}.{name} is required"
+  | [(_, value)] => return value
+  | _ => throw s!"{label}.{name} occurs more than once"
+
+private def exactObject (value : LeanWasm.Json.Value) (label : String)
+    (fields : Array String) : Except String JsonMembers := do
+  let members ← jsonMembers value label
+  let mut seen : Array String := #[]
+  for member in members do
+    if !fields.contains member.1 then
+      throw s!"{label} contains unknown field {member.1}"
+    if seen.contains member.1 then
+      throw s!"{label}.{member.1} occurs more than once"
+    seen := seen.push member.1
+  for field in fields do
+    if !seen.contains field then
+      throw s!"{label}.{field} is required"
+  return members
+
+private def jsonStringValue (value : LeanWasm.Json.Value) (label : String)
+    (maximum : Nat) : Except String String := do
+  let .string result := value
+    | throw s!"{label} must be a string"
+  if result.length > maximum then
+    throw s!"{label} exceeds {maximum} Unicode scalar values"
+  return result
+
+private def canonicalDecimal (source label : String) (maximumDigits : Nat) : Except String Nat := do
+  if source.isEmpty || source.length > maximumDigits then
+    throw s!"{label} must be a bounded canonical non-negative decimal string"
+  match source.toList with
+  | ['0'] => return 0
+  | first :: rest =>
+    if !('1' ≤ first && first ≤ '9') || !rest.all (fun c => '0' ≤ c && c ≤ '9') then
+      throw s!"{label} must be a canonical non-negative decimal string"
+    let some result := source.toNat?
+      | throw s!"{label} is not a decimal number"
+    return result
+  | [] => throw s!"{label} must not be empty"
+
+private def jsonNat (value : LeanWasm.Json.Value) (label : String)
+    (maximumDigits : Nat) : Except String Nat := do
+  let .number source := value
+    | throw s!"{label} must be a JSON number"
+  canonicalDecimal source label maximumDigits
+
+private def uint64String (value : LeanWasm.Json.Value) (label : String) :
+    Except String UInt64 := do
+  let source ← jsonStringValue value label 20
+  let result ← canonicalDecimal source label 20
+  if result > 18446744073709551615 then
+    throw s!"{label} is outside UInt64 range"
+  return result.toUInt64
+
+private def handleValue (value : LeanWasm.Json.Value) (label : String) : Except String Handle := do
+  let members ← exactObject value label #["slot", "generation"]
+  let slot ← jsonNat (← uniqueField members label "slot") (label ++ ".slot") 10
+  let generation ← jsonNat (← uniqueField members label "generation") (label ++ ".generation") 10
+  if slot > 4294967295 || generation > 4294967295 then
+    throw s!"{label} contains a value outside UInt32 range"
+  return { slot := slot.toUInt32, generation := generation.toUInt32 }
+
+private def headerValue (value : LeanWasm.Json.Value) (label : String)
+    (limits : CompletionDecodeLimits) :
+    Except String (Std.Http.Header.Name × Std.Http.Header.Value) := do
+  let members ← exactObject value label #["name", "value"]
+  let nameText ← jsonStringValue (← uniqueField members label "name") (label ++ ".name") 256
+  let valueText ← jsonStringValue
+    (← uniqueField members label "value") (label ++ ".value") limits.maxTextScalars
+  if nameText.isEmpty then
+    throw s!"{label}.name must not be empty"
+  let some name := Std.Http.Header.Name.ofString? nameText
+    | throw s!"{label}.name is not a valid HTTP field name"
+  let some value := Std.Http.Header.Value.ofString? valueText
+    | throw s!"{label}.value is not a valid HTTP field value"
+  return (name, value)
+
+private def headersValue (value : LeanWasm.Json.Value) (label : String)
+    (limits : CompletionDecodeLimits) : Except String Std.Http.Headers := do
+  let .array values := value
+    | throw s!"{label} must be an array"
+  if values.size > limits.maxHeaders then
+    throw s!"{label} exceeds {limits.maxHeaders} entries"
+  let mut headers := Std.Http.Headers.empty
+  for value in values do
+    let (name, fieldValue) ← headerValue value label limits
+    headers := headers.insert name fieldValue
+  return headers
+
+private def fetchResponseValue (value : LeanWasm.Json.Value)
+    (limits : CompletionDecodeLimits) : Except String FetchResponse := do
+  let label := "host completion fetch response"
+  let members ← exactObject value label #["url", "status", "statusText", "headers", "body"]
+  let url ← jsonStringValue
+    (← uniqueField members label "url") (label ++ ".url") limits.maxTextScalars
+  let statusCode ← jsonNat (← uniqueField members label "status") (label ++ ".status") 3
+  if statusCode < 100 || statusCode > 999 then
+    throw s!"{label}.status must be a three-digit HTTP status"
+  let statusText ← jsonStringValue
+    (← uniqueField members label "statusText") (label ++ ".statusText") 1024
+  let headers ← headersValue (← uniqueField members label "headers") (label ++ ".headers") limits
+  let bodyText ← jsonStringValue (← uniqueField members label "body")
+    (label ++ ".body") ((limits.maxBinaryBytes * 4 + 2) / 3)
+  let body ← decodeBase64Url bodyText limits.maxBinaryBytes
+  let status ←
+    if h : Std.Http.IsValidReasonPhrase statusText then
+      match Std.Http.Status.ofCode (some ⟨statusText, h⟩) statusCode.toUInt16 with
+      | some result => pure result
+      | none => throw s!"{label}.status is not representable by Std.Http.Status"
+    else
+      throw s!"{label}.statusText is not a valid HTTP reason phrase"
+  return {
+    url
+    status
+    headers
+    body
+  }
+
+private def hostValue (value : LeanWasm.Json.Value) (limits : CompletionDecodeLimits) :
+    Except String HostValue := do
+  let label := "host completion value"
+  let members ← jsonMembers value label
+  let kind ← jsonStringValue (← uniqueField members label "kind") (label ++ ".kind") 32
+  match kind with
+  | "unit" =>
+    let _ ← exactObject value label #["kind"]
+    return .unit
+  | "text" =>
+    let members ← exactObject value label #["kind", "value"]
+    return .text (← jsonStringValue
+      (← uniqueField members label "value") (label ++ ".value") limits.maxTextScalars)
+  | "bytes" =>
+    let members ← exactObject value label #["kind", "value"]
+    let encoded ← jsonStringValue (← uniqueField members label "value")
+      (label ++ ".value") ((limits.maxBinaryBytes * 4 + 2) / 3)
+    return .bytes (← decodeBase64Url encoded limits.maxBinaryBytes)
+  | "timestamp" =>
+    let members ← exactObject value label #["kind", "nanoseconds"]
+    return .timestamp (← uint64String
+      (← uniqueField members label "nanoseconds") (label ++ ".nanoseconds"))
+  | "fetchResponse" =>
+    let members ← exactObject value label #["kind", "value"]
+    return .fetchResponse (← fetchResponseValue (← uniqueField members label "value") limits)
+  | "handle" =>
+    let members ← exactObject value label #["kind", "value"]
+    return .handle (← handleValue (← uniqueField members label "value") (label ++ ".value"))
+  | _ => throw s!"{label}.kind has unsupported value {kind}"
+
+private def errorCode (value : String) : Except String HostErrorCode :=
+  match value with
+  | "malformed" => pure .malformed
+  | "unavailable" => pure .unavailable
+  | "invalidHandle" => pure .invalidHandle
+  | "disposed" => pure .disposed
+  | "cancelled" => pure .cancelled
+  | "hostException" => pure .hostException
+  | _ => throw s!"host completion error.code has unsupported value {value}"
+
+private def errorValue (value : LeanWasm.Json.Value) (limits : CompletionDecodeLimits) :
+    Except String HostError := do
+  let label := "host completion error"
+  let members ← exactObject value label #["code", "message"]
+  let codeText ← jsonStringValue (← uniqueField members label "code") (label ++ ".code") 32
+  let message ← jsonStringValue
+    (← uniqueField members label "message") (label ++ ".message") limits.maxTextScalars
+  return { code := ← errorCode codeText, message }
+
+private def errorCodeName : HostErrorCode → String
+  | .malformed => "malformed"
+  | .unavailable => "unavailable"
+  | .invalidHandle => "invalidHandle"
+  | .disposed => "disposed"
+  | .cancelled => "cancelled"
+  | .hostException => "hostException"
+
+private def fetchResponseJson (value : FetchResponse) : String :=
+  let headers := value.headers.toList.map headerJson
+  "{\"url\":" ++ LeanWasm.Wire.jsonString value.url ++
+    ",\"status\":" ++ toString value.status.toCode ++
+    ",\"statusText\":" ++ LeanWasm.Wire.jsonString value.status.reasonPhrase ++
+    ",\"headers\":[" ++ String.intercalate "," headers ++ "]" ++
+    ",\"body\":" ++ LeanWasm.Wire.jsonString (base64Url value.body) ++ "}"
+
+private def hostValueJson : HostValue → String
+  | .unit => "{\"kind\":\"unit\"}"
+  | .text value =>
+    "{\"kind\":\"text\",\"value\":" ++ LeanWasm.Wire.jsonString value ++ "}"
+  | .bytes value =>
+    "{\"kind\":\"bytes\",\"value\":" ++
+      LeanWasm.Wire.jsonString (base64Url value) ++ "}"
+  | .timestamp nanoseconds =>
+    "{\"kind\":\"timestamp\",\"nanoseconds\":\"" ++ toString nanoseconds ++ "\"}"
+  | .fetchResponse value =>
+    "{\"kind\":\"fetchResponse\",\"value\":" ++ fetchResponseJson value ++ "}"
+  | .handle value =>
+    "{\"kind\":\"handle\",\"value\":" ++ handleJson value ++ "}"
+
+/-- Encode a typed completion in the same canonical shape emitted by the TypeScript provider. -/
+def HostCompletion.encode : HostCompletion → String
+  | .success requestId value =>
+    "{\"version\":" ++ toString version ++
+      ",\"requestId\":\"" ++ toString requestId ++
+      "\",\"kind\":\"success\",\"value\":" ++ hostValueJson value ++ "}"
+  | .failure requestId error =>
+    "{\"version\":" ++ toString version ++
+      ",\"requestId\":\"" ++ toString requestId ++
+      "\",\"kind\":\"failure\",\"error\":{\"code\":" ++
+      LeanWasm.Wire.jsonString (errorCodeName error.code) ++
+      ",\"message\":" ++ LeanWasm.Wire.jsonString error.message ++ "}}"
+
+/--
+Decode and validate a completion returned by the TypeScript browser effect provider. Unknown,
+missing, and duplicate fields are rejected, as are noncanonical integer strings and byte strings.
+-/
+def HostCompletion.decode (input : String) (limits : CompletionDecodeLimits := {}) :
+    Except String HostCompletion := do
+  if input.length > limits.maxJsonChars then
+    throw s!"host completion exceeds {limits.maxJsonChars} Unicode scalar values"
+  let value ← LeanWasm.Json.Parser.parse input limits.maxDepth
+  let label := "host completion"
+  let initial ← jsonMembers value label
+  let kind ← jsonStringValue (← uniqueField initial label "kind") (label ++ ".kind") 32
+  let members ← match kind with
+    | "success" => exactObject value label #["version", "requestId", "kind", "value"]
+    | "failure" => exactObject value label #["version", "requestId", "kind", "error"]
+    | _ => throw s!"{label}.kind has unsupported value {kind}"
+  let wireVersion ← jsonNat (← uniqueField members label "version") (label ++ ".version") 3
+  if wireVersion != version.toNat then
+    throw s!"unsupported host protocol version {wireVersion}"
+  let requestId ← uint64String (← uniqueField members label "requestId") (label ++ ".requestId")
+  match kind with
+  | "success" => return .success requestId (← hostValue
+      (← uniqueField members label "value") limits)
+  | "failure" => return .failure requestId (← errorValue
+      (← uniqueField members label "error") limits)
+  | _ => throw "unreachable host completion kind"
+
+end Wire
+
+end LeanWasm.Browser

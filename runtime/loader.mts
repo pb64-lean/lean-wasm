@@ -1,6 +1,7 @@
-import { ManifestError, WasmAbiError, WasmCallError } from "./errors.mjs";
+import { abortReason, ManifestError, WasmAbiError, WasmCallError } from "./errors.mjs";
 import { RUNTIME_ABI_VERSION, validateManifest } from "./manifest.mjs";
 import type { LeanWasmManifest, ManifestExpectations } from "./manifest.mjs";
+import { hasUnpairedUtf16Surrogate, parseStrictJson, StrictJsonError } from "./strict-json.mjs";
 
 export interface RuntimeLimits {
   readonly maxInputBytes?: number;
@@ -37,10 +38,15 @@ export type EmscriptenModuleFactory = (
   options?: EmscriptenModuleOptions,
 ) => EmscriptenLeanWasmModule | Promise<EmscriptenLeanWasmModule>;
 
-export type ModuleImporter = (specifier: string) => Promise<unknown>;
+/**
+ * Imports generated Emscripten glue. When `verifiedSource` is present, an override must evaluate
+ * those exact manifest-bound bytes rather than fetching `specifier` again.
+ */
+export type ModuleImporter = (specifier: string, verifiedSource?: Uint8Array) => Promise<unknown>;
 
 export interface EmscriptenInstantiateOptions extends RuntimeLimits {
   readonly moduleOptions?: Omit<EmscriptenModuleOptions, "noInitialRun">;
+  readonly requiredExports?: readonly string[];
 }
 
 /** Options for the deliberately low-level standalone WebAssembly path. */
@@ -49,12 +55,23 @@ export interface RawInstantiateOptions extends RuntimeLimits {
   readonly fetch?: typeof globalThis.fetch;
 }
 
-export interface LoadOptions extends RuntimeLimits {
+export interface ManifestLoadOptions {
   readonly expected?: ManifestExpectations;
   readonly baseUrl?: string | URL;
   readonly fetch?: typeof globalThis.fetch;
+  /** Cancels downloads performed by the load operation. */
+  readonly signal?: AbortSignal;
+  /** Maximum downloaded deployment-manifest size; defaults to 1 MiB. */
+  readonly maxManifestBytes?: number;
+}
+
+export interface LoadOptions extends RuntimeLimits, ManifestLoadOptions {
   readonly importModule?: ModuleImporter;
   readonly moduleOptions?: Omit<EmscriptenModuleOptions, "locateFile" | "noInitialRun" | "wasmBinary">;
+  /** Maximum downloaded Emscripten module-factory size; defaults to 64 MiB. */
+  readonly maxGlueBytes?: number;
+  /** Maximum downloaded WebAssembly module size; defaults to 512 MiB. */
+  readonly maxWasmBytes?: number;
 }
 
 export type WasmSource = WebAssembly.Module | ArrayBuffer | ArrayBufferView | Response | URL | string;
@@ -63,6 +80,12 @@ export type ManifestSource = LeanWasmManifest | Record<string, unknown> | Respon
 export interface LoadedLeanWasm {
   readonly manifest: LeanWasmManifest;
   readonly runtime: LeanWasmRuntime;
+}
+
+/** A validated manifest and the URL against which its relative artifacts resolve. */
+export interface LoadedLeanWasmManifest {
+  readonly manifest: LeanWasmManifest;
+  readonly baseUrl?: URL;
 }
 
 interface RuntimeAdapter {
@@ -82,6 +105,15 @@ interface RuntimeAdapter {
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const defaultLimit = 64 * 1024 * 1024;
+const defaultManifestLimit = 1024 * 1024;
+const defaultGlueLimit = 64 * 1024 * 1024;
+const defaultWasmLimit = 512 * 1024 * 1024;
+
+function requireWellFormedUtf16(value: string, label: string): void {
+  if (hasUnpairedUtf16Surrogate(value)) {
+    throw new WasmAbiError("call", `${label} contains an unpaired UTF-16 surrogate`);
+  }
+}
 
 function positiveLimit(value: number | undefined, fallback: number, label: string): number {
   const result = value ?? fallback;
@@ -163,6 +195,14 @@ function emscriptenRuntimeAdapter(module: EmscriptenLeanWasmModule): RuntimeAdap
   };
 }
 
+function requireModuleExports(module: EmscriptenLeanWasmModule, exports: readonly string[]): void {
+  for (const name of exports) {
+    if (typeof (module as unknown as Record<string, unknown>)[name] !== "function") {
+      throw new WasmAbiError("instantiation", `Emscripten module does not provide declared export ${name}`);
+    }
+  }
+}
+
 function checkSpan(heap: Uint8Array, pointer: number, length: number, label: string): Uint8Array {
   const size = heap.byteLength;
   if (pointer > size || length > size - pointer) {
@@ -210,9 +250,16 @@ export class LeanWasmRuntime {
     if (version !== RUNTIME_ABI_VERSION) {
       throw new WasmAbiError("instantiation", `runtime ABI mismatch: expected ${RUNTIME_ABI_VERSION}, received ${version}`);
     }
-    const initialized = this.#consumeResult(u32(this.#adapter.initialize(), "lean_wasm_initialize"), "initialization");
-    if (initialized.status !== 0) {
-      throw new WasmCallError("initialization", initialized.status, this.#decode(initialized.body, "initialization error"));
+    try {
+      const initialized = this.#consumeResult(u32(this.#adapter.initialize(), "lean_wasm_initialize"), "initialization");
+      if (initialized.status !== 0) {
+        throw new WasmCallError("initialization", initialized.status, this.#decode(initialized.body, "initialization error"));
+      }
+    } catch (error) {
+      // Initialization may have started the task manager before a malformed result or allocation
+      // failure became observable. Give the adapter one chance to release that partial runtime.
+      try { this.#adapter.finalize?.(); } catch {}
+      throw error;
     }
   }
 
@@ -223,6 +270,7 @@ export class LeanWasmRuntime {
     if (typeof factory !== "function") throw new TypeError("factory must be an Emscripten module factory");
     try {
       const module = await factory({ ...options.moduleOptions, noInitialRun: true });
+      requireModuleExports(module, options.requiredExports ?? []);
       return new LeanWasmRuntime(emscriptenRuntimeAdapter(module), options);
     } catch (error) {
       if (error instanceof WasmAbiError || error instanceof WasmCallError) throw error;
@@ -248,20 +296,32 @@ export class LeanWasmRuntime {
     }
   }
 
-  /** A fresh view of linear memory; callers must not retain it across calls. */
-  get memory(): Uint8Array { return this.#adapter.heap(); }
+  /** Current linear-memory size without exposing a mutable view of application memory. */
+  get memoryByteLength(): number { return this.#adapter.heap().byteLength; }
+  /** Whether the instantiated module uses shared linear memory. */
+  get sharedMemory(): boolean {
+    const buffer = this.#adapter.heap().buffer;
+    return typeof SharedArrayBuffer === "function" && buffer instanceof SharedArrayBuffer;
+  }
   get closed(): boolean { return this.#closed; }
 
+  /** Invoke the Lean `String → String` dispatcher with strict UTF-8 encoded bytes. */
   invokeBytes(input: Uint8Array): Uint8Array {
     if (this.#closed) throw new WasmAbiError("call", "the Lean WebAssembly runtime is closed");
     if (!(input instanceof Uint8Array)) throw new TypeError("input must be a Uint8Array");
     if (input.byteLength > this.#maxInputBytes) throw new WasmAbiError("memory", `input exceeds ${this.#maxInputBytes} bytes`);
-    const allocationSize = Math.max(1, input.byteLength);
+    // The caller may have obtained `input` from this module through a separate binding. Allocation
+    // may grow memory and detach that view, so take ownership of the bytes before calling Wasm.
+    const request = Uint8Array.from(input);
+    // The generated C adapter constructs a Lean String. Validate before crossing the ABI so invalid
+    // byte sequences cannot be replaced with U+FFFD by Lean's recovery-oriented constructor.
+    this.#decode(request, "Lean call input");
+    const allocationSize = Math.max(1, request.byteLength);
     const pointer = u32(this.#adapter.alloc(allocationSize), "lean_wasm_alloc");
     if (pointer === 0) throw new WasmAbiError("memory", `could not allocate ${allocationSize} bytes in WebAssembly memory`);
-    checkSpan(this.#adapter.heap(), pointer, allocationSize, "input allocation").set(input);
+    checkSpan(this.#adapter.heap(), pointer, allocationSize, "input allocation").set(request);
     try {
-      const handle = u32(this.#adapter.invoke(pointer, input.byteLength), "lean_wasm_invoke");
+      const handle = u32(this.#adapter.invoke(pointer, request.byteLength), "lean_wasm_invoke");
       const result = this.#consumeResult(handle, "call");
       if (result.status !== 0) throw new WasmCallError("call", result.status, this.#decode(result.body, "Lean call error"));
       return result.body;
@@ -270,8 +330,10 @@ export class LeanWasmRuntime {
     }
   }
 
+  /** Invoke the dispatcher without TextEncoder's lossy replacement of lone UTF-16 surrogates. */
   invokeText(input: string): string {
     if (typeof input !== "string") throw new TypeError("input must be a string");
+    requireWellFormedUtf16(input, "Lean call input");
     return this.#decode(this.invokeBytes(encoder.encode(input)), "Lean call result");
   }
 
@@ -312,18 +374,106 @@ function manifestBase(source: Response | URL | string, override?: string | URL):
   return undefined;
 }
 
-async function fetchManifest(source: ManifestSource, options: LoadOptions): Promise<{ manifest: LeanWasmManifest; base?: URL }> {
+async function boundedResponseBytes(
+  response: Response,
+  maximum: number,
+  label: string,
+  signal?: AbortSignal,
+): Promise<Uint8Array> {
+  if (signal?.aborted) throw abortReason(signal);
+  const declared = response.headers.get("content-length");
+  if (declared !== null && /^(0|[1-9][0-9]*)$/.test(declared) && BigInt(declared) > BigInt(maximum)) {
+    try { await response.body?.cancel(); } catch {}
+    throw new ManifestError(`${label} exceeds ${maximum} bytes`);
+  }
+  if (response.body === null) return new Uint8Array();
+
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let length = 0;
+  let aborted = false;
+  const abort = (): void => {
+    aborted = true;
+    void reader.cancel(abortReason(signal!)).catch(() => undefined);
+  };
+  signal?.addEventListener("abort", abort, { once: true });
+  try {
+    for (;;) {
+      const result = await reader.read();
+      if (aborted) throw abortReason(signal!);
+      if (result.done) break;
+      if (!(result.value instanceof Uint8Array)) {
+        throw new ManifestError(`${label} response produced a non-byte chunk`);
+      }
+      if (result.value.byteLength > maximum - length) {
+        try { await reader.cancel(); } catch {}
+        throw new ManifestError(`${label} exceeds ${maximum} bytes`);
+      }
+      const chunk = Uint8Array.from(result.value);
+      chunks.push(chunk);
+      length += chunk.byteLength;
+    }
+  } catch (error) {
+    if (aborted) throw abortReason(signal!);
+    if (error instanceof ManifestError) throw error;
+    throw new ManifestError(`could not read ${label}`, error);
+  } finally {
+    signal?.removeEventListener("abort", abort);
+    reader.releaseLock();
+  }
+
+  const bytes = new Uint8Array(length);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return bytes;
+}
+
+async function fetchManifest(
+  source: ManifestSource,
+  options: ManifestLoadOptions,
+): Promise<{ manifest: LeanWasmManifest; base?: URL }> {
+  if (options.signal?.aborted) throw abortReason(options.signal);
   if (!(source instanceof Response) && !(source instanceof URL) && typeof source !== "string") {
     return { manifest: validateManifest(source, options.expected), ...(options.baseUrl === undefined ? {} : { base: new URL(options.baseUrl, globalThis.location?.href) }) };
   }
   const fetchImpl = options.fetch ?? globalThis.fetch;
   if (typeof fetchImpl !== "function") throw new ManifestError("fetch is unavailable for the manifest URL");
-  const response = source instanceof Response ? source : await fetchImpl(source);
+  const response = source instanceof Response ? source : await fetchImpl(source, { signal: options.signal });
   if (!response.ok) throw new ManifestError(`manifest fetch failed with HTTP ${response.status}`);
   let value: unknown;
-  try { value = await response.json(); } catch (error) { throw new ManifestError("manifest is not valid JSON", error); }
-  const base = manifestBase(source, options.baseUrl) ?? manifestBase(response, options.baseUrl);
+  try {
+    const bytes = await boundedResponseBytes(
+      response,
+      positiveLimit(options.maxManifestBytes, defaultManifestLimit, "maxManifestBytes"),
+      "deployment manifest",
+      options.signal,
+    );
+    value = parseStrictJson(decoder.decode(bytes));
+  } catch (error) {
+    if (options.signal?.aborted) throw abortReason(options.signal);
+    if (error instanceof ManifestError) throw error;
+    if (error instanceof StrictJsonError) {
+      throw new ManifestError(`deployment manifest ${error.message}`, error);
+    }
+    throw new ManifestError("manifest is not valid UTF-8 JSON", error);
+  }
+  // Fetch resolves redirects before exposing Response.url. Relative deployment
+  // artifacts belong beside that final manifest unless the caller supplied an
+  // explicit baseUrl override.
+  const base = manifestBase(response, options.baseUrl) ?? manifestBase(source, options.baseUrl);
   return { manifest: validateManifest(value, options.expected), ...(base === undefined ? {} : { base }) };
+}
+
+/** Fetches at most the configured byte limit and strictly validates a deployment manifest. */
+export async function loadLeanWasmManifest(
+  source: ManifestSource,
+  options: ManifestLoadOptions = {},
+): Promise<LoadedLeanWasmManifest> {
+  const { manifest, base } = await fetchManifest(source, options);
+  return { manifest, ...(base === undefined ? {} : { baseUrl: base }) };
 }
 
 function artifactUrl(path: string, base: URL | undefined, label: string): string {
@@ -334,14 +484,34 @@ function artifactUrl(path: string, base: URL | undefined, label: string): string
   }
 }
 
-async function sha256(bytes: ArrayBuffer): Promise<string> {
+async function sha256(bytes: BufferSource): Promise<string> {
   if (globalThis.crypto?.subtle === undefined) throw new ManifestError("SHA-256 verification is unavailable in this host");
   const digest = await globalThis.crypto.subtle.digest("SHA-256", bytes);
   return [...new Uint8Array(digest)].map(value => value.toString(16).padStart(2, "0")).join("");
 }
 
-async function defaultImportModule(specifier: string): Promise<unknown> {
-  return import(/* @vite-ignore */ specifier);
+async function defaultImportModule(specifier: string, verifiedSource?: Uint8Array): Promise<unknown> {
+  if (verifiedSource === undefined) return import(/* @vite-ignore */ specifier);
+
+  let source: string;
+  try {
+    source = decoder.decode(verifiedSource);
+  } catch (error) {
+    throw new ManifestError("verified Emscripten glue is not valid UTF-8", error);
+  }
+  // Browsers can execute the digest-verified bytes from a temporary module URL. Node does
+  // not import blob: URLs, so its equivalent is a data: URL containing the validated UTF-8 source.
+  const processLike = (globalThis as { process?: { versions?: { node?: unknown } } }).process;
+  if (processLike?.versions?.node === undefined && typeof URL.createObjectURL === "function") {
+    const verifiedUrl = URL.createObjectURL(new Blob([Uint8Array.from(verifiedSource)], { type: "text/javascript" }));
+    try {
+      return await import(/* @vite-ignore */ verifiedUrl);
+    } finally {
+      URL.revokeObjectURL(verifiedUrl);
+    }
+  }
+  const verifiedUrl = `data:text/javascript;charset=utf-8,${encodeURIComponent(source)}`;
+  return import(/* @vite-ignore */ verifiedUrl);
 }
 
 function importedFactory(namespace: unknown): EmscriptenModuleFactory {
@@ -356,27 +526,55 @@ function importedFactory(namespace: unknown): EmscriptenModuleFactory {
 }
 
 export async function loadLeanWasm(source: ManifestSource, options: LoadOptions = {}): Promise<LoadedLeanWasm> {
-  const { manifest, base } = await fetchManifest(source, options);
+  const { manifest, baseUrl: base } = await loadLeanWasmManifest(source, options);
   if (manifest.profile !== "application") {
     throw new ManifestError(`the AOT runtime loader does not support the ${manifest.profile} deployment profile`);
   }
+  if (manifest.features.threads) {
+    throw new ManifestError("the AOT runtime loader does not support shared-memory threaded applications");
+  }
   const glueUrl = artifactUrl(manifest.files.glue, base, "Emscripten glue");
   const wasmUrl = artifactUrl(manifest.files.wasm, base, "WebAssembly module");
-  const namespace = await (options.importModule ?? defaultImportModule)(glueUrl);
-  const factory = importedFactory(namespace);
 
+  let glueSource: Uint8Array | undefined;
   let wasmBinary: ArrayBuffer | undefined;
   if (manifest.sha256 !== undefined) {
     const fetchImpl = options.fetch ?? globalThis.fetch;
-    if (typeof fetchImpl !== "function") throw new WasmAbiError("instantiation", "fetch is unavailable for WebAssembly verification");
-    const response = await fetchImpl(wasmUrl);
-    if (!response.ok) throw new WasmAbiError("instantiation", `WebAssembly fetch failed with HTTP ${response.status}`);
-    wasmBinary = await response.arrayBuffer();
-    const actual = await sha256(wasmBinary);
-    if (actual !== manifest.sha256.wasm) {
-      throw new ManifestError(`WebAssembly SHA-256 mismatch: expected ${manifest.sha256.wasm}, received ${actual}`);
+    if (typeof fetchImpl !== "function") throw new WasmAbiError("instantiation", "fetch is unavailable for bundle verification");
+    const [glueResponse, wasmResponse] = await Promise.all([
+      fetchImpl(glueUrl, { signal: options.signal }),
+      fetchImpl(wasmUrl, { signal: options.signal }),
+    ]);
+    if (!glueResponse.ok) throw new WasmAbiError("instantiation", `Emscripten glue fetch failed with HTTP ${glueResponse.status}`);
+    if (!wasmResponse.ok) throw new WasmAbiError("instantiation", `WebAssembly fetch failed with HTTP ${wasmResponse.status}`);
+    const [glueBytes, wasmBytes] = await Promise.all([
+      boundedResponseBytes(
+        glueResponse,
+        positiveLimit(options.maxGlueBytes, defaultGlueLimit, "maxGlueBytes"),
+        "Emscripten glue",
+        options.signal,
+      ),
+      boundedResponseBytes(
+        wasmResponse,
+        positiveLimit(options.maxWasmBytes, defaultWasmLimit, "maxWasmBytes"),
+        "WebAssembly module",
+        options.signal,
+      ),
+    ]);
+    const glueBuffer = glueBytes.buffer as ArrayBuffer;
+    const fetchedWasm = wasmBytes.buffer as ArrayBuffer;
+    const [actualGlue, actualWasm] = await Promise.all([sha256(glueBuffer), sha256(fetchedWasm)]);
+    if (actualGlue !== manifest.sha256.glue) {
+      throw new ManifestError(`Emscripten glue SHA-256 mismatch: expected ${manifest.sha256.glue}, received ${actualGlue}`);
     }
+    if (actualWasm !== manifest.sha256.wasm) {
+      throw new ManifestError(`WebAssembly SHA-256 mismatch: expected ${manifest.sha256.wasm}, received ${actualWasm}`);
+    }
+    glueSource = new Uint8Array(glueBuffer);
+    wasmBinary = fetchedWasm;
   }
+  const namespace = await (options.importModule ?? defaultImportModule)(glueUrl, glueSource);
+  const factory = importedFactory(namespace);
 
   const locateFile = (path: string, scriptDirectory: string): string => {
     if (path.endsWith(".wasm")) return wasmUrl;
@@ -386,16 +584,16 @@ export async function loadLeanWasm(source: ManifestSource, options: LoadOptions 
   const runtime = await LeanWasmRuntime.instantiateFactory(factory, {
     maxInputBytes: options.maxInputBytes,
     maxOutputBytes: options.maxOutputBytes,
+    requiredExports: manifest.exports,
     moduleOptions: {
       ...options.moduleOptions,
       locateFile,
       ...(wasmBinary === undefined ? {} : { wasmBinary }),
     },
   });
-  const shared = typeof SharedArrayBuffer === "function" && runtime.memory.buffer instanceof SharedArrayBuffer;
-  if (manifest.features.threads !== shared) {
+  if (runtime.sharedMemory) {
     runtime.dispose();
-    throw new WasmAbiError("instantiation", `thread manifest requires shared memory to be ${String(manifest.features.threads)}`);
+    throw new WasmAbiError("instantiation", "a single-threaded manifest instantiated shared WebAssembly memory");
   }
   return Object.freeze({ manifest, runtime });
 }

@@ -1,0 +1,268 @@
+import LeanWasm
+
+private def check (condition : Bool) (message : String) : IO Unit :=
+  unless condition do
+    throw (IO.userError message)
+
+private def decodeCompletion (input : String) : IO LeanWasm.Browser.HostCompletion :=
+  match LeanWasm.Browser.Wire.HostCompletion.decode input with
+  | .ok completion => return completion
+  | .error message => throw (IO.userError s!"host completion decode failed: {message}")
+
+private def expectDecodeFailure (input : String) (message : String) : IO Unit :=
+  match LeanWasm.Browser.Wire.HostCompletion.decode input with
+  | .error _ => pure ()
+  | .ok _ => throw (IO.userError message)
+
+def main : IO Unit := do
+  let report := LeanWasm.Conformance.run
+  check report.passed s!"conformance report failed: {repr report}"
+  check (report.natExact == 1208925819614629174718521) "Nat lost precision"
+  check (report.intExact == -1208925819614629174760497) "Int lost precision"
+  check (report.uint64Wrapped == 1) "UInt64 did not wrap modulo 2^64"
+  check (report.utf8Bytes == 15 && report.utf8Scalars == 8 && report.utf8RoundTrip)
+    "UTF-8 byte/scalar behavior changed"
+  check (report.originalArray == #[3, 5, 8] && report.updatedArray == #[3, 5, 8, 13])
+    "shared Array mutation changed an alias"
+  check (report.closureResult == 81) "captured closure or higher-order call failed"
+  check (report.thunkResult == 144) "thunk construction or forcing failed"
+  check (report.mutableRefResult == 42) "ST.Ref mutation failed"
+  check (report.exceptionCatchResult == 21) "typed exception was not caught with its payload"
+  check (report.stdHashMapValue == some 32) "Std.HashMap insert/lookup failed"
+  check report.leanJsonRoundTrip "Lean.Data.Json target parse/print failed"
+  check
+    (report.httpMethod == "POST" && report.httpVersion == "HTTP/1.1" &&
+      report.httpHeaderRoundTrip)
+    "Std.Http request data behavior changed"
+  check (report.usizeBits == System.Platform.numBits && report.usizeWrapped.toNat == 0)
+    "USize width or wrapping changed"
+  check (LeanWasm.exportedAbiVersion () == LeanWasm.abiVersion) "exported ABI version changed"
+  check (LeanWasm.exportedConformance () == report.encode) "exported conformance output changed"
+  check
+    (LeanWasm.exportedDispatch LeanWasm.Wire.conformanceOperation ==
+      (LeanWasm.Wire.success 0 report.encode).encode)
+    "conformance dispatch response changed"
+  check
+    (LeanWasm.dispatch "unknown" == (LeanWasm.Wire.failure 0 "unsupported operation").encode)
+    "unknown dispatch operation was not rejected"
+  let capabilities : LeanWasm.Browser.CapabilitySet :=
+    { values := #[.console, .timer, .fetch] }
+  check (capabilities.supports .timer && !capabilities.supports .dom)
+    "capability membership changed"
+  let hostCall := LeanWasm.Browser.HostCall.sleep 25
+  check (hostCall.capability == .timer) "host call capability classification changed"
+  check
+    ((LeanWasm.Browser.HostCall.storageRemove .local "draft").capability == .storage &&
+      (LeanWasm.Browser.HostCall.writeFile "/draft.bin" ByteArray.empty).capability ==
+        .virtualFileSystem &&
+      (LeanWasm.Browser.HostCall.domCreate "output").capability == .dom)
+    "extended host call capability classification changed"
+  let headers := Std.Http.Headers.empty.insert!
+    "Accept" "application/wasm"
+  let request : Std.Http.Request ByteArray := {
+    line := { method := .post, version := .v11, headers }
+    body := "Lean".toUTF8
+  }
+  let fetchRequest : LeanWasm.Browser.FetchRequest := {
+    url := "https://example.test/compile"
+    request
+  }
+  check (fetchRequest.request.line.method == Std.Http.Method.post)
+    "browser Fetch request lost the Std.Http method"
+  check
+    (fetchRequest.request.line.headers.get? (Std.Http.Header.Name.ofString! "accept") ==
+      some (Std.Http.Header.Value.ofString! "application/wasm"))
+    "browser Fetch request lost the Std.Http headers"
+  let fetchResponse : LeanWasm.Browser.FetchResponse := {
+    url := "https://cdn.example.test/result"
+    status := .ok
+    body := ByteArray.mk #[1, 2, 3]
+  }
+  let standardResponse := fetchResponse.toHttpResponse .v20
+  check (fetchResponse.status.toCode == 200 && fetchResponse.body.size == 3 &&
+      standardResponse.line.version == .v20)
+    "browser Fetch response conversion lost standard HTTP values"
+  let encodedFetch ← IO.ofExcept <| LeanWasm.Browser.Wire.HostRequest.encode
+    (LeanWasm.Browser.HostRequest.mk 9 { slot := 2, generation := 3 } (.fetch fetchRequest))
+  check
+    (encodedFetch ==
+      "{\"version\":1,\"requestId\":\"9\",\"scope\":{\"slot\":2,\"generation\":3}," ++
+      "\"operation\":{\"kind\":\"fetch\",\"request\":{" ++
+      "\"url\":\"https://example.test/compile\",\"method\":\"POST\"," ++
+      "\"version\":\"HTTP/1.1\",\"headers\":[{" ++
+      "\"name\":\"Accept\",\"value\":\"application/wasm\"}],\"body\":\"TGVhbg\"}}}")
+    s!"typed Fetch request wire encoding changed: {encodedFetch}"
+  let unsupportedFetch : LeanWasm.Browser.FetchRequest := {
+    url := "https://example.test/http2"
+    request := { line := { method := .get, version := .v20 }, body := ByteArray.empty }
+  }
+  check (match LeanWasm.Browser.Wire.HostRequest.encode
+      (LeanWasm.Browser.HostRequest.mk 11 { slot := 2, generation := 3 }
+        (.fetch unsupportedFetch)) with
+    | .error _ => true
+    | .ok _ => false)
+    "browser Fetch accepted a protocol version it cannot select"
+  check
+    (LeanWasm.Browser.Wire.base64Url (ByteArray.mk #[0, 255, 16, 42]) == "AP8QKg")
+    "base64url byte encoding changed"
+  let domRequest ← IO.ofExcept <| LeanWasm.Browser.Wire.HostRequest.encode
+    (LeanWasm.Browser.HostRequest.mk 10 { slot := 2, generation := 3 }
+      (.domCall { slot := 4, generation := 5 } (.setText "Stop <now>")))
+  check
+    (domRequest ==
+      "{\"version\":1,\"requestId\":\"10\",\"scope\":{\"slot\":2,\"generation\":3}," ++
+      "\"operation\":{\"kind\":\"domCall\",\"target\":{\"slot\":4,\"generation\":5}," ++
+      "\"operation\":\"setText\",\"payload\":{\"value\":\"Stop \\u003cnow\\u003e\"}}}")
+    s!"typed DOM request wire encoding changed: {domRequest}"
+  let storageRemoveRequest ← IO.ofExcept <| LeanWasm.Browser.Wire.HostRequest.encode
+    (LeanWasm.Browser.HostRequest.mk 12 { slot := 2, generation := 3 }
+      (.storageRemove .local "draft"))
+  check
+    (storageRemoveRequest ==
+      "{\"version\":1,\"requestId\":\"12\",\"scope\":{\"slot\":2,\"generation\":3}," ++
+      "\"operation\":{\"kind\":\"storageRemove\",\"area\":\"local\",\"key\":\"draft\"}}")
+    s!"typed storage removal wire encoding changed: {storageRemoveRequest}"
+  let writeFileRequest ← IO.ofExcept <| LeanWasm.Browser.Wire.HostRequest.encode
+    (LeanWasm.Browser.HostRequest.mk 13 { slot := 2, generation := 3 }
+      (.writeFile "/draft.bin" (ByteArray.mk #[0, 255, 16, 42])))
+  check
+    (writeFileRequest ==
+      "{\"version\":1,\"requestId\":\"13\",\"scope\":{\"slot\":2,\"generation\":3}," ++
+      "\"operation\":{\"kind\":\"writeFile\",\"path\":\"/draft.bin\"," ++
+      "\"contents\":\"AP8QKg\"}}")
+    s!"typed virtual-file write wire encoding changed: {writeFileRequest}"
+  let removeFileRequest ← IO.ofExcept <| LeanWasm.Browser.Wire.HostRequest.encode
+    (LeanWasm.Browser.HostRequest.mk 14 { slot := 2, generation := 3 }
+      (.removeFile "/draft.bin"))
+  check
+    (removeFileRequest ==
+      "{\"version\":1,\"requestId\":\"14\",\"scope\":{\"slot\":2,\"generation\":3}," ++
+      "\"operation\":{\"kind\":\"removeFile\",\"path\":\"/draft.bin\"}}")
+    s!"typed virtual-file removal wire encoding changed: {removeFileRequest}"
+  let domQueryRequest ← IO.ofExcept <| LeanWasm.Browser.Wire.HostRequest.encode
+    (LeanWasm.Browser.HostRequest.mk 15 { slot := 2, generation := 3 }
+      (.domQuery "#application"))
+  check
+    (domQueryRequest ==
+      "{\"version\":1,\"requestId\":\"15\",\"scope\":{\"slot\":2,\"generation\":3}," ++
+      "\"operation\":{\"kind\":\"domQuery\",\"selector\":\"#application\"}}")
+    s!"typed DOM query wire encoding changed: {domQueryRequest}"
+  let domCreateRequest ← IO.ofExcept <| LeanWasm.Browser.Wire.HostRequest.encode
+    (LeanWasm.Browser.HostRequest.mk 16 { slot := 2, generation := 3 }
+      (.domCreate "output"))
+  check
+    (domCreateRequest ==
+      "{\"version\":1,\"requestId\":\"16\",\"scope\":{\"slot\":2,\"generation\":3}," ++
+      "\"operation\":{\"kind\":\"domCreate\",\"tagName\":\"output\"}}")
+    s!"typed DOM creation wire encoding changed: {domCreateRequest}"
+  check
+    (LeanWasm.Wire.jsonString "quote=\" slash=\\ newline=\n" ==
+      "\"quote=\\\" slash=\\\\ newline=\\n\"")
+    "JSON string escaping changed"
+  check
+    (LeanWasm.Wire.jsonString "</script>&'" == "\"\\u003c/script\\u003e\\u0026\\u0027\"")
+    "HTML-safe JSON escaping changed"
+
+  let textCompletion : LeanWasm.Browser.HostCompletion :=
+    .success 9007199254740993 (.text "Lean λ🚀\n")
+  let decodedText ← decodeCompletion
+    (LeanWasm.Browser.Wire.HostCompletion.encode textCompletion)
+  check (match decodedText with
+    | .success requestId (.text value) =>
+      requestId == 9007199254740993 && value == "Lean λ🚀\n"
+    | _ => false) "text host completion did not round-trip"
+  let decodedEscapedText ← decodeCompletion
+    "{\"version\":1,\"requestId\":\"1\",\"kind\":\"success\",\"value\":{\"kind\":\"text\",\"value\":\"\\uD83D\\uDE80\"}}"
+  check (match decodedEscapedText with
+    | .success 1 (.text value) => value == "🚀"
+    | _ => false) "JSON surrogate pair was not decoded"
+  let scalarLimitedInput :=
+    "{\"version\":1,\"requestId\":\"1\",\"kind\":\"success\",\"value\":{\"kind\":\"text\",\"value\":\"🚀\"}}"
+  check (match LeanWasm.Browser.Wire.HostCompletion.decode scalarLimitedInput
+      { maxJsonChars := scalarLimitedInput.length } with
+    | .ok (.success 1 (.text "🚀")) => true
+    | _ => false) "JSON scalar limit rejected its exact bound"
+  check (match LeanWasm.Browser.Wire.HostCompletion.decode scalarLimitedInput
+      { maxJsonChars := scalarLimitedInput.length - 1 } with
+    | .error _ => true
+    | .ok _ => false) "JSON scalar limit counted an astral scalar as UTF-16 code units"
+
+  let bytesCompletion : LeanWasm.Browser.HostCompletion :=
+    .success 2 (.bytes (ByteArray.mk #[0, 1, 254, 255]))
+  let decodedBytes ← decodeCompletion
+    (LeanWasm.Browser.Wire.HostCompletion.encode bytesCompletion)
+  check (match decodedBytes with
+    | .success 2 (.bytes value) => value == ByteArray.mk #[0, 1, 254, 255]
+    | _ => false) "binary host completion did not round-trip"
+
+  let decodedFetch ← decodeCompletion
+    ("{\"version\":1,\"requestId\":\"9007199254740993\",\"kind\":\"success\"," ++
+      "\"value\":{\"kind\":\"fetchResponse\",\"value\":{" ++
+      "\"url\":\"https://cdn.example.test/result\",\"status\":201," ++
+      "\"statusText\":\"Created\",\"headers\":[{" ++
+      "\"name\":\"content-type\",\"value\":\"application/wasm\"}]," ++
+      "\"body\":\"AAH-_w\"}}}")
+  check (match decodedFetch with
+    | .success 9007199254740993 (.fetchResponse value) =>
+      value.url == "https://cdn.example.test/result" &&
+      value.status.toCode == 201 &&
+      value.headers.get?
+        (Std.Http.Header.Name.ofString! "content-type") ==
+          some (Std.Http.Header.Value.ofString! "application/wasm") &&
+      value.body == ByteArray.mk #[0, 1, 254, 255]
+    | _ => false) "Fetch host completion did not preserve exposed response values"
+  let decodedFetchRoundTrip ← decodeCompletion
+    (LeanWasm.Browser.Wire.HostCompletion.encode decodedFetch)
+  check (match decodedFetchRoundTrip with
+    | .success 9007199254740993 (.fetchResponse value) =>
+      value.status.toCode == 201 && value.body.size == 4
+    | _ => false) "Fetch host completion did not round-trip"
+
+  let decodedTimestamp ← decodeCompletion
+    "{\"version\":1,\"requestId\":\"3\",\"kind\":\"success\",\"value\":{\"kind\":\"timestamp\",\"nanoseconds\":\"18446744073709551615\"}}"
+  check (match decodedTimestamp with
+    | .success 3 (.timestamp value) => value == (18446744073709551615 : UInt64)
+    | _ => false) "UInt64 timestamp completion lost precision"
+
+  let decodedHandle ← decodeCompletion
+    "{\"version\":1,\"requestId\":\"8\",\"kind\":\"success\",\"value\":{\"kind\":\"handle\",\"value\":{\"slot\":4294967295,\"generation\":7}}}"
+  check (match decodedHandle with
+    | .success 8 (.handle value) =>
+      value.slot == (4294967295 : UInt32) && value.generation == 7
+    | _ => false) "generation-tagged handle completion did not decode"
+
+  let decodedFailure ← decodeCompletion
+    "{\"version\":1,\"requestId\":\"4\",\"kind\":\"failure\",\"error\":{\"code\":\"cancelled\",\"message\":\"scope ended\"}}"
+  check (match decodedFailure with
+    | .failure 4 error => error.code == .cancelled && error.message == "scope ended"
+    | _ => false) "typed host failure did not decode"
+  let decodedFailureRoundTrip ← decodeCompletion
+    (LeanWasm.Browser.Wire.HostCompletion.encode decodedFailure)
+  check (match decodedFailureRoundTrip with
+    | .failure 4 error => error.code == .cancelled && error.message == "scope ended"
+    | _ => false) "typed host failure did not round-trip"
+
+  expectDecodeFailure
+    "{\"version\":1,\"requestId\":\"1\",\"requestId\":\"2\",\"kind\":\"success\",\"value\":{\"kind\":\"unit\"}}"
+    "duplicate completion field was accepted"
+  expectDecodeFailure
+    "{\"version\":1,\"requestId\":\"1\",\"kind\":\"success\",\"value\":{\"kind\":\"unit\"},\"extra\":true}"
+    "unknown completion field was accepted"
+  expectDecodeFailure
+    "{\"version\":1,\"requestId\":\"01\",\"kind\":\"success\",\"value\":{\"kind\":\"unit\"}}"
+    "noncanonical request ID was accepted"
+  expectDecodeFailure
+    "{\"version\":1,\"requestId\":\"18446744073709551616\",\"kind\":\"success\",\"value\":{\"kind\":\"unit\"}}"
+    "out-of-range request ID was accepted"
+  expectDecodeFailure
+    "{\"version\":1,\"requestId\":\"1\",\"kind\":\"success\",\"value\":{\"kind\":\"bytes\",\"value\":\"AB\"}}"
+    "noncanonical base64url was accepted"
+  expectDecodeFailure
+    "{\"version\":1,\"requestId\":\"1\",\"kind\":\"success\",\"value\":{\"kind\":\"text\",\"value\":\"\\uD800\"}}"
+    "unpaired Unicode surrogate was accepted"
+  expectDecodeFailure
+    "{\"version\":1,\"requestId\":\"1\",\"kind\":\"failure\",\"error\":{\"code\":\"other\",\"message\":\"bad\"}}"
+    "unknown host error code was accepted"
+  expectDecodeFailure
+    "{\"version\":1,\"requestId\":\"1\",\"kind\":\"success\",\"value\":{\"kind\":\"unit\"}} trailing"
+    "trailing input after host completion was accepted"

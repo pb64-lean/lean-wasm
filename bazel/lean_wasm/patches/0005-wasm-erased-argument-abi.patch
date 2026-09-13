@@ -1,0 +1,33 @@
+diff --git a/src/library/module.cpp b/src/library/module.cpp
+--- a/src/library/module.cpp
++++ b/src/library/module.cpp
+@@ -107 +107 @@ struct olean_header {
+-extern "C" LEAN_EXPORT object * lean_save_module_data_parts(b_obj_arg mod, b_obj_arg oparts, object *) {
++extern "C" LEAN_EXPORT object * lean_save_module_data_parts(b_obj_arg mod, b_obj_arg oparts) {
+@@ -209 +209 @@ struct module_file {
+-extern "C" LEAN_EXPORT object * lean_read_module_data_parts(b_obj_arg ofnames, object *) {
++extern "C" LEAN_EXPORT object * lean_read_module_data_parts(b_obj_arg ofnames) {
+diff --git a/src/library/ir_interpreter.cpp b/src/library/ir_interpreter.cpp
+--- a/src/library/ir_interpreter.cpp
++++ b/src/library/ir_interpreter.cpp
+@@ -1209 +1209 @@ object * interpreter::run_init(name const & decl_name, name const & init_decl_na
+-extern "C" LEAN_EXPORT object * lean_run_init(object * env, object * opts, object * decl, object * init_decl, object *) {
++extern "C" LEAN_EXPORT object * lean_run_init(object * env, object * opts, object * decl, object * init_decl) {
+diff --git a/src/runtime/compact.cpp b/src/runtime/compact.cpp
+--- a/src/runtime/compact.cpp
++++ b/src/runtime/compact.cpp
+@@ -516 +516 @@ extern "C" LEAN_EXPORT usize lean_compacted_region_size(usize region) {
+-extern "C" LEAN_EXPORT obj_res lean_compacted_region_free(usize region, object *) {
++extern "C" LEAN_EXPORT obj_res lean_compacted_region_free(usize region) {
+diff --git a/src/runtime/interrupt.cpp b/src/runtime/interrupt.cpp
+--- a/src/runtime/interrupt.cpp
++++ b/src/runtime/interrupt.cpp
+@@ -19 +19 @@ LEAN_THREAD_VALUE(size_t, g_max_heartbeat, 0);
+-extern "C" LEAN_EXPORT obj_res lean_internal_get_default_max_heartbeat() {
++extern "C" LEAN_EXPORT obj_res lean_internal_get_default_max_heartbeat(lean_obj_arg /* unit */) {
+diff --git a/src/runtime/memory.cpp b/src/runtime/memory.cpp
+--- a/src/runtime/memory.cpp
++++ b/src/runtime/memory.cpp
+@@ -117 +117 @@ static size_t g_max_memory = 0;
+-extern "C" LEAN_EXPORT lean_obj_res lean_internal_get_default_max_memory() {
++extern "C" LEAN_EXPORT lean_obj_res lean_internal_get_default_max_memory(lean_obj_arg /* unit */) {
