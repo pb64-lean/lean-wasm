@@ -107,6 +107,13 @@ def testMain : IO Unit := do
   let afterDispose ← runtime.dispatch
     "{\"version\":1,\"kind\":\"dispatch\",\"session\":\"test\",\"payload\":\"increment\"}"
   check (contains afterDispose "not initialized") "disposed session still accepted messages"
+  let reinitialized ← runtime.dispatch (
+    "{\"version\":1,\"kind\":\"initialize\",\"session\":\"test\"," ++
+    "\"scope\":{\"slot\":5,\"generation\":3},\"payload\":\"1\"}")
+  check (contains reinitialized "\"requestId\":\"3\"")
+    "effect IDs were reused across application sessions"
+  check (contains reinitialized "\"bindingId\":\"6\"")
+    "binding IDs were reused across application sessions"
 
 end LeanWasm.Application.Test
 

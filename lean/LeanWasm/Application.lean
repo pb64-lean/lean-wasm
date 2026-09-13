@@ -230,7 +230,7 @@ private structure Live (Model Msg : Type) where
   bindings : Array (Binding Msg) := #[]
 
 private inductive Session (Model Msg : Type) where
-  | empty
+  | empty (nextRequestId nextBindingId : UInt64)
   | live (value : Live Model Msg)
 
 /-- Resident storage for a compiled application. Construct one in a module initializer. -/
@@ -240,7 +240,7 @@ structure Runtime (Model Init Msg View Output : Type) where
 
 def Runtime.create (description : Description Model Init Msg View Output) : IO
     (Runtime Model Init Msg View Output) := do
-  pure { description, state := ← IO.mkRef .empty }
+  pure { description, state := ← IO.mkRef (.empty 1 1) }
 
 private def nextId (value : UInt64) (label : String) : Except String UInt64 := do
   if value == 18446744073709551615 then throw s!"{label} space is exhausted"
@@ -392,13 +392,13 @@ private def Runtime.process (runtime : Runtime Model Init Msg View Output)
     (command : Wire.Command) : IO (Except String String) := do
   let state ← runtime.state.get
   match command, state with
-  | .initialize session scope payload, .empty =>
+  | .initialize session scope payload, .empty nextRequestId nextBindingId =>
     match runtime.description.initCodec.decode payload.encode >>= runtime.description.init with
     | .error message => pure (.error message)
     | .ok transition =>
       let base : Live Model Msg := {
         session, scope, model := transition.model, revision := 0,
-        nextRequestId := 1, nextBindingId := 1
+        nextRequestId, nextBindingId
       }
       match prepare runtime.description base transition with
       | .error message => pure (.error message)
@@ -465,10 +465,12 @@ private def Runtime.process (runtime : Runtime Model Init Msg View Output)
     match requireSession live session with
     | .error message => pure (.error message)
     | .ok _ =>
-      runtime.state.set .empty
+      -- IDs remain monotone across sessions, preventing delayed events or completions from a
+      -- disposed session from colliding even if a caller reuses its opaque session string.
+      runtime.state.set (.empty live.nextRequestId live.nextBindingId)
       pure (.ok (disposedFrame live))
-  | .dispatch _ _, .empty | .event _ _ _ _, .empty | .complete _ _, .empty |
-      .dispose _, .empty => pure (.error "application is not initialized")
+  | .dispatch _ _, .empty _ _ | .event _ _ _ _, .empty _ _ | .complete _ _, .empty _ _ |
+      .dispose _, .empty _ _ => pure (.error "application is not initialized")
 
 /--
 Process one versioned browser command. Calls are additionally serialized by `LeanApplicationClient`;
