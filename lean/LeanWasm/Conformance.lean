@@ -20,7 +20,14 @@ initialize verifyIoExceptionHandling : Unit ← do
 structure Report where
   natExact : Nat
   intExact : Int
+  uint8Wrapped : UInt8
+  uint16Wrapped : UInt16
+  uint32Wrapped : UInt32
   uint64Wrapped : UInt64
+  int8Wrapped : Int8
+  int16Wrapped : Int16
+  int32Wrapped : Int32
+  int64Wrapped : Int64
   utf8Bytes : Nat
   utf8Scalars : Nat
   utf8RoundTrip : Bool
@@ -38,6 +45,10 @@ structure Report where
   httpHeaderRoundTrip : Bool
   usizeBits : Nat
   usizeWrapped : USize
+  isizeWrapped : ISize
+  floatResultBits : UInt64
+  floatSpecialValues : Bool
+  allocationChecksum : Nat
   deriving BEq, Repr
 
 @[noinline]
@@ -83,10 +94,35 @@ private def leanJsonComputation : Bool :=
   | .ok value => value.compress == source
   | .error _ => false
 
+@[noinline]
+private def floatComputation : UInt64 × Bool :=
+  let onePointFive := Float.ofBits 0x3ff8000000000000
+  let four := Float.ofBits 0x4010000000000000
+  let quarter := Float.ofBits 0x3fd0000000000000
+  let nan := Float.ofBits 0x7ff8000000000001
+  let infinity := Float.ofBits 0x7ff0000000000000
+  let negativeZero := Float.ofBits 0x8000000000000000
+  ((onePointFive * four + quarter).toBits,
+    nan.isNaN && !nan.isFinite && infinity.isInf && !infinity.isFinite &&
+      negativeZero.toBits == 0x8000000000000000)
+
+/-- Allocate and traverse enough boxed values to exercise the allocator and reference counts. -/
+@[noinline]
+private def allocationPressureComputation : Nat :=
+  let values := (Array.range 65536).map fun value => value * 3 + 1
+  values.foldl (init := 0) (· + ·)
+
 def run : Report :=
   let natExact : Nat := 2 ^ 80 + 12345
   let intExact : Int := -((2 ^ 80 : Nat) : Int) - 54321
+  let uint8Wrapped := UInt8.ofNat (2 ^ 8 - 1) + 2
+  let uint16Wrapped := UInt16.ofNat (2 ^ 16 - 1) + 2
+  let uint32Wrapped := UInt32.ofNat (2 ^ 32 - 1) + 2
   let uint64Wrapped := UInt64.ofNat (2 ^ 64 - 1) + 2
+  let int8Wrapped := Int8.ofInt 127 + 1
+  let int16Wrapped := Int16.ofInt 32767 + 1
+  let int32Wrapped := Int32.ofInt 2147483647 + 1
+  let int64Wrapped := Int64.ofInt 9223372036854775807 + 1
   let originalArray := #[3, 5, 8]
   let alias := originalArray
   let updatedArray := alias.push 13
@@ -94,10 +130,19 @@ def run : Report :=
     (Std.HashMap.emptyWithCapacity 4).insert "lean" 4 |>.insert "wasm" 32
   let httpHeaders := Std.Http.Headers.empty.insert! "Content-Type" "application/wasm"
   let usizeWrapped := USize.ofNat (2 ^ System.Platform.numBits - 1) + 1
+  let isizeWrapped := ISize.ofInt ((2 : Int) ^ (System.Platform.numBits - 1) - 1) + 1
+  let (floatResultBits, floatSpecialValues) := floatComputation
   {
     natExact
     intExact
+    uint8Wrapped
+    uint16Wrapped
+    uint32Wrapped
     uint64Wrapped
+    int8Wrapped
+    int16Wrapped
+    int32Wrapped
+    int64Wrapped
     utf8Bytes := utf8Sample.utf8ByteSize
     utf8Scalars := utf8Sample.length
     utf8RoundTrip := String.fromUTF8? utf8Sample.toUTF8 == some utf8Sample
@@ -117,12 +162,23 @@ def run : Report :=
         some (Std.Http.Header.Value.ofString! "application/wasm")
     usizeBits := System.Platform.numBits
     usizeWrapped
+    isizeWrapped
+    floatResultBits
+    floatSpecialValues
+    allocationChecksum := allocationPressureComputation
   }
 
 def Report.passed (report : Report) : Bool :=
   report.natExact == 1208925819614629174718521 &&
   report.intExact == -1208925819614629174760497 &&
+  report.uint8Wrapped == 1 &&
+  report.uint16Wrapped == 1 &&
+  report.uint32Wrapped == 1 &&
   report.uint64Wrapped == 1 &&
+  report.int8Wrapped.toInt == -128 &&
+  report.int16Wrapped.toInt == -32768 &&
+  report.int32Wrapped.toInt == -2147483648 &&
+  report.int64Wrapped.toInt == -9223372036854775808 &&
   report.utf8Bytes == 15 &&
   report.utf8Scalars == 8 &&
   report.utf8RoundTrip &&
@@ -137,7 +193,11 @@ def Report.passed (report : Report) : Bool :=
   report.httpVersion == "HTTP/1.1" &&
   report.httpHeaderRoundTrip &&
   (report.usizeBits == 32 || report.usizeBits == 64) &&
-  report.usizeWrapped.toNat == 0
+  report.usizeWrapped.toNat == 0 &&
+  report.isizeWrapped.toInt == -((2 : Int) ^ (report.usizeBits - 1)) &&
+  report.floatResultBits == 0x4019000000000000 &&
+  report.floatSpecialValues &&
+  report.allocationChecksum == 6442418176
 
 private def arrayJson (values : Array Nat) : String :=
   "[" ++ String.intercalate "," (values.toList.map toString) ++ "]"
@@ -148,6 +208,15 @@ def Report.encode (report : Report) : String :=
   "{" ++
   "\"natExact\":\"" ++ toString report.natExact ++ "\"," ++
   "\"intExact\":\"" ++ toString report.intExact ++ "\"," ++
+  "\"fixedWidth\":{" ++
+    "\"uint8\":\"" ++ toString report.uint8Wrapped ++ "\"," ++
+    "\"uint16\":\"" ++ toString report.uint16Wrapped ++ "\"," ++
+    "\"uint32\":\"" ++ toString report.uint32Wrapped ++ "\"," ++
+    "\"uint64\":\"" ++ toString report.uint64Wrapped ++ "\"," ++
+    "\"int8\":\"" ++ toString report.int8Wrapped ++ "\"," ++
+    "\"int16\":\"" ++ toString report.int16Wrapped ++ "\"," ++
+    "\"int32\":\"" ++ toString report.int32Wrapped ++ "\"," ++
+    "\"int64\":\"" ++ toString report.int64Wrapped ++ "\"}," ++
   "\"uint64Wrapped\":\"" ++ toString report.uint64Wrapped ++ "\"," ++
   "\"utf8\":{\"bytes\":" ++ toString report.utf8Bytes ++
     ",\"scalars\":" ++ toString report.utf8Scalars ++
@@ -166,7 +235,12 @@ def Report.encode (report : Report) : String :=
     ",\"version\":" ++ LeanWasm.Wire.jsonString report.httpVersion ++
     ",\"headerRoundTrip\":" ++ boolJson report.httpHeaderRoundTrip ++ "}," ++
   "\"usize\":{\"bits\":" ++ toString report.usizeBits ++
-    ",\"wrapped\":\"" ++ toString report.usizeWrapped.toNat ++ "\"}," ++
+    ",\"wrapped\":\"" ++ toString report.usizeWrapped.toNat ++ "\"," ++
+    "\"signedWrapped\":\"" ++ toString report.isizeWrapped ++ "\"}," ++
+  "\"float\":{" ++
+    "\"resultBits\":\"" ++ toString report.floatResultBits ++ "\"," ++
+    "\"specialValues\":" ++ boolJson report.floatSpecialValues ++ "}," ++
+  "\"allocationChecksum\":\"" ++ toString report.allocationChecksum ++ "\"," ++
   "\"passed\":" ++ boolJson report.passed ++
   "}"
 

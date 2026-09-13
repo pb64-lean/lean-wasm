@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import { resolve } from "node:path";
 import test from "node:test";
-import type { Page } from "playwright-core";
+import type { Browser, Page } from "playwright-core";
 import { browserTools } from "../../testing/browser.mjs";
 
 interface ProcessExit {
@@ -134,7 +134,95 @@ const requestsFor = (requests: readonly string[], hostname: string, suffix: stri
     return url.hostname === hostname && url.pathname.endsWith(suffix);
   });
 
-test("the runnable server executes the Lean counter in Chromium", async context => {
+async function exerciseEngine(
+  name: string,
+  launch: () => Promise<Browser>,
+  applicationUrl: URL,
+  includeInsecureHost: boolean,
+  diagnostic: (message: string) => void,
+): Promise<void> {
+  const browser = await launch();
+  const requests: string[] = [];
+  const errors: string[] = [];
+  try {
+    const browserContext = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+    browserContext.on("request", request => requests.push(request.url()));
+    browserContext.on("requestfailed", request => {
+      const message = `${name}: ${request.url()}: ${request.failure()?.errorText ?? "request failed"}`;
+      errors.push(message);
+      diagnostic(message);
+    });
+
+    const observeErrors = (page: Page): void => {
+      page.on("pageerror", error => {
+        errors.push(error.message);
+        diagnostic(`${name}: ${error.stack ?? error.message}`);
+      });
+      page.on("console", message => {
+        if (message.type() !== "error") return;
+        const error = `${name} browser console: ${message.text()}`;
+        errors.push(error);
+        diagnostic(error);
+      });
+    };
+
+    const trustedPage = await browserContext.newPage();
+    trustedPage.setDefaultTimeout(20_000);
+    observeErrors(trustedPage);
+    const trustedNavigation = await trustedPage.goto(applicationUrl.href, { waitUntil: "load" });
+    assert.equal(trustedNavigation?.status(), 200);
+    await assertReady(trustedPage);
+    await exerciseCounter(trustedPage);
+    const runtimeWorkers = trustedPage.workers().filter(worker =>
+      worker.url().endsWith("/examples/counter/worker.mjs"));
+    assert.equal(runtimeWorkers.length, 1, `${name} did not keep exactly one runtime worker`);
+    const workerResources = await runtimeWorkers[0]!.evaluate(() =>
+      performance.getEntriesByType("resource").map(entry => entry.name));
+    assert.equal(workerResources.filter(url =>
+      url.endsWith("/examples/counter/counter_wasm.wasm")).length, 1);
+    await trustedPage.close();
+
+    const hostnames = ["127.0.0.1"];
+    if (includeInsecureHost) {
+      const insecureUrl = new URL(applicationUrl.href);
+      insecureUrl.hostname = "0.0.0.0";
+      const insecurePage = await browserContext.newPage();
+      await insecurePage.setViewportSize({ width: 375, height: 812 });
+      insecurePage.setDefaultTimeout(20_000);
+      observeErrors(insecurePage);
+      const insecureNavigation = await insecurePage.goto(insecureUrl.href, { waitUntil: "load" });
+      assert.equal(insecureNavigation?.status(), 200);
+      assert.equal(await insecurePage.evaluate(() => globalThis.isSecureContext), false);
+      assert.equal(await insecurePage.evaluate(() => globalThis.crypto?.subtle === undefined), true);
+      await assertReady(insecurePage);
+      const insecureWorkers = insecurePage.workers().filter(worker =>
+        worker.url().endsWith("/examples/counter/worker.mjs"));
+      assert.equal(insecureWorkers.length, 1);
+      assert.equal(await insecureWorkers[0]!.evaluate(() => globalThis.crypto?.subtle === undefined), true,
+        "the runtime worker must exercise the portable SHA-256 fallback");
+      await insecurePage.locator("#increment").click();
+      await insecurePage.locator('#application[data-count="1"]').waitFor();
+      assert.equal(await insecurePage.locator("#count").textContent(), "1");
+      await insecurePage.close();
+      hostnames.push("0.0.0.0");
+    }
+
+    assert.deepEqual(errors, []);
+    assert.equal(requests.some(url => /\.(lean|olean|ir|c)$/.test(new URL(url).pathname)), false);
+    for (const hostname of hostnames) {
+      assert.equal(requestsFor(requests, hostname, "/counter_wasm.manifest.json").length, 1);
+      assert.equal(requestsFor(requests, hostname, "/counter_wasm.wasm").length, 1,
+        "verified Wasm bytes must be reused for instantiation");
+      assert.equal(requestsFor(requests, hostname, "/counter_wasm.mjs").length, 1);
+      assert.equal(requestsFor(requests, hostname, "/worker.mjs").length, 1);
+    }
+    console.log(`${name} ${browser.version()}`);
+  } finally {
+    await browser.close();
+  }
+}
+
+test("the runnable server executes the Lean counter in Chromium, Firefox, and WebKit", async context => {
   const server = await startExample();
   context.after(async () => { await server.stop(); });
   const origin = server.applicationUrl.origin;
@@ -144,83 +232,15 @@ test("the runnable server executes the Lean counter in Chromium", async context 
   assert.equal((await fetch(origin + "/runtime/index.mts")).status, 404);
 
   const tools = await browserTools();
-  const browser = await tools.chromium.launch({ headless: true });
-  context.after(() => browser.close());
-  const browserContext = await browser.newContext({ viewport: { width: 1280, height: 900 } });
-  const requests: string[] = [];
-  const errors: string[] = [];
-  browserContext.on("request", request => requests.push(request.url()));
-  browserContext.on("requestfailed", request => {
-    const message = `${request.url()}: ${request.failure()?.errorText ?? "request failed"}`;
-    errors.push(message);
-    context.diagnostic(message);
-  });
+  const diagnostic = (message: string): void => context.diagnostic(message);
+  await exerciseEngine("Chromium", () => tools.chromium.launch({ headless: true }),
+    server.applicationUrl, true, diagnostic);
+  await exerciseEngine("Firefox", () => tools.firefox.launch({ headless: true }),
+    server.applicationUrl, false, diagnostic);
+  await exerciseEngine("WebKit", () => tools.webkit.launch({ headless: true }),
+    server.applicationUrl, false, diagnostic);
 
-  const trustedPage = await browserContext.newPage();
-  trustedPage.setDefaultTimeout(20_000);
-  trustedPage.on("pageerror", error => {
-    errors.push(error.message);
-    context.diagnostic(error.stack ?? error.message);
-  });
-  trustedPage.on("console", message => {
-    if (message.type() !== "error") return;
-    const error = `browser console: ${message.text()}`;
-    errors.push(error);
-    context.diagnostic(error);
-  });
-  const trustedNavigation = await trustedPage.goto(server.applicationUrl.href, { waitUntil: "load" });
-  assert.equal(trustedNavigation?.status(), 200);
-  await assertReady(trustedPage);
-  await exerciseCounter(trustedPage);
-  const runtimeWorkers = trustedPage.workers().filter(worker => worker.url().endsWith("/examples/counter/worker.mjs"));
-  assert.equal(runtimeWorkers.length, 1);
-  const workerResources = await runtimeWorkers[0]!.evaluate(() =>
-    performance.getEntriesByType("resource").map(entry => entry.name));
-  assert.equal(workerResources.filter(url => url.endsWith("/examples/counter/counter_wasm.wasm")).length, 1);
-  await trustedPage.close();
-
-  const insecureUrl = new URL(server.applicationUrl.href);
-  insecureUrl.hostname = "0.0.0.0";
-  const insecurePage = await browserContext.newPage();
-  await insecurePage.setViewportSize({ width: 375, height: 812 });
-  insecurePage.setDefaultTimeout(20_000);
-  insecurePage.on("pageerror", error => {
-    errors.push(error.message);
-    context.diagnostic(error.stack ?? error.message);
-  });
-  insecurePage.on("console", message => {
-    if (message.type() !== "error") return;
-    const error = `browser console: ${message.text()}`;
-    errors.push(error);
-    context.diagnostic(error);
-  });
-  const insecureNavigation = await insecurePage.goto(insecureUrl.href, { waitUntil: "load" });
-  assert.equal(insecureNavigation?.status(), 200);
-  assert.equal(await insecurePage.evaluate(() => globalThis.isSecureContext), false);
-  assert.equal(await insecurePage.evaluate(() => globalThis.crypto?.subtle === undefined), true);
-  await assertReady(insecurePage);
-  const insecureWorkers = insecurePage.workers().filter(worker => worker.url().endsWith("/examples/counter/worker.mjs"));
-  assert.equal(insecureWorkers.length, 1);
-  assert.equal(await insecureWorkers[0]!.evaluate(() => globalThis.crypto?.subtle === undefined), true,
-    "the runtime worker must exercise the portable SHA-256 fallback");
-  await insecurePage.locator("#increment").click();
-  await insecurePage.locator('#application[data-count="1"]').waitFor();
-  assert.equal(await insecurePage.locator("#count").textContent(), "1");
-  await insecurePage.close();
-
-  assert.deepEqual(errors, []);
-  assert.equal(requests.some(url => /\.(lean|olean|ir|c)$/.test(new URL(url).pathname)), false);
-  for (const hostname of ["127.0.0.1", "0.0.0.0"]) {
-    assert.equal(requestsFor(requests, hostname, "/counter_wasm.manifest.json").length, 1);
-    assert.equal(requestsFor(requests, hostname, "/counter_wasm.wasm").length, 1,
-      "verified Wasm bytes must be reused for instantiation");
-    assert.equal(requestsFor(requests, hostname, "/counter_wasm.mjs").length, 1);
-    assert.equal(requestsFor(requests, hostname, "/worker.mjs").length, 1);
-  }
-
-  const browserVersion = browser.version();
-  await browser.close();
   const processExit = await server.stop();
   assert.deepEqual(processExit, { code: 0, signal: null }, server.output());
-  console.log(`Chromium ${browserVersion}, Playwright ${tools.configuration.playwright}`);
+  console.log(`Playwright ${tools.configuration.playwright}`);
 });

@@ -1,3 +1,5 @@
+load("@aspect_rules_js//js:defs.bzl", "js_test")
+load("@aspect_rules_ts//ts:defs.bzl", "ts_project")
 load("@rules_lean//lean:defs.bzl", "lean_binary", "lean_test")
 load("//bazel/lean_wasm:defs.bzl", "lean_wasm_binary")
 
@@ -23,5 +25,38 @@ lean_wasm_binary(
     bundle_id = "lean-wasm.conformance",
     entry_module = "LeanWasm",
     lean = "//lean:LeanWasm",
-    uses_lean_api = True,
+    # All imported Lean modules are ahead-of-time compiled into this bundle. The conformance
+    # program does not call the native kernel/compiler API, so core-runtime initialization is
+    # sufficient and avoids linking the compiler initialization closure into an application.
+    uses_lean_api = False,
+)
+
+filegroup(
+    name = "conformance_types",
+    srcs = [":conformance_wasm"],
+    output_group = "types",
+)
+
+ts_project(
+    name = "wasm_test_ts",
+    testonly = True,
+    srcs = [
+        "wasm.test.mts",
+        ":conformance_types",
+    ],
+    declaration = True,
+    extends = "//:tsconfig",
+    transpiler = "tsc",
+    tsconfig = {},
+    deps = ["//:node_modules/@types/node"],
+)
+
+js_test(
+    name = "wasm_test",
+    size = "small",
+    data = [
+        ":conformance_wasm",
+        ":wasm_test_ts",
+    ],
+    entry_point = "wasm.test.mjs",
 )

@@ -19,7 +19,15 @@ def main : IO Unit := do
   check report.passed s!"conformance report failed: {repr report}"
   check (report.natExact == 1208925819614629174718521) "Nat lost precision"
   check (report.intExact == -1208925819614629174760497) "Int lost precision"
-  check (report.uint64Wrapped == 1) "UInt64 did not wrap modulo 2^64"
+  check
+    (report.uint8Wrapped == 1 && report.uint16Wrapped == 1 &&
+      report.uint32Wrapped == 1 && report.uint64Wrapped == 1)
+    "an unsigned fixed-width integer did not wrap at its declared width"
+  check
+    (report.int8Wrapped.toInt == -128 && report.int16Wrapped.toInt == -32768 &&
+      report.int32Wrapped.toInt == -2147483648 &&
+      report.int64Wrapped.toInt == -9223372036854775808)
+    "a signed fixed-width integer did not wrap at its declared width"
   check (report.utf8Bytes == 15 && report.utf8Scalars == 8 && report.utf8RoundTrip)
     "UTF-8 byte/scalar behavior changed"
   check (report.originalArray == #[3, 5, 8] && report.updatedArray == #[3, 5, 8, 13])
@@ -36,6 +44,14 @@ def main : IO Unit := do
     "Std.Http request data behavior changed"
   check (report.usizeBits == System.Platform.numBits && report.usizeWrapped.toNat == 0)
     "USize width or wrapping changed"
+  check
+    (report.isizeWrapped.toInt == -((2 : Int) ^ (System.Platform.numBits - 1)))
+    "ISize width or wrapping changed"
+  check
+    (report.floatResultBits == 0x4019000000000000 && report.floatSpecialValues)
+    "Float arithmetic, bit conversion, or special-value behavior changed"
+  check (report.allocationChecksum == 6442418176)
+    "allocation-pressure traversal produced the wrong checksum"
   check (LeanWasm.exportedAbiVersion () == LeanWasm.abiVersion) "exported ABI version changed"
   check (LeanWasm.exportedConformance () == report.encode) "exported conformance output changed"
   check

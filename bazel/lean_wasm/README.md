@@ -13,6 +13,18 @@ It emits:
 - `<name>.manifest.json`: deployment identity, compatibility data, files,
   the built glue and Wasm SHA-256 digests, features, direct modules, exports, and
   capabilities.
+- `<name>.wasm.map`: declared only for a debug build; maps WebAssembly back to
+  the C emitted by Lean and contains the generated application sources needed
+  by browser developer tools.
+
+`build_mode = "auto"` follows Bazel's compilation mode: `-c dbg` selects the
+debug profile, while other modes select release. A target may select
+`build_mode = "debug"` explicitly when it needs stable debug outputs regardless
+of the command line. Debug builds use `-O0`, Emscripten assertions and stack
+checks, and retain an adjacent source map. Release builds use `-O3`, LTO, and
+section garbage collection. `optimization` can override the optimization level
+inside either profile; profile-defining debug and release flags remain owned by
+the rule.
 
 ## Pinned runtime
 
@@ -99,7 +111,7 @@ archive_override(
 )
 ```
 
-An application supplies an exported pure request dispatcher with owned
+An application supplies an exported request dispatcher with owned
 `lean_object* dispatcher(lean_object*)` ABI. `@[export lean_wasm_dispatch]` on
 a Lean `String -> String` definition has that ABI:
 
@@ -115,10 +127,16 @@ lean_wasm_binary(
     capabilities = ["dom", "fetch"],
     wasm_libraries = [":browser_native_ffi.a"],
     js_libraries = [":browser_host_ffi.js"],
-    # This is the safe default for an executable importing Lean.* modules.
-    uses_lean_api = True,
+    # This AOT application calls generated Lean code, not the native kernel API.
+    uses_lean_api = False,
 )
 ```
+
+For a resident effectful dispatcher, export `String -> IO String` and set
+`dispatch_mode = "io"`. The adapter unwraps successful `IO.Result` values and
+turns a Lean exception into an owned error result after printing its Lean error
+to stderr. The default `dispatch_mode = "pure"` expects a direct `String`
+result.
 
 `entry_module` selects the module initializer and is inferred only when the
 input target has one direct module. Ordinary dotted ASCII module names map to
@@ -127,14 +145,24 @@ when the current phased `module` form emits it, then uses `initialize_*` for a
 legacy module. `initializer_symbol` selects an exact nonstandard symbol and
 disables that automatic fallback.
 
-Lean's C emitter selects a broader process initializer when any runtime import
-is `Lean` or `Lean.*`. The rule therefore defaults `uses_lean_api` to true and
-calls `lean_initialize()` from wasm32 `libleancpp.a` before the application
-initializer. Set it to false only for a verified Init/Std-only executable
-graph; that calls `lean_initialize_runtime_module()` and keeps the kernel and
-the full `Lean` root out of its payload. The
-`//bazel/lean_wasm/testdata:json_dispatcher_test` target exercises the broader
-path with `Lean.Data.Json` in the generated Wasm module.
+The rule defaults `uses_lean_api` to true and calls `lean_initialize()` from
+wasm32 `libleancpp.a` before the application initializer. That process
+initializer registers the native kernel and compiler library and therefore
+pulls their complete initialization closure into a static application. Set
+`uses_lean_api = false` when an AOT application only calls its generated Lean
+code and the core runtime; pure executable code from modules such as
+`Lean.Data.Json` remains available because it is already in the generated C
+closure. Keep the default for an application that directly reaches Lean's
+native kernel/compiler implementation. The conformance suite executes both
+initialization paths.
+
+Payload budgets are executable regression checks. The minimal Init dispatcher
+must remain at most 3 MiB in release mode, and the broader application
+conformance bundle must remain at most 8 MiB. On the pinned toolchain the
+current artifacts are approximately 1.23 MiB and 2.03 MiB respectively; the
+counter application is approximately 2.15 MiB. These bounds catch accidental
+use of the full process initializer, which previously made the counter about
+56.9 MiB.
 
 Before linking, the rule resolves the same `rules_lean` host toolchain that
 generated the application C and checks `lean --githash` against the target
