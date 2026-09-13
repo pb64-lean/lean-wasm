@@ -1,28 +1,100 @@
 import assert from "node:assert/strict";
+import { spawn, type ChildProcess } from "node:child_process";
+import { resolve } from "node:path";
 import test from "node:test";
+import type { Page } from "playwright-core";
 import { browserTools } from "../../testing/browser.mjs";
-import { serveStatic } from "../../testing/static-server.mjs";
 
-test("Chromium executes the Lean counter through the generated Wasm runtime", async context => {
-  const server = await serveStatic(new URL("./site/", import.meta.url));
-  context.after(() => server.close());
-  assert.equal((await fetch(server.origin + "/README.md")).status, 404);
-  assert.equal((await fetch(server.origin + "/examples/counter/Counter.lean")).status, 404);
-  assert.equal((await fetch(server.origin + "/examples/counter/counter_wasm.d.mts")).status, 404);
-  assert.equal((await fetch(server.origin + "/runtime/index.mts")).status, 404);
-  const applicationRequestOffset = server.requests.length;
-  const tools = await browserTools();
-  const browser = await tools.chromium.launch({ headless: true });
-  context.after(() => browser.close());
-  const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
-  page.setDefaultTimeout(15_000);
-  const errors: string[] = [];
-  page.on("pageerror", error => errors.push(error.message));
+interface ProcessExit {
+  readonly code: number | null;
+  readonly signal: NodeJS.Signals | null;
+}
 
-  const navigation = await page.goto(server.origin + "/examples/counter/");
-  assert.equal(navigation?.status(), 200);
+interface RunningExample {
+  readonly applicationUrl: URL;
+  readonly output: () => string;
+  stop(): Promise<ProcessExit>;
+}
+
+const appendBounded = (current: string, chunk: string): string =>
+  (current + chunk).slice(-64 * 1024);
+
+async function startExample(): Promise<RunningExample> {
+  const configured = process.env.LEAN_WASM_COUNTER_SERVER;
+  if (configured === undefined) {
+    throw new Error("LEAN_WASM_COUNTER_SERVER is not set; run this test through Bazel");
+  }
+
+  const child: ChildProcess = spawn(resolve(configured), [], {
+    env: { ...process.env, PORT: "0" },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let stdout = "";
+  let stderr = "";
+  child.stdout?.setEncoding("utf8");
+  child.stderr?.setEncoding("utf8");
+  child.stdout?.on("data", (chunk: string) => { stdout = appendBounded(stdout, chunk); });
+  child.stderr?.on("data", (chunk: string) => { stderr = appendBounded(stderr, chunk); });
+  const output = (): string => `stdout:\n${stdout}\nstderr:\n${stderr}`;
+  const closed = new Promise<ProcessExit>(accept => {
+    child.once("close", (code, signal) => accept({ code, signal }));
+  });
+
+  let applicationUrl: URL;
+  try {
+    applicationUrl = await new Promise<URL>((accept, reject) => {
+      const timeout = setTimeout(() => reject(new Error(`example server did not become ready\n${output()}`)), 15_000);
+      const finish = (result: () => void): void => {
+        clearTimeout(timeout);
+        child.off("error", failed);
+        child.off("close", ended);
+        child.stdout?.off("data", inspect);
+        result();
+      };
+      const failed = (error: Error): void => finish(() => reject(new Error(`could not start example server\n${output()}`, { cause: error })));
+      const ended = (code: number | null, signal: NodeJS.Signals | null): void =>
+        finish(() => reject(new Error(`example server exited before readiness (code ${code}, signal ${signal})\n${output()}`)));
+      const inspect = (): void => {
+        const matched = stdout.match(/Lean\/Wasm example: (http:\/\/127\.0\.0\.1:[0-9]+\/examples\/counter\/)\s/);
+        if (matched?.[1] !== undefined) finish(() => accept(new URL(matched[1])));
+      };
+      child.once("error", failed);
+      child.once("close", ended);
+      child.stdout?.on("data", inspect);
+    });
+  } catch (error) {
+    child.kill("SIGKILL");
+    await closed;
+    throw error;
+  }
+
+  let stopping: Promise<ProcessExit> | undefined;
+  const stop = (): Promise<ProcessExit> => stopping ??= (async () => {
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
+    let forced = false;
+    const result = await new Promise<ProcessExit>((accept, reject) => {
+      const timeout = setTimeout(() => {
+        forced = true;
+        child.kill("SIGKILL");
+        void closed.then(accept, reject);
+      }, 5_000);
+      timeout.unref();
+      void closed.then(value => {
+        clearTimeout(timeout);
+        accept(value);
+      }, reject);
+    });
+    if (forced) throw new Error(`example server required SIGKILL\n${output()}`);
+    return result;
+  })();
+
+  return { applicationUrl, output, stop };
+}
+
+async function assertReady(page: Page): Promise<void> {
   await page.locator('#application[data-ready="true"]').waitFor();
   assert.equal(await page.locator("#runtime-status").textContent(), "Lean runtime ready");
+  assert.equal(await page.locator("#application").getAttribute("aria-busy"), "false");
   assert.equal(await page.locator("#application").getAttribute("data-runtime"), "worker");
   assert.equal(await page.locator("#application").getAttribute("data-host-effect"), "true");
   assert.equal(await page.locator("#count").textContent(), "0");
@@ -31,7 +103,13 @@ test("Chromium executes the Lean counter through the generated Wasm runtime", as
   assert.equal(await page.locator("#conformance").textContent(), "passed");
   assert.equal(await page.locator("#host-bridge").textContent(), "Lean + DOM round trip passed");
   assert.match(await page.locator("#trace").textContent() ?? "", /initialize → Count 0; step 1/);
+  assert.equal(await page.locator(".inspection dt").evaluateAll(labels =>
+    labels.every(label => label.scrollWidth <= label.clientWidth)), true);
+  assert.equal(await page.evaluate(() =>
+    document.documentElement.scrollWidth <= document.documentElement.clientWidth), true);
+}
 
+async function exerciseCounter(page: Page): Promise<void> {
   await page.locator("#increment").click();
   await page.locator("#increment").click();
   await page.locator('#application[data-count="2"]').waitFor();
@@ -48,23 +126,101 @@ test("Chromium executes the Lean counter through the generated Wasm runtime", as
   await page.locator('#application[data-count="0"]').waitFor();
   assert.equal(await page.locator("#count").textContent(), "0");
   assert.equal(await page.locator("#reset").isDisabled(), true);
+}
 
-  const runtimeWorkers = page.workers().filter(worker => worker.url().endsWith("/examples/counter/worker.mjs"));
+const requestsFor = (requests: readonly string[], hostname: string, suffix: string): string[] =>
+  requests.filter(value => {
+    const url = new URL(value);
+    return url.hostname === hostname && url.pathname.endsWith(suffix);
+  });
+
+test("the runnable server executes the Lean counter in Chromium", async context => {
+  const server = await startExample();
+  context.after(async () => { await server.stop(); });
+  const origin = server.applicationUrl.origin;
+  assert.equal((await fetch(origin + "/README.md")).status, 404);
+  assert.equal((await fetch(origin + "/examples/counter/Counter.lean")).status, 404);
+  assert.equal((await fetch(origin + "/examples/counter/counter_wasm.d.mts")).status, 404);
+  assert.equal((await fetch(origin + "/runtime/index.mts")).status, 404);
+
+  const tools = await browserTools();
+  const browser = await tools.chromium.launch({ headless: true });
+  context.after(() => browser.close());
+  const browserContext = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+  const requests: string[] = [];
+  const errors: string[] = [];
+  browserContext.on("request", request => requests.push(request.url()));
+  browserContext.on("requestfailed", request => {
+    const message = `${request.url()}: ${request.failure()?.errorText ?? "request failed"}`;
+    errors.push(message);
+    context.diagnostic(message);
+  });
+
+  const trustedPage = await browserContext.newPage();
+  trustedPage.setDefaultTimeout(20_000);
+  trustedPage.on("pageerror", error => {
+    errors.push(error.message);
+    context.diagnostic(error.stack ?? error.message);
+  });
+  trustedPage.on("console", message => {
+    if (message.type() !== "error") return;
+    const error = `browser console: ${message.text()}`;
+    errors.push(error);
+    context.diagnostic(error);
+  });
+  const trustedNavigation = await trustedPage.goto(server.applicationUrl.href, { waitUntil: "load" });
+  assert.equal(trustedNavigation?.status(), 200);
+  await assertReady(trustedPage);
+  await exerciseCounter(trustedPage);
+  const runtimeWorkers = trustedPage.workers().filter(worker => worker.url().endsWith("/examples/counter/worker.mjs"));
   assert.equal(runtimeWorkers.length, 1);
   const workerResources = await runtimeWorkers[0]!.evaluate(() =>
     performance.getEntriesByType("resource").map(entry => entry.name));
-  assert.ok(workerResources.some(url => url.endsWith("/examples/counter/counter_wasm.wasm")));
+  assert.equal(workerResources.filter(url => url.endsWith("/examples/counter/counter_wasm.wasm")).length, 1);
+  await trustedPage.close();
+
+  const insecureUrl = new URL(server.applicationUrl.href);
+  insecureUrl.hostname = "0.0.0.0";
+  const insecurePage = await browserContext.newPage();
+  await insecurePage.setViewportSize({ width: 375, height: 812 });
+  insecurePage.setDefaultTimeout(20_000);
+  insecurePage.on("pageerror", error => {
+    errors.push(error.message);
+    context.diagnostic(error.stack ?? error.message);
+  });
+  insecurePage.on("console", message => {
+    if (message.type() !== "error") return;
+    const error = `browser console: ${message.text()}`;
+    errors.push(error);
+    context.diagnostic(error);
+  });
+  const insecureNavigation = await insecurePage.goto(insecureUrl.href, { waitUntil: "load" });
+  assert.equal(insecureNavigation?.status(), 200);
+  assert.equal(await insecurePage.evaluate(() => globalThis.isSecureContext), false);
+  assert.equal(await insecurePage.evaluate(() => globalThis.crypto?.subtle === undefined), true);
+  await assertReady(insecurePage);
+  const insecureWorkers = insecurePage.workers().filter(worker => worker.url().endsWith("/examples/counter/worker.mjs"));
+  assert.equal(insecureWorkers.length, 1);
+  assert.equal(await insecureWorkers[0]!.evaluate(() => globalThis.crypto?.subtle === undefined), true,
+    "the runtime worker must exercise the portable SHA-256 fallback");
+  await insecurePage.locator("#increment").click();
+  await insecurePage.locator('#application[data-count="1"]').waitFor();
+  assert.equal(await insecurePage.locator("#count").textContent(), "1");
+  await insecurePage.close();
 
   assert.deepEqual(errors, []);
-  const applicationRequests = server.requests.slice(applicationRequestOffset);
-  assert.equal(applicationRequests.some(path => /\.(lean|olean|ir|c)$/.test(path)), false);
-  assert.equal(
-    applicationRequests.filter(path => path.endsWith("/counter_wasm.manifest.json")).length,
-    1,
-    "the main page must pass its validated manifest to the worker",
-  );
-  assert.ok(applicationRequests.some(path => path.endsWith("counter_wasm.wasm")));
-  assert.ok(applicationRequests.some(path => path.endsWith("counter_wasm.mjs")));
-  assert.ok(applicationRequests.some(path => path.endsWith("worker.mjs")));
-  console.log(`Chromium ${browser.version()}, Playwright ${tools.configuration.playwright}`);
+  assert.equal(requests.some(url => /\.(lean|olean|ir|c)$/.test(new URL(url).pathname)), false);
+  for (const hostname of ["127.0.0.1", "0.0.0.0"]) {
+    assert.equal(requestsFor(requests, hostname, "/counter_wasm.manifest.json").length, 1);
+    assert.equal(requestsFor(requests, hostname, "/counter_wasm.wasm").length, 1,
+      "verified Wasm bytes must be reused for instantiation");
+    assert.equal(requestsFor(requests, hostname, "/counter_wasm.mjs").length, 1);
+    assert.equal(requestsFor(requests, hostname, "/worker.mjs").length, 1);
+  }
+
+  const browserVersion = browser.version();
+  await browser.close();
+  const processExit = await server.stop();
+  assert.deepEqual(processExit, { code: 0, signal: null }, server.output());
+  console.log(`Chromium ${browserVersion}, Playwright ${tools.configuration.playwright}`);
 });

@@ -402,7 +402,6 @@ export interface LeanWasmModuleOptions {
   onExit?: (status: number) => void;
   onRuntimeInitialized?: () => void;
   wasmBinary?: ArrayBuffer | Uint8Array;
-  wasmMemory?: WebAssembly.Memory;
 }
 
 export interface LeanWasmModule {
@@ -515,6 +514,38 @@ def _lean_wasm_binary_impl(ctx):
         "-sMODULARIZE=1",
         "-sEXPORT_ES6=1",
         "-sEXPORT_NAME=createLeanWasmModule",
+        # The loader authenticates the Wasm bytes before instantiation. Emscripten 6 no longer
+        # accepts wasmBinary through its default incoming Module API, so opt it back in explicitly
+        # and preserve the other default inputs exposed by the generated factory.
+        "-sINCOMING_MODULE_JS_API=%s" % json.encode([
+            "ENVIRONMENT",
+            "arguments",
+            "canvas",
+            "dynamicLibraries",
+            "elementPointerLock",
+            "instantiateWasm",
+            "locateFile",
+            "monitorRunDependencies",
+            "noExitRuntime",
+            "noInitialRun",
+            "onAbort",
+            "onExit",
+            "onRuntimeInitialized",
+            "postRun",
+            "preInit",
+            "preRun",
+            "print",
+            "printErr",
+            "setStatus",
+            "statusMessage",
+            "stderr",
+            "stdin",
+            "stdout",
+            "thisProgram",
+            "wasm",
+            "wasmBinary",
+            "websocket",
+        ]),
         "-sENVIRONMENT=%s" % tc.environment,
         "-sINVOKE_RUN=0",
         "-sEXIT_RUNTIME=0",

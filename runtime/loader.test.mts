@@ -254,6 +254,29 @@ test("a declared checksum is verified before the Wasm bytes reach the factory", 
   }), /SHA-256 mismatch/);
 });
 
+test("portable checksum verification yields and honors loader cancellation", async () => {
+  const cryptoDescriptor = Object.getOwnPropertyDescriptor(globalThis, "crypto");
+  Object.defineProperty(globalThis, "crypto", { configurable: true, value: undefined });
+  try {
+    const largeWasm = new Uint8Array(2 * 1024 * 1024);
+    const fetchLarge = (async input =>
+      new Response(String(input).endsWith(".mjs") ? fixtureGlue : largeWasm, { status: 200 })) as typeof globalThis.fetch;
+    const controller = new AbortController();
+    const reason = new Error("deployment checksum cancelled");
+    setTimeout(() => controller.abort(reason), 0);
+
+    await assert.rejects(() => loadLeanWasm(validManifest(), {
+      baseUrl: "http://example.test/fixture.manifest.json",
+      fetch: fetchLarge,
+      signal: controller.signal,
+      importModule: async () => { throw new Error("cancelled bundle must not import glue"); },
+    }), error => error === reason);
+  } finally {
+    if (cryptoDescriptor === undefined) delete (globalThis as { crypto?: Crypto }).crypto;
+    else Object.defineProperty(globalThis, "crypto", cryptoDescriptor);
+  }
+});
+
 test("manifest, glue, and Wasm downloads are bounded before deployment", async () => {
   const manifestJson = JSON.stringify(validManifest());
   await assert.rejects(() => loadLeanWasm(new Response(manifestJson, { status: 200 }), {

@@ -52,6 +52,9 @@ reinitialized after finalization. The loader checks the exported runtime ABI and
 the actual shared-memory mode. The build records SHA-256 digests for the final
 Emscripten glue and Wasm, and the loader executes the manifest-bound glue bytes
 and gives the manifest-bound Wasm bytes to its factory without a second fetch.
+The loader uses Web Crypto when it is available and a tested, cooperative,
+cancellable SHA-256 implementation on plain-HTTP development origins where
+`SubtleCrypto` is absent.
 The digests bind a bundle and detect mixed or corrupt assets; authenticity is
 rooted in how the application obtains the manifest, normally HTTPS or an
 embedded trusted value.

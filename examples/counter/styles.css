@@ -223,7 +223,7 @@ button:disabled, input:disabled { cursor: wait; opacity: .42; }
 .error { margin: 18px 0 0; color: var(--danger); }
 
 .inspection dl { margin: 34px 0; }
-.inspection dl div { display: grid; grid-template-columns: 88px 1fr; gap: 12px; padding: 13px 0; border-bottom: 1px solid var(--line); }
+.inspection dl div { display: grid; grid-template-columns: 108px minmax(0, 1fr); gap: 12px; padding: 13px 0; border-bottom: 1px solid var(--line); }
 .inspection dt { color: var(--ink-muted); }
 .inspection dd { margin: 0; overflow-wrap: anywhere; color: #dbe8e3; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .86rem; }
 

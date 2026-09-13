@@ -81,8 +81,8 @@ ts_project(
     tsconfig = {},
     deps = [
         "//:node_modules/@types/node",
+        "//:node_modules/playwright-core",
         "//testing:browser",
-        "//testing:static_server",
     ],
 )
 
@@ -123,8 +123,8 @@ browser_test(
     src = "browser.test.mjs",
     data = [
         ":browser_test_ts",
-        ":site",
+        ":serve",
         "//testing:browser",
-        "//testing:static_server",
     ],
+    env = {"LEAN_WASM_COUNTER_SERVER": "$(rootpath :serve)"},
 )

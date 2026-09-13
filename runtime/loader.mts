@@ -1,6 +1,7 @@
 import { abortReason, ManifestError, WasmAbiError, WasmCallError } from "./errors.mjs";
 import { RUNTIME_ABI_VERSION, validateManifest } from "./manifest.mjs";
 import type { LeanWasmManifest, ManifestExpectations } from "./manifest.mjs";
+import { sha256HexAsync } from "./sha256.mjs";
 import { hasUnpairedUtf16Surrogate, parseStrictJson, StrictJsonError } from "./strict-json.mjs";
 
 export interface RuntimeLimits {
@@ -484,10 +485,18 @@ function artifactUrl(path: string, base: URL | undefined, label: string): string
   }
 }
 
-async function sha256(bytes: BufferSource): Promise<string> {
-  if (globalThis.crypto?.subtle === undefined) throw new ManifestError("SHA-256 verification is unavailable in this host");
-  const digest = await globalThis.crypto.subtle.digest("SHA-256", bytes);
-  return [...new Uint8Array(digest)].map(value => value.toString(16).padStart(2, "0")).join("");
+async function sha256(bytes: BufferSource, signal?: AbortSignal): Promise<string> {
+  if (signal?.aborted) throw abortReason(signal);
+  const subtle = globalThis.crypto?.subtle;
+  if (subtle !== undefined) {
+    const digest = await subtle.digest("SHA-256", bytes);
+    if (signal?.aborted) throw abortReason(signal);
+    return [...new Uint8Array(digest)].map(value => value.toString(16).padStart(2, "0")).join("");
+  }
+  const view = ArrayBuffer.isView(bytes)
+    ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+    : new Uint8Array(bytes);
+  return sha256HexAsync(view, signal);
 }
 
 async function defaultImportModule(specifier: string, verifiedSource?: Uint8Array): Promise<unknown> {
@@ -563,7 +572,10 @@ export async function loadLeanWasm(source: ManifestSource, options: LoadOptions 
     ]);
     const glueBuffer = glueBytes.buffer as ArrayBuffer;
     const fetchedWasm = wasmBytes.buffer as ArrayBuffer;
-    const [actualGlue, actualWasm] = await Promise.all([sha256(glueBuffer), sha256(fetchedWasm)]);
+    const [actualGlue, actualWasm] = await Promise.all([
+      sha256(glueBuffer, options.signal),
+      sha256(fetchedWasm, options.signal),
+    ]);
     if (actualGlue !== manifest.sha256.glue) {
       throw new ManifestError(`Emscripten glue SHA-256 mismatch: expected ${manifest.sha256.glue}, received ${actualGlue}`);
     }

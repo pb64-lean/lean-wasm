@@ -5,4 +5,5 @@ import "./host-protocol.test.mjs";
 import "./loader.test.mjs";
 import "./manifest.test.mjs";
 import "./scope.test.mjs";
+import "./sha256.test.mjs";
 import "./worker.test.mjs";

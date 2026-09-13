@@ -37,7 +37,14 @@ test("Lean.Data.Json parses and prints JSON through the Wasm adapter", async () 
     createHash("sha256").update(wasmBinary).digest("hex"),
     "manifest must bind the exact Wasm bytes",
   );
-  const module = await createLeanWasmModule({ noInitialRun: true, wasmBinary });
+  const module = await createLeanWasmModule({
+    noInitialRun: true,
+    wasmBinary,
+    // A supplied, authenticated binary must be authoritative. This deliberately unusable path
+    // catches generated glue that silently ignores the incoming wasmBinary option and fetches or
+    // reads the adjacent deployment artifact again.
+    locateFile: path => `file:///lean-wasm-must-not-load/${path}`,
+  });
   assert.equal(consumeResult(module, module._lean_wasm_initialize()), "");
 
   const input = encoder.encode(' { "value" : [true, null] } ');

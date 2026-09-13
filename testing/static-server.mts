@@ -12,7 +12,6 @@ export interface StaticServerOptions {
 
 export interface StaticServer {
   readonly origin: string;
-  readonly requests: readonly string[];
   close(): Promise<void>;
 }
 
@@ -50,7 +49,6 @@ export async function serveStatic(rootUrl: URL, options: StaticServerOptions = {
   const host = options.host ?? "127.0.0.1";
   const port = options.port ?? 0;
   if (!Number.isSafeInteger(port) || port < 0 || port > 65535) throw new RangeError("port must be from 0 through 65535");
-  const requests: string[] = [];
   const server = createServer(async (request, response) => {
     try {
       if (request.method !== "GET" && request.method !== "HEAD") {
@@ -58,7 +56,6 @@ export async function serveStatic(rootUrl: URL, options: StaticServerOptions = {
         return;
       }
       const url = new URL(request.url ?? "/", "http://localhost");
-      requests.push(url.pathname);
       let path = requestPath(root, url);
       if (path === undefined) {
         response.writeHead(403).end("Forbidden");
@@ -85,7 +82,6 @@ export async function serveStatic(rootUrl: URL, options: StaticServerOptions = {
   const address = server.address() as AddressInfo;
   return Object.freeze({
     origin: `http://${address.address.includes(":") ? `[${address.address}]` : address.address}:${address.port}`,
-    requests,
     close: () => new Promise<void>((accept, reject) => {
       server.close(error => error === undefined ? accept() : reject(error));
       server.closeAllConnections();
