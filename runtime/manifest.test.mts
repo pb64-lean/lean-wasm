@@ -1,0 +1,51 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { ManifestError } from "./errors.mjs";
+import { validateManifest } from "./manifest.mjs";
+
+const valid = () => ({
+  schemaVersion: 1,
+  runtimeAbi: 1,
+  id: "example.application",
+  leanVersion: "4.31.0",
+  leanRevision: "24bef91f9a20a45f074729e869461d374687de1c",
+  target: "wasm32-emscripten",
+  wordBits: 32,
+  profile: "application",
+  files: { glue: "application.mjs", wasm: "application.wasm", types: "application.d.mts" },
+  features: { memoryGrowth: true, threads: false, exceptions: "wasm" },
+  capabilities: ["fetch", "timer"],
+  entryModule: "Example.Main",
+  modules: ["Example.Main", "Example.Model"],
+  exports: ["_lean_wasm_invoke"],
+});
+
+test("manifest validation normalizes and freezes a compatible application", () => {
+  const manifest = validateManifest(valid(), { profile: "application", threads: false, capabilities: ["timer"] });
+  assert.equal(manifest.wordBits, 32);
+  assert.deepEqual(manifest.capabilities, ["fetch", "timer"]);
+  assert.ok(Object.isFrozen(manifest));
+  assert.ok(Object.isFrozen(manifest.features));
+  assert.ok(Object.isFrozen(manifest.files));
+  assert.ok(Object.isFrozen(manifest.capabilities));
+  assert.ok(Object.isFrozen(manifest.modules));
+  assert.ok(Object.isFrozen(manifest.exports));
+});
+
+test("manifest validation rejects incompatible ABI, target, capabilities and artifacts", () => {
+  assert.throws(() => validateManifest({ ...valid(), runtimeAbi: 2 }), ManifestError);
+  assert.throws(() => validateManifest({ ...valid(), wordBits: 64 }), ManifestError);
+  assert.throws(() => validateManifest({ ...valid(), capabilities: ["timer", "timer"] }), ManifestError);
+  assert.throws(() => validateManifest({ ...valid(), capabilities: ["process"] }), ManifestError);
+  assert.throws(() => validateManifest({ ...valid(), features: { memoryGrowth: true, threads: false, exceptions: "javascript" } }), ManifestError);
+  assert.throws(() => validateManifest({ ...valid(), entryModule: "Missing" }), ManifestError);
+  assert.throws(() => validateManifest({ ...valid(), sha256: { wasm: "bad" } }), ManifestError);
+  assert.throws(() => validateManifest({ ...valid(), moduleData: ["Init.olean"] }), ManifestError);
+  assert.throws(() => validateManifest(valid(), { leanRevision: "0".repeat(40) }), /Lean revision mismatch/);
+});
+
+test("dynamic and development manifests may declare version-matched module data", () => {
+  const manifest = validateManifest({ ...valid(), profile: "development", moduleData: ["Init.olean", "Init.ir"] });
+  assert.deepEqual(manifest.moduleData, ["Init.olean", "Init.ir"]);
+  assert.ok(Object.isFrozen(manifest.moduleData));
+});

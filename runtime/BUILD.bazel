@@ -1,0 +1,68 @@
+load("@aspect_rules_js//js:defs.bzl", "js_library", "js_test")
+load("@aspect_rules_ts//ts:defs.bzl", "ts_project")
+
+package(default_visibility = ["//visibility:public"])
+
+RUNTIME_SRCS = [
+    "capabilities.mts",
+    "dom.mts",
+    "errors.mts",
+    "handles.mts",
+    "index.mts",
+    "loader.mts",
+    "manifest.mts",
+    "runtime-worker.mts",
+    "scope.mts",
+    "vfs.mts",
+    "worker-client.mts",
+    "worker-host.mts",
+    "worker-protocol.mts",
+    "worker-transport.mts",
+]
+
+ts_project(
+    name = "runtime_ts",
+    srcs = RUNTIME_SRCS,
+    declaration = True,
+    extends = "//:tsconfig",
+    transpiler = "tsc",
+    tsconfig = {},
+)
+
+js_library(
+    name = "runtime",
+    srcs = [":runtime_ts"],
+)
+
+ts_project(
+    name = "runtime_tests_ts",
+    testonly = True,
+    srcs = [
+        "capabilities.test.mts",
+        "handles.test.mts",
+        "loader.test.mts",
+        "manifest.test.mts",
+        "scope.test.mts",
+        "test-fixture.mts",
+        "test-main.mts",
+        "worker.test.mts",
+    ],
+    declaration = True,
+    extends = "//:tsconfig",
+    transpiler = "tsc",
+    tsconfig = {},
+    deps = [
+        ":runtime_ts",
+        "//:node_modules/@types/node",
+    ],
+)
+
+js_test(
+    name = "runtime_test",
+    size = "small",
+    data = [
+        ":runtime",
+        ":runtime_tests_ts",
+    ],
+    entry_point = "test-main.mjs",
+)

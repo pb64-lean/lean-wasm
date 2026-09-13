@@ -1,0 +1,15 @@
+{
+  "name": "lean-wasm",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@10.11.0",
+  "scripts": {
+    "check": "tsc --noEmit",
+    "test": "tsc -p tsconfig.test.json && node --test dist/runtime/*.test.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "22.19.15",
+    "playwright-core": "1.50.1",
+    "typescript": "5.9.3"
+  }
+}

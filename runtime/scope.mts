@@ -1,0 +1,66 @@
+import { abortReason } from "./errors.mjs";
+
+export type Cleanup = () => void | Promise<void>;
+export type ResourceScopeState = "active" | "disposing" | "disposed";
+
+export interface ScopedResource {
+  dispose(): void | Promise<void>;
+}
+
+export class ResourceScope implements ScopedResource {
+  readonly #controller = new AbortController();
+  readonly #cleanups: Cleanup[] = [];
+  #state: ResourceScopeState = "active";
+  #disposal?: Promise<void>;
+
+  get signal(): AbortSignal { return this.#controller.signal; }
+  get state(): ResourceScopeState { return this.#state; }
+  get active(): boolean { return this.#state === "active"; }
+
+  defer(cleanup: Cleanup): void {
+    if (typeof cleanup !== "function") throw new TypeError("cleanup must be a function");
+    if (!this.active) throw new Error("resource scope is not active");
+    this.#cleanups.push(cleanup);
+  }
+
+  use<Resource extends ScopedResource>(resource: Resource): Resource {
+    this.defer(() => resource.dispose());
+    return resource;
+  }
+
+  fork(): ResourceScope {
+    const child = new ResourceScope();
+    this.defer(() => child.dispose());
+    return child;
+  }
+
+  guard<Arguments extends unknown[], Result>(callback: (...args: Arguments) => Result): (...args: Arguments) => Result | undefined {
+    return (...args) => this.active ? callback(...args) : undefined;
+  }
+
+  throwIfDisposed(): void {
+    if (!this.active) throw abortReason(this.signal);
+  }
+
+  dispose(reason?: unknown): Promise<void> {
+    if (this.#disposal !== undefined) return this.#disposal;
+    this.#state = "disposing";
+    this.#controller.abort(reason);
+    this.#disposal = this.#runCleanups();
+    return this.#disposal;
+  }
+
+  async #runCleanups(): Promise<void> {
+    const failures: unknown[] = [];
+    while (this.#cleanups.length !== 0) {
+      const cleanup = this.#cleanups.pop()!;
+      try {
+        await cleanup();
+      } catch (error) {
+        failures.push(error);
+      }
+    }
+    this.#state = "disposed";
+    if (failures.length !== 0) throw new AggregateError(failures, "resource scope cleanup failed");
+  }
+}

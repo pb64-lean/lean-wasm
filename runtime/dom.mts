@@ -1,0 +1,80 @@
+import { CapabilityError, HandleError } from "./errors.mjs";
+import { OpaqueHandleTable } from "./handles.mjs";
+import type { OpaqueHandle } from "./handles.mjs";
+import type { ResourceScope } from "./scope.mjs";
+
+export interface DomCapability {
+  readonly handles: OpaqueHandleTable;
+  querySelector(selector: string, scope: ResourceScope): OpaqueHandle | null;
+  createElement(tagName: string, scope: ResourceScope): OpaqueHandle;
+  setText(target: OpaqueHandle, value: string): void;
+  setAttribute(target: OpaqueHandle, name: string, value: string): void;
+  appendChild(parent: OpaqueHandle, child: OpaqueHandle): void;
+  remove(target: OpaqueHandle): Promise<void>;
+  addEventListener(
+    target: OpaqueHandle,
+    type: string,
+    listener: (event: Event) => void,
+    scope: ResourceScope,
+    options?: boolean | AddEventListenerOptions,
+  ): OpaqueHandle;
+}
+
+function nonEmpty(value: string, label: string): string {
+  if (typeof value !== "string" || value.length === 0) {
+    throw new CapabilityError("dom", "invalid-input", `${label} must be a non-empty string`);
+  }
+  return value;
+}
+
+function wrap<Result>(action: () => Result): Result {
+  try { return action(); }
+  catch (error) {
+    if (error instanceof CapabilityError || error instanceof HandleError) throw error;
+    throw new CapabilityError("dom", "failed", "DOM operation failed", error);
+  }
+}
+
+export function createDomCapability(document: Document, handles = new OpaqueHandleTable()): DomCapability {
+  if (document === null || typeof document !== "object") throw new CapabilityError("dom", "unavailable", "document is unavailable");
+  const element = (handle: OpaqueHandle): Element => handles.get<Element>(handle, "dom-node");
+  return Object.freeze({
+    handles,
+    querySelector(selector: string, scope: ResourceScope): OpaqueHandle | null {
+      const found = wrap(() => document.querySelector(nonEmpty(selector, "selector")));
+      return found === null ? null : handles.retain(scope, "dom-node", found);
+    },
+    createElement(tagName: string, scope: ResourceScope): OpaqueHandle {
+      const created = wrap(() => document.createElement(nonEmpty(tagName, "tag name")));
+      return handles.retain(scope, "dom-node", created, value => value.remove());
+    },
+    setText(target: OpaqueHandle, value: string): void {
+      if (typeof value !== "string") throw new CapabilityError("dom", "invalid-input", "text must be a string");
+      wrap(() => { element(target).textContent = value; });
+    },
+    setAttribute(target: OpaqueHandle, name: string, value: string): void {
+      if (typeof value !== "string") throw new CapabilityError("dom", "invalid-input", "attribute value must be a string");
+      wrap(() => element(target).setAttribute(nonEmpty(name, "attribute name"), value));
+    },
+    appendChild(parent: OpaqueHandle, child: OpaqueHandle): void {
+      wrap(() => { element(parent).appendChild(element(child)); });
+    },
+    async remove(target: OpaqueHandle): Promise<void> {
+      wrap(() => element(target).remove());
+      await handles.release(target);
+    },
+    addEventListener(
+      target: OpaqueHandle,
+      type: string,
+      listener: (event: Event) => void,
+      scope: ResourceScope,
+      options?: boolean | AddEventListenerOptions,
+    ): OpaqueHandle {
+      if (typeof listener !== "function") throw new CapabilityError("dom", "invalid-input", "event listener must be a function");
+      const targetElement = element(target);
+      const eventType = nonEmpty(type, "event type");
+      wrap(() => targetElement.addEventListener(eventType, listener, options));
+      return handles.retain(scope, "callback", listener, () => targetElement.removeEventListener(eventType, listener, options));
+    },
+  });
+}
