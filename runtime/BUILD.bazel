@@ -6,8 +6,10 @@ package(default_visibility = ["//visibility:public"])
 RUNTIME_SRCS = [
     "capabilities.mts",
     "dom.mts",
+    "effect-provider.mts",
     "errors.mts",
     "handles.mts",
+    "host-protocol.mts",
     "index.mts",
     "loader.mts",
     "manifest.mts",
@@ -39,7 +41,9 @@ ts_project(
     testonly = True,
     srcs = [
         "capabilities.test.mts",
+        "effect-provider.test.mts",
         "handles.test.mts",
+        "host-protocol.test.mts",
         "loader.test.mts",
         "manifest.test.mts",
         "scope.test.mts",

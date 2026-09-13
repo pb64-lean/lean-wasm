@@ -4,6 +4,8 @@ export * from "./loader.mjs";
 export * from "./scope.mjs";
 export * from "./handles.mjs";
 export * from "./capabilities.mjs";
+export * from "./host-protocol.mjs";
+export * from "./effect-provider.mjs";
 export * from "./dom.mjs";
 export * from "./vfs.mjs";
 export * from "./worker-protocol.mjs";

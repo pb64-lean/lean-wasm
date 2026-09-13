@@ -58,6 +58,15 @@ export class HandleError extends LeanWasmError {
   }
 }
 
+export class HostProtocolError extends LeanWasmError {
+  readonly code = "malformed" as const;
+
+  constructor(message: string, cause?: unknown) {
+    super("capability", message, cause);
+    this.name = "HostProtocolError";
+  }
+}
+
 export class WorkerProtocolError extends LeanWasmError {
   readonly code: string;
 

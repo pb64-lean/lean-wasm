@@ -1,0 +1,333 @@
+import type { BrowserCapabilities, CapabilityContext, ConsoleLevel, WorkerCapability } from "./capabilities.mjs";
+import type { DomCapability } from "./dom.mjs";
+import { CapabilityError, HandleError, HostProtocolError } from "./errors.mjs";
+import { OpaqueHandleTable } from "./handles.mjs";
+import type { HandleCleanup, OpaqueHandle } from "./handles.mjs";
+import {
+  DEFAULT_HOST_BINARY_LIMIT,
+  HOST_PROTOCOL_VERSION,
+  decodeBase64Url,
+  decodeHostCompletion,
+  decodeHostRequest,
+  encodeBase64Url,
+  encodeHostCompletion,
+  parseDecimal,
+  parseUInt64,
+  tryReadRequestId,
+} from "./host-protocol.mjs";
+import type {
+  HostCompletionWire,
+  HostDomCallWire,
+  HostErrorCode,
+  HostOperationWire,
+  HostProtocolLimits,
+  HostRequestWire,
+  HostValueWire,
+} from "./host-protocol.mjs";
+import type { BrowserCapabilityName } from "./manifest.mjs";
+import { ResourceScope } from "./scope.mjs";
+import type { ScopedResource } from "./scope.mjs";
+
+export interface BrowserEffectProviderOptions extends HostProtocolLimits {
+  readonly allowedCapabilities: readonly BrowserCapabilityName[];
+  readonly parentScope?: ResourceScope;
+  readonly handles?: OpaqueHandleTable;
+}
+
+interface PendingEffect {
+  readonly controller: AbortController;
+  readonly scope: ResourceScope;
+  readonly removeScopeAbort: () => void;
+}
+
+const allCapabilities = new Set<BrowserCapabilityName>([
+  "console", "monotonic-clock", "timer", "fetch", "storage", "random", "worker", "virtual-filesystem", "dom",
+]);
+const u64Maximum = (1n << 64n) - 1n;
+
+function success(requestId: string, value: HostValueWire): HostCompletionWire {
+  return Object.freeze({ version: HOST_PROTOCOL_VERSION, requestId, kind: "success", value });
+}
+
+function failure(requestId: string, code: HostErrorCode, message: string): HostCompletionWire {
+  return Object.freeze({ version: HOST_PROTOCOL_VERSION, requestId, kind: "failure", error: Object.freeze({ code, message }) });
+}
+
+function message(error: unknown): string {
+  if (error instanceof Error) return error.message.slice(0, 1024 * 1024);
+  return String(error).slice(0, 1024 * 1024);
+}
+
+function abortError(messageText: string): Error {
+  if (typeof DOMException === "function") return new DOMException(messageText, "AbortError");
+  const error = new Error(messageText);
+  error.name = "AbortError";
+  return error;
+}
+
+/** Executes Lean's explicit asynchronous browser effects outside synchronous Wasm calls. */
+export class BrowserEffectProvider implements ScopedResource {
+  readonly #capabilities: BrowserCapabilities;
+  readonly #allowed: ReadonlySet<BrowserCapabilityName>;
+  readonly #limits: HostProtocolLimits;
+  readonly #maxBinaryBytes: number;
+  readonly #maxTextChars: number;
+  readonly #root: ResourceScope;
+  readonly #scopeHandles: OpaqueHandleTable;
+  readonly #handles: OpaqueHandleTable;
+  readonly #pending = new Map<string, PendingEffect>();
+  #closed = false;
+
+  constructor(capabilities: BrowserCapabilities, options: BrowserEffectProviderOptions) {
+    if (options === undefined || !Array.isArray(options.allowedCapabilities)) {
+      throw new TypeError("allowedCapabilities must be supplied explicitly");
+    }
+    const allowed = new Set<BrowserCapabilityName>();
+    for (const capability of options.allowedCapabilities) {
+      if (!allCapabilities.has(capability)) throw new TypeError(`unknown allowed capability ${String(capability)}`);
+      if (allowed.has(capability)) throw new TypeError(`duplicate allowed capability ${capability}`);
+      allowed.add(capability);
+    }
+    this.#capabilities = capabilities;
+    this.#allowed = allowed;
+    this.#limits = {
+      ...(options.maxJsonChars === undefined ? {} : { maxJsonChars: options.maxJsonChars }),
+      ...(options.maxBinaryBytes === undefined ? {} : { maxBinaryBytes: options.maxBinaryBytes }),
+      ...(options.maxTextChars === undefined ? {} : { maxTextChars: options.maxTextChars }),
+      ...(options.maxHeaders === undefined ? {} : { maxHeaders: options.maxHeaders }),
+    };
+    this.#maxBinaryBytes = options.maxBinaryBytes ?? DEFAULT_HOST_BINARY_LIMIT;
+    this.#maxTextChars = options.maxTextChars ?? 1024 * 1024;
+    if (!Number.isSafeInteger(this.#maxBinaryBytes) || this.#maxBinaryBytes <= 0) throw new RangeError("maxBinaryBytes must be a positive safe integer");
+    if (!Number.isSafeInteger(this.#maxTextChars) || this.#maxTextChars <= 0) throw new RangeError("maxTextChars must be a positive safe integer");
+    this.#root = options.parentScope === undefined ? new ResourceScope() : options.parentScope.fork();
+    this.#scopeHandles = OpaqueHandleTable.scoped(this.#root);
+    const domHandles = capabilities.dom?.handles;
+    if (options.handles !== undefined && domHandles !== undefined && options.handles !== domHandles) {
+      throw new TypeError("effect provider handles must match the DOM capability handle table");
+    }
+    this.#handles = options.handles ?? domHandles ?? new OpaqueHandleTable();
+    if (this.#handles !== this.#scopeHandles) this.#root.use(this.#handles);
+  }
+
+  get closed(): boolean { return this.#closed; }
+  get pending(): number { return this.#pending.size; }
+
+  /**
+   * Opens a request scope. With no parent this creates a child of the provider's
+   * private root and returns the exact `{slot, generation}` shape used by
+   * `LeanWasm.Browser.Scope`. Pass that value in every request issued in it.
+   */
+  openScope(parent?: OpaqueHandle): OpaqueHandle {
+    this.#assertOpen();
+    const owner = parent === undefined ? this.#root : this.#scopeHandles.get<ResourceScope>(parent, "host-object");
+    const child = owner.fork();
+    return this.#scopeHandles.retain(owner, "host-object", child, scope => scope.dispose());
+  }
+
+  /** Aborts in-flight effects in the scope, releases its resources, and invalidates its wire handle. */
+  async closeScope(scope: OpaqueHandle, reason: unknown = abortError("host scope was disposed")): Promise<void> {
+    const resource = this.#scopeHandles.get<ResourceScope>(scope, "host-object");
+    await resource.dispose(reason);
+    await this.#scopeHandles.release(scope);
+  }
+
+  retainDomNode(scope: OpaqueHandle, node: Element, removeOnDispose = false): OpaqueHandle {
+    this.#requireAllowed("dom");
+    const resourceScope = this.#scopeHandles.get<ResourceScope>(scope, "host-object");
+    const dom = this.#required("dom", this.#capabilities.dom);
+    return dom.handles.retain(resourceScope, "dom-node", node, removeOnDispose ? value => value.remove() : undefined);
+  }
+
+  retainWorker(
+    scope: OpaqueHandle,
+    worker: WorkerCapability,
+    cleanup?: HandleCleanup<WorkerCapability>,
+  ): OpaqueHandle {
+    this.#requireAllowed("worker");
+    const resourceScope = this.#scopeHandles.get<ResourceScope>(scope, "host-object");
+    return this.#handles.retain(resourceScope, "worker", worker, cleanup);
+  }
+
+  /** Cooperatively aborts one pending request identified by its exact decimal UInt64 ID. */
+  cancel(requestId: string, reason: unknown = abortError("host request was cancelled")): boolean {
+    parseUInt64(requestId, "requestId");
+    const pending = this.#pending.get(requestId);
+    if (pending === undefined) return false;
+    pending.controller.abort(reason);
+    return true;
+  }
+
+  async handle(value: unknown): Promise<HostCompletionWire> {
+    let request: HostRequestWire;
+    try { request = decodeHostRequest(value, this.#limits); }
+    catch (error) { return failure(tryReadRequestId(value, this.#limits.maxJsonChars) ?? "0", "malformed", this.#message(error)); }
+    return this.#execute(request);
+  }
+
+  async handleJson(value: string): Promise<string> {
+    return encodeHostCompletion(await this.handle(value), this.#limits);
+  }
+
+  async dispose(): Promise<void> {
+    if (this.#closed) return;
+    this.#closed = true;
+    const reason = abortError("effect provider was disposed");
+    for (const pending of this.#pending.values()) pending.controller.abort(reason);
+    await this.#root.dispose(reason);
+  }
+
+  async #execute(request: HostRequestWire): Promise<HostCompletionWire> {
+    if (this.#closed) return failure(request.requestId, "disposed", "effect provider is disposed");
+    if (this.#pending.has(request.requestId)) return failure(request.requestId, "malformed", "requestId is already pending");
+    let scope: ResourceScope;
+    try { scope = this.#scopeHandles.get<ResourceScope>(request.scope, "host-object"); }
+    catch (error) { return this.#failureFor(request.requestId, error); }
+    if (!scope.active) return failure(request.requestId, "disposed", "host scope is disposed");
+
+    const controller = new AbortController();
+    const scopeAborted = () => controller.abort(scope.signal.reason ?? abortError("host scope was disposed"));
+    scope.signal.addEventListener("abort", scopeAborted, { once: true });
+    const removeScopeAbort = () => scope.signal.removeEventListener("abort", scopeAborted);
+    this.#pending.set(request.requestId, { controller, scope, removeScopeAbort });
+    try {
+      const result = await this.#dispatch(request.operation, { signal: controller.signal, scope });
+      if (controller.signal.aborted) throw controller.signal.reason;
+      try { return decodeHostCompletion(success(request.requestId, result), this.#limits); }
+      catch (error) { return failure(request.requestId, "hostException", this.#message(error)); }
+    } catch (error) {
+      return this.#failureFor(request.requestId, error, controller, scope);
+    } finally {
+      removeScopeAbort();
+      this.#pending.delete(request.requestId);
+    }
+  }
+
+  async #dispatch(operation: HostOperationWire, context: CapabilityContext): Promise<HostValueWire> {
+    switch (operation.kind) {
+      case "consoleWrite": {
+        this.#requireAllowed("console");
+        const level: ConsoleLevel = operation.level === "warning" ? "warn" : operation.level;
+        await this.#required("console", this.#capabilities.console).write(level, operation.message);
+        return { kind: "unit" };
+      }
+      case "monotonicNanos": {
+        this.#requireAllowed("monotonic-clock");
+        const nanoseconds = this.#required("monotonic-clock", this.#capabilities.monotonicClock).nowNanoseconds();
+        if (nanoseconds < 0n || nanoseconds > u64Maximum) throw new CapabilityError("monotonic-clock", "failed", "timestamp is outside UInt64 range");
+        return { kind: "timestamp", nanoseconds: nanoseconds.toString() };
+      }
+      case "sleep": {
+        this.#requireAllowed("timer");
+        const milliseconds = parseUInt64(operation.milliseconds, "sleep milliseconds");
+        if (milliseconds > 0x7fffffffn) throw new HostProtocolError("sleep milliseconds exceeds the browser timer range");
+        await this.#required("timer", this.#capabilities.timer).sleep(Number(milliseconds), context);
+        return { kind: "unit" };
+      }
+      case "fetch": {
+        this.#requireAllowed("fetch");
+        const response = await this.#required("fetch", this.#capabilities.fetch).request({
+          url: operation.request.url,
+          method: operation.request.method,
+          headers: operation.request.headers.map(header => [header.name, header.value] as const),
+          body: decodeBase64Url(operation.request.body, "fetch request body", this.#limits.maxBinaryBytes),
+        }, context);
+        return { kind: "fetchResponse", value: {
+          url: response.url,
+          status: response.status,
+          statusText: response.statusText,
+          headers: response.headers.map(([name, value]) => ({ name, value })),
+          body: this.#encodeBytes(response.body, "fetch response"),
+        } };
+      }
+      case "storageGet": {
+        this.#requireAllowed("storage");
+        const value = await this.#required("storage", this.#capabilities.storage).get(operation.area, operation.key);
+        return value === null ? { kind: "unit" } : { kind: "text", value };
+      }
+      case "storageSet": {
+        this.#requireAllowed("storage");
+        await this.#required("storage", this.#capabilities.storage).set(operation.area, operation.key, operation.value);
+        return { kind: "unit" };
+      }
+      case "randomBytes": {
+        this.#requireAllowed("random");
+        const count = parseDecimal(operation.count, "random byte count");
+        if (count > BigInt(Number.MAX_SAFE_INTEGER)) throw new HostProtocolError("random byte count exceeds the JavaScript safe-integer range");
+        if (count > BigInt(this.#maxBinaryBytes)) throw new HostProtocolError(`random byte count exceeds ${this.#maxBinaryBytes}`);
+        return { kind: "bytes", value: this.#encodeBytes(this.#required("random", this.#capabilities.random).bytes(Number(count)), "random result") };
+      }
+      case "workerCall": {
+        this.#requireAllowed("worker");
+        const worker = this.#handles.get<WorkerCapability>(operation.worker, "worker");
+        const result = await worker.call("invoke", decodeBase64Url(operation.payload, "worker payload", this.#limits.maxBinaryBytes), context);
+        return { kind: "bytes", value: this.#encodeBytes(result, "worker result") };
+      }
+      case "readFile": {
+        this.#requireAllowed("virtual-filesystem");
+        const result = await this.#required("virtual-filesystem", this.#capabilities.virtualFileSystem).readFile(operation.path, context);
+        return { kind: "bytes", value: this.#encodeBytes(result, "file result") };
+      }
+      case "domCall": {
+        this.#requireAllowed("dom");
+        await this.#dispatchDom(this.#required("dom", this.#capabilities.dom), operation);
+        return { kind: "unit" };
+      }
+    }
+  }
+
+  async #dispatchDom(dom: DomCapability, call: HostDomCallWire): Promise<void> {
+    switch (call.operation) {
+      case "setText": {
+        dom.setText(call.target, call.payload.value);
+        return;
+      }
+      case "setAttribute": {
+        dom.setAttribute(call.target, call.payload.name, call.payload.value);
+        return;
+      }
+      case "appendChild": {
+        dom.appendChild(call.target, call.payload.child);
+        return;
+      }
+      case "remove":
+        await dom.remove(call.target);
+        return;
+    }
+  }
+
+  #requireAllowed(capability: BrowserCapabilityName): void {
+    if (!this.#allowed.has(capability)) throw new CapabilityError(capability, "unavailable", `capability ${capability} was not declared`);
+  }
+
+  #required<Name extends string, Value>(name: Name, value: Value | undefined): Value {
+    if (value === undefined) throw new CapabilityError(name, "unavailable", `${name} capability is unavailable`);
+    return value;
+  }
+
+  #failureFor(requestId: string, error: unknown, controller?: AbortController, scope?: ResourceScope): HostCompletionWire {
+    if (scope !== undefined && !scope.active) return failure(requestId, "disposed", "host scope is disposed");
+    if (controller?.signal.aborted || (error instanceof Error && error.name === "AbortError")) return failure(requestId, "cancelled", this.#message(error));
+    if (error instanceof HostProtocolError) return failure(requestId, "malformed", this.#message(error));
+    if (error instanceof HandleError) return failure(requestId, error.code === "table-disposed" ? "disposed" : "invalidHandle", this.#message(error));
+    if (error instanceof CapabilityError) {
+      if (error.code === "unavailable") return failure(requestId, "unavailable", this.#message(error));
+      if (error.code === "invalid-input") return failure(requestId, "malformed", this.#message(error));
+    }
+    return failure(requestId, "hostException", this.#message(error));
+  }
+
+  #encodeBytes(value: Uint8Array, label: string): string {
+    if (!(value instanceof Uint8Array)) throw new CapabilityError(label, "failed", `${label} must be a Uint8Array`);
+    if (value.byteLength > this.#maxBinaryBytes) throw new CapabilityError(label, "limit", `${label} exceeds ${this.#maxBinaryBytes} bytes`);
+    return encodeBase64Url(value);
+  }
+
+  #message(error: unknown): string {
+    return message(error).slice(0, this.#maxTextChars);
+  }
+
+  #assertOpen(): void {
+    if (this.#closed) throw new HandleError("table-disposed", "effect provider is disposed");
+  }
+}
