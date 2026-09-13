@@ -1,0 +1,113 @@
+import LeanWasm.Application
+
+open LeanWasm
+
+namespace LeanWasm.Application.Test
+
+private inductive Msg where
+  | increment
+  | requestClock
+  | cancelClock
+  | clock (value : UInt64)
+
+private def messageCodec : Application.Codec Msg where
+  encode
+    | .increment => "\"increment\""
+    | .requestClock => "\"requestClock\""
+    | .cancelClock => "\"cancelClock\""
+    | .clock value => "{\"clock\":\"" ++ toString value ++ "\"}"
+  decode
+    | "\"increment\"" => pure .increment
+    | "\"requestClock\"" => pure .requestClock
+    | "\"cancelClock\"" => pure .cancelClock
+    | _ => throw "unsupported test message"
+
+private def clockEffect : Application.Effect Msg := {
+  key := "clock"
+  call := .monotonicNanos
+  resume := fun completion => match completion with
+    | .success _ (.timestamp value) => pure (.clock value)
+    | .success _ _ => throw "clock returned the wrong value"
+    | .failure _ error => throw error.message
+}
+
+private def view (model : UInt64) : Except String String :=
+  pure ("{\"count\":\"" ++ toString model ++ "\"}")
+
+private def update (model : UInt64) : Msg → Except String (Application.Transition UInt64 Msg String)
+  | .increment => pure { model := model + 1 }
+  | .requestClock => pure { model, effects := #[clockEffect] }
+  | .cancelClock => pure { model, cancelEffects := #["clock"] }
+  | .clock value => pure { model := value, outputs := #["clock completed"] }
+
+private def description : Application.Description UInt64 UInt64 Msg String String := {
+  initCodec := Application.Codec.json UInt64
+  messageCodec
+  viewCodec := Application.Codec.rawJson
+  outputCodec := Application.Codec.json String
+  init := fun initial => pure { model := initial, effects := #[clockEffect], outputs := #["ready"] }
+  update
+  view
+  subscriptions := fun _ => #[{
+    key := "increment"
+    selector := "#increment"
+    eventType := "click"
+    decode := fun _ => pure .increment
+  }]
+}
+
+private def check (condition : Bool) (message : String) : IO Unit :=
+  unless condition do throw (IO.userError message)
+
+private def contains (value needle : String) : Bool := (value.splitOn needle).length > 1
+
+def testMain : IO Unit := do
+  let runtime ← Application.Runtime.create description
+  let initialized ← runtime.dispatch (
+    "{\"version\":1,\"kind\":\"initialize\",\"session\":\"test\"," ++
+    "\"scope\":{\"slot\":4,\"generation\":2},\"payload\":\"3\"}")
+  check (contains initialized "\"kind\":\"frame\"") "initialization did not return a frame"
+  check (contains initialized "\"revision\":\"1\"") "initial revision changed"
+  check (contains initialized "\"count\":\"3\"") "initial view changed"
+  check (contains initialized "\"requestId\":\"1\"") "initial effect was not scheduled"
+  check (contains initialized "\"bindingId\":\"1\"") "initial subscription was not bound"
+  check (contains initialized "\"outputs\":[\"ready\"]") "initial output was not encoded"
+
+  let completion :=
+    "{\"version\":1,\"kind\":\"complete\",\"session\":\"test\",\"completion\":" ++
+    "{\"version\":1,\"requestId\":\"1\",\"kind\":\"success\"," ++
+    "\"value\":{\"kind\":\"timestamp\",\"nanoseconds\":\"7\"}}}"
+  let completed ← runtime.dispatch completion
+  check (contains completed "\"revision\":\"2\"") "completion did not advance the revision"
+  check (contains completed "\"count\":\"7\"") "effect continuation did not update the model"
+  check (contains completed "\"outputs\":[\"clock completed\"]") "completion output was lost"
+  check (contains completed "\"bindingId\":\"2\"") "new frame did not rotate event bindings"
+
+  let duplicate ← runtime.dispatch completion
+  check (contains duplicate "stale, duplicate, or unknown") "duplicate completion was accepted"
+  let stale ← runtime.dispatch (
+    "{\"version\":1,\"kind\":\"event\",\"session\":\"test\"," ++
+    "\"bindingId\":\"1\",\"generation\":\"1\",\"payload\":{\"type\":\"click\"}}")
+  check (contains stale "stale or unknown") "stale event binding was accepted"
+
+  let clicked ← runtime.dispatch (
+    "{\"version\":1,\"kind\":\"event\",\"session\":\"test\"," ++
+    "\"bindingId\":\"2\",\"generation\":\"2\",\"payload\":{\"type\":\"click\"}}")
+  check (contains clicked "\"count\":\"8\"") "event decoder did not update the model"
+  let scheduled ← runtime.dispatch
+    "{\"version\":1,\"kind\":\"dispatch\",\"session\":\"test\",\"payload\":\"requestClock\"}"
+  check (contains scheduled "\"requestId\":\"2\"") "second effect was not scheduled"
+  let cancelled ← runtime.dispatch
+    "{\"version\":1,\"kind\":\"dispatch\",\"session\":\"test\",\"payload\":\"cancelClock\"}"
+  check (contains cancelled "\"cancellations\":[\"2\"]") "effect cancellation was not emitted"
+
+  let disposed ← runtime.dispatch
+    "{\"version\":1,\"kind\":\"dispose\",\"session\":\"test\"}"
+  check (contains disposed "\"kind\":\"disposed\"") "dispose did not close the session"
+  let afterDispose ← runtime.dispatch
+    "{\"version\":1,\"kind\":\"dispatch\",\"session\":\"test\",\"payload\":\"increment\"}"
+  check (contains afterDispose "not initialized") "disposed session still accepted messages"
+
+end LeanWasm.Application.Test
+
+def main : IO Unit := LeanWasm.Application.Test.testMain

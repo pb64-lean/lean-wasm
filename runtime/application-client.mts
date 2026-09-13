@@ -1,0 +1,378 @@
+import { BrowserEffectProvider } from "./effect-provider.mjs";
+import type { OpaqueHandle } from "./handles.mjs";
+import type { HostCompletionWire } from "./host-protocol.mjs";
+import {
+  ApplicationProtocolError,
+  decodeApplicationResponse,
+  encodeCompletionCommand,
+  encodeDispatchCommand,
+  encodeDisposeCommand,
+  encodeEventCommand,
+  encodeInitializeCommand,
+} from "./application-protocol.mjs";
+import type {
+  ApplicationDisposed,
+  ApplicationFrame,
+  ApplicationProtocolLimits,
+  ApplicationResponse,
+  ApplicationSubscriptionWire,
+} from "./application-protocol.mjs";
+
+export type ApplicationInvoke = (request: string) => Promise<string>;
+
+export interface LeanApplicationClientOptions<View = unknown, Output = unknown>
+    extends ApplicationProtocolLimits {
+  readonly session?: string;
+  readonly maxQueuedCommands?: number;
+  readonly maxWaitingCompletions?: number;
+  readonly root?: ParentNode;
+  readonly onFrame?: (frame: ApplicationFrame<View, Output>) => void;
+  readonly onOutput?: (output: Output, frame: ApplicationFrame<View, Output>) => void;
+  readonly onError?: (error: unknown) => void;
+}
+
+export class ApplicationQueueError extends Error {
+  readonly code: "overflow" | "disposed";
+
+  constructor(code: ApplicationQueueError["code"], message: string) {
+    super(message);
+    this.name = "ApplicationQueueError";
+    this.code = code;
+  }
+}
+
+interface QueueJob {
+  readonly run: () => Promise<unknown>;
+  readonly resolve: (value: unknown) => void;
+  readonly reject: (reason: unknown) => void;
+}
+
+interface InstalledSubscription {
+  readonly source: ApplicationSubscriptionWire;
+  readonly target: Element;
+  readonly listener: EventListener;
+}
+
+let sessionCounter = 0;
+
+function newSession(): string {
+  sessionCounter += 1;
+  const randomUUID = globalThis.crypto?.randomUUID?.bind(globalThis.crypto);
+  return randomUUID === undefined
+    ? `lean-wasm-${Date.now().toString(36)}-${sessionCounter.toString(36)}`
+    : randomUUID();
+}
+
+function sameHandle(left: OpaqueHandle, right: OpaqueHandle): boolean {
+  return left.slot === right.slot && left.generation === right.generation;
+}
+
+function eventNumber(event: Event, name: string): number | undefined {
+  const value = (event as unknown as Record<string, unknown>)[name];
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+function eventBoolean(event: Event, name: string): boolean | undefined {
+  const value = (event as unknown as Record<string, unknown>)[name];
+  return typeof value === "boolean" ? value : undefined;
+}
+
+function eventString(event: Event, name: string): string | undefined {
+  const value = (event as unknown as Record<string, unknown>)[name];
+  return typeof value === "string" ? value : undefined;
+}
+
+/** Create the bounded, portable event value sent to a Lean subscription decoder. */
+export function snapshotApplicationEvent(event: Event, target: Element): Readonly<Record<string, unknown>> {
+  const snapshot: Record<string, unknown> = {
+    type: event.type,
+    bubbles: event.bubbles,
+    cancelable: event.cancelable,
+    defaultPrevented: event.defaultPrevented,
+    timeStamp: Number.isFinite(event.timeStamp) ? event.timeStamp : 0,
+  };
+  const targetRecord = target as unknown as Record<string, unknown>;
+  const targetSnapshot: Record<string, unknown> = {};
+  if (typeof targetRecord.value === "string") targetSnapshot.value = targetRecord.value;
+  if (typeof targetRecord.checked === "boolean") targetSnapshot.checked = targetRecord.checked;
+  if (typeof targetRecord.selectedIndex === "number" && Number.isInteger(targetRecord.selectedIndex)) {
+    targetSnapshot.selectedIndex = targetRecord.selectedIndex;
+  }
+  if (Object.keys(targetSnapshot).length > 0) snapshot.target = targetSnapshot;
+  for (const name of ["key", "code", "inputType", "data", "pointerType"] as const) {
+    const value = eventString(event, name);
+    if (value !== undefined) snapshot[name] = value;
+  }
+  for (const name of ["repeat", "altKey", "ctrlKey", "metaKey", "shiftKey", "isComposing"] as const) {
+    const value = eventBoolean(event, name);
+    if (value !== undefined) snapshot[name] = value;
+  }
+  for (const name of ["button", "buttons", "clientX", "clientY", "deltaX", "deltaY", "detail"] as const) {
+    const value = eventNumber(event, name);
+    if (value !== undefined) snapshot[name] = value;
+  }
+  return Object.freeze(snapshot);
+}
+
+/**
+ * Runs a resident Lean application over one serialized, bounded command queue.
+ *
+ * Effects execute concurrently in `BrowserEffectProvider`; their completions re-enter the same
+ * queue. DOM listeners are reconciled from each frame and carry only generation-tagged IDs.
+ */
+export class LeanApplicationClient<View = unknown, Output = unknown> {
+  readonly #invoke: ApplicationInvoke;
+  readonly #provider: BrowserEffectProvider;
+  readonly #options: LeanApplicationClientOptions<View, Output>;
+  readonly #session: string;
+  readonly #scope: OpaqueHandle;
+  readonly #maxQueuedCommands: number;
+  readonly #maxWaitingCompletions: number;
+  readonly #queue: QueueJob[] = [];
+  readonly #waitingCompletions: QueueJob[] = [];
+  readonly #effects = new Map<string, symbol>();
+  readonly #subscriptions = new Map<string, InstalledSubscription>();
+  #running = false;
+  #initialized = false;
+  #disposing = false;
+  #disposed = false;
+  #revision = -1n;
+
+  constructor(
+    invoke: ApplicationInvoke,
+    provider: BrowserEffectProvider,
+    options: LeanApplicationClientOptions<View, Output> = {},
+  ) {
+    if (typeof invoke !== "function") throw new TypeError("application invoke must be a function");
+    this.#maxQueuedCommands = options.maxQueuedCommands ?? 1024;
+    this.#maxWaitingCompletions = options.maxWaitingCompletions ?? 1024;
+    if (!Number.isSafeInteger(this.#maxQueuedCommands) || this.#maxQueuedCommands <= 0) {
+      throw new RangeError("maxQueuedCommands must be a positive safe integer");
+    }
+    if (!Number.isSafeInteger(this.#maxWaitingCompletions) || this.#maxWaitingCompletions <= 0) {
+      throw new RangeError("maxWaitingCompletions must be a positive safe integer");
+    }
+    this.#invoke = invoke;
+    this.#provider = provider;
+    this.#options = options;
+    this.#session = options.session ?? newSession();
+    if (this.#session.length === 0 || this.#session.length > 256) {
+      throw new TypeError("application session must contain between 1 and 256 characters");
+    }
+    this.#scope = provider.openScope();
+  }
+
+  get session(): string { return this.#session; }
+  get initialized(): boolean { return this.#initialized; }
+  get disposed(): boolean { return this.#disposed; }
+  get queuedCommands(): number { return this.#queue.length; }
+  get activeEffects(): number { return this.#effects.size; }
+
+  initialize(payload: unknown): Promise<ApplicationFrame<View, Output>> {
+    if (this.#initialized || this.#disposing || this.#disposed) {
+      return Promise.reject(new ApplicationQueueError("disposed", "application cannot be initialized in its current state"));
+    }
+    return this.#enqueue(async () => {
+      if (this.#initialized) throw new ApplicationProtocolError("malformed", "application is already initialized");
+      const response = await this.#call(encodeInitializeCommand(this.#session, this.#scope, payload));
+      if (response.kind !== "frame") throw new ApplicationProtocolError("malformed", "initialize did not return a frame");
+      this.#initialized = true;
+      this.#acceptFrame(response);
+      return response;
+    });
+  }
+
+  dispatch(payload: unknown): Promise<ApplicationFrame<View, Output>> {
+    if (!this.#initialized || this.#disposing || this.#disposed) {
+      return Promise.reject(new ApplicationQueueError("disposed", "application is not accepting messages"));
+    }
+    return this.#enqueue(async () => {
+      const response = await this.#call(encodeDispatchCommand(this.#session, payload));
+      if (response.kind !== "frame") throw new ApplicationProtocolError("malformed", "dispatch did not return a frame");
+      this.#acceptFrame(response);
+      return response;
+    });
+  }
+
+  async dispose(reason: unknown = new Error("application was disposed")): Promise<void> {
+    if (this.#disposed || this.#disposing) return;
+    this.#disposing = true;
+    this.#removeSubscriptions();
+    try {
+      if (this.#initialized) {
+        await this.#enqueue(async () => {
+          const response = await this.#call(encodeDisposeCommand(this.#session));
+          if (response.kind !== "disposed") {
+            throw new ApplicationProtocolError("malformed", "dispose did not return a disposed response");
+          }
+          this.#acceptDisposed(response, reason);
+        }, true);
+      }
+    } finally {
+      this.#effects.clear();
+      try { await this.#provider.closeScope(this.#scope, reason); }
+      finally {
+        this.#initialized = false;
+        this.#disposed = true;
+        this.#disposing = false;
+        const error = new ApplicationQueueError("disposed", "application was disposed");
+        for (const job of this.#queue.splice(0)) job.reject(error);
+        for (const job of this.#waitingCompletions.splice(0)) job.reject(error);
+      }
+    }
+  }
+
+  #enqueue<Result>(run: () => Promise<Result>, completion = false): Promise<Result> {
+    if (this.#disposed || (!completion && this.#disposing)) {
+      return Promise.reject(new ApplicationQueueError("disposed", "application command queue is closed"));
+    }
+    return new Promise<Result>((resolve, reject) => {
+      const job: QueueJob = {
+        run,
+        resolve: value => resolve(value as Result),
+        reject,
+      };
+      if (this.#queue.length >= this.#maxQueuedCommands) {
+        if (!completion) {
+          reject(new ApplicationQueueError("overflow", `application command queue exceeds ${this.#maxQueuedCommands} entries`));
+          return;
+        }
+        if (this.#waitingCompletions.length >= this.#maxWaitingCompletions) {
+          reject(new ApplicationQueueError("overflow", `application completion backlog exceeds ${this.#maxWaitingCompletions} entries`));
+          return;
+        }
+        this.#waitingCompletions.push(job);
+      } else {
+        this.#queue.push(job);
+        this.#pump();
+      }
+    });
+  }
+
+  #pump(): void {
+    if (this.#running) return;
+    const job = this.#queue.shift();
+    if (job === undefined) return;
+    const waiting = this.#waitingCompletions.shift();
+    if (waiting !== undefined) this.#queue.push(waiting);
+    this.#running = true;
+    void job.run().then(value => {
+      this.#running = false;
+      this.#pump();
+      job.resolve(value);
+    }, error => {
+      this.#running = false;
+      this.#pump();
+      job.reject(error);
+    });
+  }
+
+  async #call(request: string): Promise<ApplicationResponse<View, Output>> {
+    const source = await this.#invoke(request);
+    const response = decodeApplicationResponse<View, Output>(source, this.#options);
+    if (response.kind === "error") {
+      throw new ApplicationProtocolError("remote", `${response.code}: ${response.message}`);
+    }
+    if (response.session !== this.#session) {
+      throw new ApplicationProtocolError("malformed", "Lean returned a frame for another application session");
+    }
+    return response;
+  }
+
+  #acceptFrame(frame: ApplicationFrame<View, Output>): void {
+    const revision = BigInt(frame.revision);
+    if (revision <= this.#revision) throw new ApplicationProtocolError("malformed", "application frame revision did not increase");
+    this.#revision = revision;
+
+    for (const requestId of frame.cancellations) {
+      this.#effects.delete(requestId);
+      this.#provider.cancel(requestId);
+    }
+    // Invalidate closures from the previous frame before user rendering can synchronously emit an
+    // event. The renderer creates the new targets; subscriptions are installed immediately after.
+    this.#removeSubscriptions();
+    this.#options.onFrame?.(frame);
+    this.#installSubscriptions(frame.subscriptions);
+    for (const output of frame.outputs) this.#options.onOutput?.(output, frame);
+
+    for (const effect of frame.effects) {
+      if (!sameHandle(effect.scope, this.#scope)) {
+        throw new ApplicationProtocolError("malformed", `effect ${effect.requestId} belongs to another host scope`);
+      }
+      if (this.#effects.has(effect.requestId)) {
+        throw new ApplicationProtocolError("malformed", `effect ${effect.requestId} is already active`);
+      }
+      const token = Symbol(effect.requestId);
+      this.#effects.set(effect.requestId, token);
+      void this.#provider.handle(effect).then(completion => this.#completeEffect(effect.requestId, token, completion))
+        .catch(error => this.#report(error));
+    }
+  }
+
+  #acceptDisposed(response: ApplicationDisposed, reason: unknown): void {
+    for (const requestId of response.cancellations) {
+      this.#effects.delete(requestId);
+      this.#provider.cancel(requestId, reason);
+    }
+    this.#removeSubscriptions();
+  }
+
+  async #completeEffect(requestId: string, token: symbol, completion: HostCompletionWire): Promise<void> {
+    if (this.#effects.get(requestId) !== token || this.#disposing || this.#disposed) return;
+    this.#effects.delete(requestId);
+    await this.#enqueue(async () => {
+      const response = await this.#call(encodeCompletionCommand(this.#session, completion));
+      if (response.kind !== "frame") throw new ApplicationProtocolError("malformed", "completion did not return a frame");
+      this.#acceptFrame(response);
+    }, true);
+  }
+
+  #installSubscriptions(sources: readonly ApplicationSubscriptionWire[]): void {
+    const root = this.#options.root ?? globalThis.document;
+    if (root === undefined) {
+      if (sources.length > 0) throw new ApplicationProtocolError("malformed", "DOM subscriptions require a ParentNode root");
+      return;
+    }
+    const resolved = sources.map(source => {
+      let target: Element | null;
+      try { target = root.querySelector(source.selector); }
+      catch (cause) { throw new ApplicationProtocolError("malformed", `invalid selector for subscription ${source.key}`, { cause }); }
+      if (target === null) throw new ApplicationProtocolError("malformed", `subscription ${source.key} matched no element`);
+      return { source, target };
+    });
+    for (const { source, target } of resolved) {
+      const listener: EventListener = event => {
+        if (source.options.preventDefault) event.preventDefault();
+        if (source.options.stopPropagation) event.stopPropagation();
+        const snapshot = snapshotApplicationEvent(event, target);
+        void this.#enqueue(async () => {
+          const response = await this.#call(encodeEventCommand(
+            this.#session, source.bindingId, source.generation, snapshot,
+          ));
+          if (response.kind !== "frame") throw new ApplicationProtocolError("malformed", "event did not return a frame");
+          this.#acceptFrame(response);
+        }).catch(error => this.#report(error));
+      };
+      target.addEventListener(source.eventType, listener, {
+        capture: source.options.capture,
+        passive: source.options.passive,
+        once: source.options.once,
+      });
+      this.#subscriptions.set(source.key, { source, target, listener });
+    }
+  }
+
+  #removeSubscriptions(): void {
+    for (const installed of this.#subscriptions.values()) {
+      installed.target.removeEventListener(installed.source.eventType, installed.listener, {
+        capture: installed.source.options.capture,
+      });
+    }
+    this.#subscriptions.clear();
+  }
+
+  #report(error: unknown): void {
+    if (this.#options.onError !== undefined) this.#options.onError(error);
+    else queueMicrotask(() => { throw error; });
+  }
+}

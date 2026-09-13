@@ -4,6 +4,8 @@ load("@aspect_rules_ts//ts:defs.bzl", "ts_project")
 package(default_visibility = ["//visibility:public"])
 
 RUNTIME_SRCS = [
+    "application-client.mts",
+    "application-protocol.mts",
     "capabilities.mts",
     "dom.mts",
     "effect-provider.mts",
@@ -42,6 +44,8 @@ ts_project(
     name = "runtime_tests_ts",
     testonly = True,
     srcs = [
+        "application-client.test.mts",
+        "application-protocol.test.mts",
         "capabilities.test.mts",
         "effect-provider.test.mts",
         "handles.test.mts",

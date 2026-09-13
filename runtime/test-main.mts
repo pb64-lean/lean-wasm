@@ -1,3 +1,5 @@
+import "./application-client.test.mjs";
+import "./application-protocol.test.mjs";
 import "./capabilities.test.mjs";
 import "./effect-provider.test.mjs";
 import "./handles.test.mjs";

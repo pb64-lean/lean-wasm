@@ -1,0 +1,488 @@
+import Lean.Data.Json.FromToJson
+import Lean.Data.Json.Parser
+import LeanWasm.Browser
+
+/-!
+A resident, typed application runtime for browser-hosted Lean programs.
+
+The JavaScript boundary remains one `String -> IO String` export.  Application values are encoded
+through explicit codecs, while models, update functions, effect continuations, and event decoders
+remain resident in Lean.  The browser only receives versioned frames and opaque binding IDs.
+-/
+
+namespace LeanWasm.Application
+
+def protocolVersion : UInt32 := 1
+
+/-- A bidirectional JSON codec. `json` supplies generated codecs from Lean's JSON typeclasses. -/
+structure Codec (α : Type) where
+  encode : α → String
+  decode : String → Except String α
+
+namespace Codec
+
+def json (α : Type) [Lean.ToJson α] [Lean.FromJson α] : Codec α where
+  encode value := Lean.toJson value |>.compress
+  decode source := do
+    -- The strict pass prevents Lean.Json's object map from hiding duplicate input members.
+    let _ ← LeanWasm.Json.Parser.parse source
+    Lean.fromJson? (α := α) (← Lean.Json.parse source)
+
+/-- A checked identity codec for consumers that already own a JSON representation. -/
+def rawJson : Codec String where
+  encode := id
+  decode source := do
+    let _ ← LeanWasm.Json.Parser.parse source
+    pure source
+
+end Codec
+
+structure EventOptions where
+  capture : Bool := false
+  passive : Bool := false
+  once : Bool := false
+  preventDefault : Bool := false
+  stopPropagation : Bool := false
+  deriving BEq, Repr
+
+/--
+A DOM subscription whose decoder stays in Lean. `key` is application identity; `selector` and
+`eventType` describe the browser source. The host sends a bounded JSON event snapshot to `decode`.
+-/
+structure Subscription (Msg : Type) where
+  key : String
+  selector : String
+  eventType : String
+  options : EventOptions := {}
+  decode : String → Except String Msg
+
+/-- A host operation and the Lean continuation that consumes its typed completion. -/
+structure Effect (Msg : Type) where
+  /-- Stable application identity used for replacement and cancellation. -/
+  key : String
+  call : LeanWasm.Browser.HostCall
+  resume : LeanWasm.Browser.HostCompletion → Except String Msg
+
+/-- The complete result of one initialization or message transition. -/
+structure Transition (Model Msg Output : Type) where
+  model : Model
+  effects : Array (Effect Msg) := #[]
+  /-- Cancel pending effects with these application keys. -/
+  cancelEffects : Array String := #[]
+  outputs : Array Output := #[]
+
+def Transition.pure (model : Model) : Transition Model Msg Output := { model }
+
+/-- A typed Lean application. Only codec results cross the Wasm boundary. -/
+structure Description (Model Init Msg View Output : Type) where
+  initCodec : Codec Init
+  messageCodec : Codec Msg
+  viewCodec : Codec View
+  outputCodec : Codec Output
+  init : Init → Except String (Transition Model Msg Output)
+  update : Model → Msg → Except String (Transition Model Msg Output)
+  view : Model → Except String View
+  subscriptions : Model → Array (Subscription Msg) := fun _ => #[]
+  maxPendingEffects : Nat := 1024
+  maxSubscriptions : Nat := 4096
+  maxOutputsPerFrame : Nat := 1024
+  maxInputChars : Nat := 16 * 1024 * 1024
+  maxFrameChars : Nat := 16 * 1024 * 1024
+
+namespace Wire
+
+inductive Command where
+  | initialize (session : String) (scope : LeanWasm.Browser.Scope)
+      (payload : LeanWasm.Json.Value)
+  | dispatch (session : String) (payload : LeanWasm.Json.Value)
+  | event (session : String) (bindingId generation : UInt64)
+      (payload : LeanWasm.Json.Value)
+  | complete (session : String) (completion : LeanWasm.Browser.HostCompletion)
+  | dispose (session : String)
+
+private abbrev Members := Array (String × LeanWasm.Json.Value)
+
+private def members (value : LeanWasm.Json.Value) (label : String) : Except String Members :=
+  match value with
+  | .object result => pure result
+  | _ => throw s!"{label} must be an object"
+
+private def exact (value : LeanWasm.Json.Value) (label : String)
+    (fields : Array String) : Except String Members := do
+  let input ← members value label
+  let mut seen : Array String := #[]
+  for (name, _) in input do
+    if !fields.contains name then
+      throw s!"{label} contains unknown field {name}"
+    if seen.contains name then
+      throw s!"{label}.{name} occurs more than once"
+    seen := seen.push name
+  for name in fields do
+    if !seen.contains name then
+      throw s!"{label}.{name} is required"
+  pure input
+
+private def field (input : Members) (label name : String) : Except String LeanWasm.Json.Value :=
+  match input.find? (fun member => member.1 == name) with
+  | some member => pure member.2
+  | none => throw s!"{label}.{name} is required"
+
+private def text (value : LeanWasm.Json.Value) (label : String) (maximum : Nat)
+    (allowEmpty := true) : Except String String := do
+  let .string result := value | throw s!"{label} must be a string"
+  if result.length > maximum || (!allowEmpty && result.isEmpty) then
+    throw s!"{label} has an invalid length"
+  pure result
+
+private def decimal (value : LeanWasm.Json.Value) (label : String) : Except String UInt64 := do
+  let source ← text value label 20 false
+  match source.toList with
+  | ['0'] => pure 0
+  | first :: rest =>
+    if !('1' ≤ first && first ≤ '9') || !rest.all (fun c => '0' ≤ c && c ≤ '9') then
+      throw s!"{label} must be a canonical UInt64 decimal string"
+    let some result := source.toNat? | throw s!"{label} is not a UInt64"
+    if result > 18446744073709551615 then throw s!"{label} is outside UInt64 range"
+    pure result.toUInt64
+  | [] => throw s!"{label} must not be empty"
+
+private def nat (value : LeanWasm.Json.Value) (label : String) : Except String Nat := do
+  let .number source := value | throw s!"{label} must be a JSON number"
+  match source.toNat? with
+  | some result => pure result
+  | none => throw s!"{label} must be a non-negative integer"
+
+private def scope (value : LeanWasm.Json.Value) : Except String LeanWasm.Browser.Scope := do
+  let label := "application command.scope"
+  let input ← exact value label #["slot", "generation"]
+  let slot ← nat (← field input label "slot") (label ++ ".slot")
+  let generation ← nat (← field input label "generation") (label ++ ".generation")
+  if slot > 4294967295 || generation > 4294967295 then
+    throw s!"{label} contains a value outside UInt32 range"
+  pure { slot := slot.toUInt32, generation := generation.toUInt32 }
+
+private def version (input : Members) : Except String Unit := do
+  let received ← nat (← field input "application command" "version") "application command.version"
+  if received != protocolVersion.toNat then
+    throw s!"unsupported application protocol version {received}"
+
+def Command.decode (source : String) : Except String Command := do
+  let value ← LeanWasm.Json.Parser.parse source
+  let preliminary ← members value "application command"
+  let kind ← text (← field preliminary "application command" "kind")
+    "application command.kind" 32 false
+  let fields ← match kind with
+    | "initialize" => pure #["version", "kind", "session", "scope", "payload"]
+    | "dispatch" => pure #["version", "kind", "session", "payload"]
+    | "event" => pure #["version", "kind", "session", "bindingId", "generation", "payload"]
+    | "complete" => pure #["version", "kind", "session", "completion"]
+    | "dispose" => pure #["version", "kind", "session"]
+    | _ => throw s!"application command.kind has unsupported value {kind}"
+  let input ← exact value "application command" fields
+  version input
+  let session ← text (← field input "application command" "session")
+    "application command.session" 256 false
+  match kind with
+  | "initialize" =>
+    pure (.initialize session (← scope (← field input "application command" "scope"))
+      (← field input "application command" "payload"))
+  | "dispatch" => pure (.dispatch session (← field input "application command" "payload"))
+  | "event" =>
+    pure (.event session
+      (← decimal (← field input "application command" "bindingId")
+        "application command.bindingId")
+      (← decimal (← field input "application command" "generation")
+        "application command.generation")
+      (← field input "application command" "payload"))
+  | "complete" =>
+    let encoded := (← field input "application command" "completion").encode
+    pure (.complete session (← LeanWasm.Browser.Wire.HostCompletion.decode encoded))
+  | "dispose" => pure (.dispose session)
+  | _ => throw "unreachable application command kind"
+
+def error (code message : String) : String :=
+  "{\"version\":" ++ toString protocolVersion ++
+    ",\"kind\":\"error\",\"code\":" ++ LeanWasm.Wire.jsonString code ++
+    ",\"message\":" ++ LeanWasm.Wire.jsonString message ++ "}"
+
+end Wire
+
+private structure Pending (Msg : Type) where
+  requestId : UInt64
+  key : String
+  resume : LeanWasm.Browser.HostCompletion → Except String Msg
+
+private structure Binding (Msg : Type) where
+  bindingId : UInt64
+  generation : UInt64
+  key : String
+  once : Bool
+  decode : String → Except String Msg
+
+private structure Live (Model Msg : Type) where
+  session : String
+  scope : LeanWasm.Browser.Scope
+  model : Model
+  revision : UInt64
+  nextRequestId : UInt64
+  nextBindingId : UInt64
+  pending : Array (Pending Msg) := #[]
+  bindings : Array (Binding Msg) := #[]
+
+private inductive Session (Model Msg : Type) where
+  | empty
+  | live (value : Live Model Msg)
+
+/-- Resident storage for a compiled application. Construct one in a module initializer. -/
+structure Runtime (Model Init Msg View Output : Type) where
+  description : Description Model Init Msg View Output
+  private state : IO.Ref (Session Model Msg)
+
+def Runtime.create (description : Description Model Init Msg View Output) : IO
+    (Runtime Model Init Msg View Output) := do
+  pure { description, state := ← IO.mkRef .empty }
+
+private def nextId (value : UInt64) (label : String) : Except String UInt64 := do
+  if value == 18446744073709551615 then throw s!"{label} space is exhausted"
+  pure (value + 1)
+
+private def completionId : LeanWasm.Browser.HostCompletion → UInt64
+  | .success requestId _ | .failure requestId _ => requestId
+
+private structure Prepared (Model Msg : Type) where
+  live : Live Model Msg
+  encoded : String
+
+private def boolJson (value : Bool) : String := if value then "true" else "false"
+
+private def encodeSubscription (binding : Binding Msg) (source : Subscription Msg) : String :=
+  "{\"bindingId\":\"" ++ toString binding.bindingId ++
+    "\",\"generation\":\"" ++ toString binding.generation ++
+    "\",\"key\":" ++ LeanWasm.Wire.jsonString source.key ++
+    ",\"selector\":" ++ LeanWasm.Wire.jsonString source.selector ++
+    ",\"eventType\":" ++ LeanWasm.Wire.jsonString source.eventType ++
+    ",\"options\":{\"capture\":" ++ boolJson source.options.capture ++
+    ",\"passive\":" ++ boolJson source.options.passive ++
+    ",\"once\":" ++ boolJson source.options.once ++
+    ",\"preventDefault\":" ++ boolJson source.options.preventDefault ++
+    ",\"stopPropagation\":" ++ boolJson source.options.stopPropagation ++ "}}"
+
+private def validateJson (encoded label : String) : Except String Unit := do
+  match LeanWasm.Json.Parser.parse encoded with
+  | .ok _ => pure ()
+  | .error message => throw s!"{label} is not valid JSON: {message}"
+
+private def prepare (description : Description Model Init Msg View Output)
+    (previous : Live Model Msg) (transition : Transition Model Msg Output) : Except String
+    (Prepared Model Msg) := do
+  if transition.outputs.size > description.maxOutputsPerFrame then
+    throw s!"transition exceeds {description.maxOutputsPerFrame} outputs"
+
+  let mut pending := previous.pending
+  let mut cancellations : Array UInt64 := #[]
+  let mut seenCancellations : Array String := #[]
+  for key in transition.cancelEffects do
+    if key.isEmpty then throw "effect cancellation key must not be empty"
+    if seenCancellations.contains key then throw s!"duplicate effect cancellation key {key}"
+    seenCancellations := seenCancellations.push key
+    for effect in pending do
+      if effect.key == key then cancellations := cancellations.push effect.requestId
+    pending := pending.filter (fun effect => effect.key != key)
+
+  let mut nextRequestId := previous.nextRequestId
+  let mut requests : Array String := #[]
+  let mut seenEffects : Array String := #[]
+  for effect in transition.effects do
+    if effect.key.isEmpty || effect.key.length > 256 then throw "effect key has an invalid length"
+    if seenEffects.contains effect.key then throw s!"duplicate transition effect key {effect.key}"
+    seenEffects := seenEffects.push effect.key
+    for old in pending do
+      if old.key == effect.key then cancellations := cancellations.push old.requestId
+    pending := pending.filter (fun old => old.key != effect.key)
+    if pending.size ≥ description.maxPendingEffects then
+      throw s!"application exceeds {description.maxPendingEffects} pending effects"
+    let requestId := nextRequestId
+    nextRequestId ← nextId nextRequestId "effect request ID"
+    let request ← LeanWasm.Browser.Wire.HostRequest.encode {
+      requestId
+      scope := previous.scope
+      call := effect.call
+    }
+    requests := requests.push request
+    pending := pending.push { requestId, key := effect.key, resume := effect.resume }
+
+  let subscriptions := description.subscriptions transition.model
+  if subscriptions.size > description.maxSubscriptions then
+    throw s!"application exceeds {description.maxSubscriptions} subscriptions"
+  let revision ← nextId previous.revision "application revision"
+  let generation := revision
+  let mut nextBindingId := previous.nextBindingId
+  let mut bindings : Array (Binding Msg) := #[]
+  let mut encodedSubscriptions : Array String := #[]
+  let mut subscriptionKeys : Array String := #[]
+  for source in subscriptions do
+    if source.key.isEmpty || source.key.length > 256 then
+      throw "subscription key has an invalid length"
+    if source.selector.isEmpty || source.selector.length > 4096 then
+      throw s!"subscription {source.key} has an invalid selector length"
+    if source.eventType.isEmpty || source.eventType.length > 128 then
+      throw s!"subscription {source.key} has an invalid event type length"
+    if source.options.passive && source.options.preventDefault then
+      throw s!"passive subscription {source.key} cannot preventDefault"
+    if subscriptionKeys.contains source.key then
+      throw s!"duplicate subscription key {source.key}"
+    subscriptionKeys := subscriptionKeys.push source.key
+    let bindingId := nextBindingId
+    nextBindingId ← nextId nextBindingId "event binding ID"
+    let binding : Binding Msg := {
+      bindingId, generation, key := source.key, once := source.options.once, decode := source.decode
+    }
+    bindings := bindings.push binding
+    encodedSubscriptions := encodedSubscriptions.push (encodeSubscription binding source)
+
+  let view := description.viewCodec.encode (← description.view transition.model)
+  validateJson view "application view"
+  let mut outputs : Array String := #[]
+  for output in transition.outputs do
+    let encoded := description.outputCodec.encode output
+    validateJson encoded "application output"
+    outputs := outputs.push encoded
+
+  let encoded :=
+    "{\"version\":" ++ toString protocolVersion ++
+      ",\"kind\":\"frame\",\"session\":" ++ LeanWasm.Wire.jsonString previous.session ++
+      ",\"revision\":\"" ++ toString revision ++
+      "\",\"generation\":\"" ++ toString generation ++
+      "\",\"view\":" ++ view ++
+      ",\"effects\":[" ++ String.intercalate "," requests.toList ++ "]" ++
+      ",\"cancellations\":[" ++ String.intercalate ","
+        (cancellations.toList.map (fun id => "\"" ++ toString id ++ "\"")) ++ "]" ++
+      ",\"subscriptions\":[" ++ String.intercalate "," encodedSubscriptions.toList ++ "]" ++
+      ",\"outputs\":[" ++ String.intercalate "," outputs.toList ++ "]}"
+  if encoded.length > description.maxFrameChars then
+    throw s!"application frame exceeds {description.maxFrameChars} Unicode scalar values"
+  pure {
+    live := {
+      previous with
+      model := transition.model
+      revision
+      nextRequestId
+      nextBindingId
+      pending
+      bindings
+    }
+    encoded
+  }
+
+private def requireSession (live : Live Model Msg) (received : String) : Except String Unit :=
+  if live.session == received then pure () else throw "application session does not match"
+
+private def updateAndPrepare (runtime : Runtime Model Init Msg View Output)
+    (live : Live Model Msg) (message : Msg) : Except String (Prepared Model Msg) := do
+  prepare runtime.description live (← runtime.description.update live.model message)
+
+private def disposedFrame (live : Live Model Msg) : String :=
+  let cancellations := live.pending.toList.map
+    (fun pending => "\"" ++ toString pending.requestId ++ "\"")
+  "{\"version\":" ++ toString protocolVersion ++
+    ",\"kind\":\"disposed\",\"session\":" ++ LeanWasm.Wire.jsonString live.session ++
+    ",\"cancellations\":[" ++ String.intercalate "," cancellations ++ "]}"
+
+private def Runtime.process (runtime : Runtime Model Init Msg View Output)
+    (command : Wire.Command) : IO (Except String String) := do
+  let state ← runtime.state.get
+  match command, state with
+  | .initialize session scope payload, .empty =>
+    match runtime.description.initCodec.decode payload.encode >>= runtime.description.init with
+    | .error message => pure (.error message)
+    | .ok transition =>
+      let base : Live Model Msg := {
+        session, scope, model := transition.model, revision := 0,
+        nextRequestId := 1, nextBindingId := 1
+      }
+      match prepare runtime.description base transition with
+      | .error message => pure (.error message)
+      | .ok prepared =>
+        runtime.state.set (.live prepared.live)
+        pure (.ok prepared.encoded)
+  | .initialize _ _ _, .live _ => pure (.error "application is already initialized")
+  | .dispatch session payload, .live live =>
+    match requireSession live session >>= fun _ => runtime.description.messageCodec.decode payload.encode with
+    | .error message => pure (.error message)
+    | .ok message =>
+      match updateAndPrepare runtime live message with
+      | .error message => pure (.error message)
+      | .ok prepared =>
+        runtime.state.set (.live prepared.live)
+        pure (.ok prepared.encoded)
+  | .event session bindingId generation payload, .live live =>
+    match requireSession live session with
+    | .error message => pure (.error message)
+    | .ok _ =>
+      match live.bindings.find? (fun binding =>
+          binding.bindingId == bindingId && binding.generation == generation) with
+      | none => pure (.error "event binding is stale or unknown")
+      | some binding =>
+        let live := if binding.once then
+          { live with bindings := live.bindings.filter (fun item => item.bindingId != bindingId) }
+        else live
+        match binding.decode payload.encode with
+        | .error message =>
+          if binding.once then runtime.state.set (.live live)
+          pure (.error message)
+        | .ok message =>
+          match updateAndPrepare runtime live message with
+          | .error message =>
+            if binding.once then runtime.state.set (.live live)
+            pure (.error message)
+          | .ok prepared =>
+            runtime.state.set (.live prepared.live)
+            pure (.ok prepared.encoded)
+  | .complete session completion, .live live =>
+    match requireSession live session with
+    | .error message => pure (.error message)
+    | .ok _ =>
+      let requestId := completionId completion
+      match live.pending.find? (fun pending => pending.requestId == requestId) with
+      | none => pure (.error "effect completion is stale, duplicate, or unknown")
+      | some pending =>
+        -- Consume before invoking user code so a failed continuation cannot be replayed.
+        let remaining := live.pending.filter (fun item => item.requestId != requestId)
+        let consumed := { live with pending := remaining }
+        match pending.resume completion with
+        | .error message =>
+          runtime.state.set (.live consumed)
+          pure (.error message)
+        | .ok message =>
+          match updateAndPrepare runtime consumed message with
+          | .error message =>
+            runtime.state.set (.live consumed)
+            pure (.error message)
+          | .ok prepared =>
+            runtime.state.set (.live prepared.live)
+            pure (.ok prepared.encoded)
+  | .dispose session, .live live =>
+    match requireSession live session with
+    | .error message => pure (.error message)
+    | .ok _ =>
+      runtime.state.set .empty
+      pure (.ok (disposedFrame live))
+  | .dispatch _ _, .empty | .event _ _ _ _, .empty | .complete _ _, .empty |
+      .dispose _, .empty => pure (.error "application is not initialized")
+
+/--
+Process one versioned browser command. Calls are additionally serialized by `LeanApplicationClient`;
+the `IO.Ref` keeps the model, continuations, and binding decoders resident across Wasm calls.
+-/
+def Runtime.dispatch (runtime : Runtime Model Init Msg View Output) (input : String) : IO String := do
+  if input.length > runtime.description.maxInputChars then
+    pure (Wire.error "limit" s!"application command exceeds {runtime.description.maxInputChars} characters")
+  else
+    match Wire.Command.decode input with
+    | .error message => pure (Wire.error "protocol" message)
+    | .ok command =>
+      match ← runtime.process command with
+      | .ok response => pure response
+      | .error message => pure (Wire.error "application" message)
+
+end LeanWasm.Application

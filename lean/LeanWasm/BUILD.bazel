@@ -1,4 +1,4 @@
-load("@rules_lean//lean:defs.bzl", "lean_library")
+load("@rules_lean//lean:defs.bzl", "lean_library", "lean_test")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -10,6 +10,21 @@ lean_library(
         "Protocol.lean",
     ],
     strip_module_prefix = "lean",
+)
+
+lean_test(
+    name = "application_test",
+    size = "small",
+    srcs = ["ApplicationTest.lean"],
+    strip_module_prefix = "lean",
+    deps = [":Application"],
+)
+
+lean_library(
+    name = "Application",
+    srcs = ["Application.lean"],
+    strip_module_prefix = "lean",
+    deps = [":Core"],
 )
 
 lean_library(

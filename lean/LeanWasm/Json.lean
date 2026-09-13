@@ -1,3 +1,4 @@
+import LeanWasm.Protocol
 import Std.Internal.Parsec
 
 /-!
@@ -20,6 +21,20 @@ inductive Value where
   | array (values : Array Value)
   | object (members : Array (String × Value))
   deriving BEq, Repr
+
+/-- Encode a parsed value without losing duplicate object members or exact number spelling. -/
+partial def Value.encode : Value → String
+  | .null => "null"
+  | .bool true => "true"
+  | .bool false => "false"
+  | .number source => source
+  | .string value => LeanWasm.Wire.jsonString value
+  | .array values =>
+    "[" ++ String.intercalate "," (values.toList.map Value.encode) ++ "]"
+  | .object members =>
+    let encodeMember (member : String × Value) :=
+      LeanWasm.Wire.jsonString member.1 ++ ":" ++ member.2.encode
+    "{" ++ String.intercalate "," (members.toList.map encodeMember) ++ "}"
 
 namespace Parser
 
