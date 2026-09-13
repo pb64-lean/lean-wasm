@@ -11,6 +11,111 @@ lean_library(
     strip_module_prefix = package_name(),
 )
 
+lean_library(
+    name = "init_dispatcher",
+    srcs = ["InitDispatcher.lean"],
+    strip_module_prefix = package_name(),
+)
+
+lean_library(
+    name = "io_dispatcher",
+    srcs = ["IoDispatcher.lean"],
+    strip_module_prefix = package_name(),
+)
+
+lean_wasm_binary(
+    name = "init_dispatcher_wasm",
+    bundle_id = "lean-wasm.test.init-dispatcher",
+    dispatch_function = "lean_wasm_init_dispatch",
+    entry_module = "InitDispatcher",
+    lean = ":init_dispatcher",
+    uses_lean_api = False,
+)
+
+lean_wasm_binary(
+    name = "init_dispatcher_debug_wasm",
+    build_mode = "debug",
+    bundle_id = "lean-wasm.test.init-dispatcher-debug",
+    dispatch_function = "lean_wasm_init_dispatch",
+    entry_module = "InitDispatcher",
+    lean = ":init_dispatcher",
+    uses_lean_api = False,
+)
+
+filegroup(
+    name = "init_dispatcher_types",
+    srcs = [
+        ":init_dispatcher_debug_wasm",
+        ":init_dispatcher_wasm",
+    ],
+    output_group = "types",
+)
+
+ts_project(
+    name = "init_dispatcher_test_ts",
+    testonly = True,
+    srcs = [
+        "init_dispatcher.test.mts",
+        ":init_dispatcher_types",
+    ],
+    declaration = True,
+    extends = "//:tsconfig",
+    transpiler = "tsc",
+    tsconfig = {},
+    deps = ["//:node_modules/@types/node"],
+)
+
+js_test(
+    name = "init_dispatcher_test",
+    size = "small",
+    data = [
+        ":init_dispatcher_debug_wasm",
+        ":init_dispatcher_test_ts",
+        ":init_dispatcher_wasm",
+    ],
+    entry_point = "init_dispatcher.test.mjs",
+)
+
+lean_wasm_binary(
+    name = "io_dispatcher_wasm",
+    bundle_id = "lean-wasm.test.io-dispatcher",
+    dispatch_function = "lean_wasm_io_dispatch",
+    dispatch_mode = "io",
+    entry_module = "IoDispatcher",
+    lean = ":io_dispatcher",
+    uses_lean_api = False,
+)
+
+filegroup(
+    name = "io_dispatcher_types",
+    srcs = [":io_dispatcher_wasm"],
+    output_group = "types",
+)
+
+ts_project(
+    name = "io_dispatcher_test_ts",
+    testonly = True,
+    srcs = [
+        "io_dispatcher.test.mts",
+        ":io_dispatcher_types",
+    ],
+    declaration = True,
+    extends = "//:tsconfig",
+    transpiler = "tsc",
+    tsconfig = {},
+    deps = ["//:node_modules/@types/node"],
+)
+
+js_test(
+    name = "io_dispatcher_test",
+    size = "small",
+    data = [
+        ":io_dispatcher_test_ts",
+        ":io_dispatcher_wasm",
+    ],
+    entry_point = "io_dispatcher.test.mjs",
+)
+
 lean_wasm_binary(
     name = "json_dispatcher_wasm",
     bundle_id = "lean-wasm.test.json-dispatcher",

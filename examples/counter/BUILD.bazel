@@ -35,7 +35,10 @@ lean_wasm_binary(
         "dom",
         "monotonic-clock",
     ],
-    uses_lean_api = True,
+    # This statically linked application uses Lean.Data.Json but no native kernel/compiler API.
+    # Runtime-only initialization avoids pulling the complete compiler support archive into the
+    # browser while the conformance operation still exercises the generated Lean.Data.Json code.
+    uses_lean_api = False,
 )
 
 ts_project(

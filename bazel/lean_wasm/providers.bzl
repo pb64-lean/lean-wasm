@@ -25,12 +25,14 @@ LeanWasmToolchainInfo = provider(
 )
 
 LeanWasmBundleInfo = provider(
-    doc = "The four deployable outputs of a lean_wasm_binary target.",
+    doc = "The deployable outputs of a lean_wasm_binary target.",
     fields = {
         "module": "The generated ECMAScript module (.mjs).",
         "wasm": "The WebAssembly module (.wasm).",
         "types": "TypeScript declarations for the host interface (.d.mts).",
         "manifest": "Machine-readable build and compatibility manifest.",
+        "source_map": "The optional WebAssembly source map emitted by a debug build, or None.",
+        "build_mode": "Resolved build mode: release or debug.",
         "module_names": "Direct Lean module names on the input target.",
         "lean_commit": "Exact Lean commit used by the runtime.",
         "runtime_abi": "Numeric Lean/Wasm host ABI version.",
