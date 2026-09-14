@@ -15,6 +15,20 @@ private def expectDecodeFailure (input : String) (message : String) : IO Unit :=
   | .ok _ => throw (IO.userError message)
 
 def main : IO Unit := do
+  let layoutInputs := [
+    ("layout:", ""),
+    ("layout:a\u0000b", "a\u0000b"),
+    ("layout:board", "board"),
+    ("layout:list", "list"),
+    ("layout:λ🙂𐐷", "λ🙂𐐷")]
+  for pass in [:256] do
+    for (input, expected) in layoutInputs do
+      check (LeanWasm.Conformance.dropLayoutPrefix input == expected)
+        s!"String/List prefix round trip failed on pass {pass} for {repr input}"
+      check
+        (LeanWasm.dispatch input == (LeanWasm.Wire.success 0
+          (LeanWasm.Wire.jsonString expected)).encode)
+        s!"dynamic prefix dispatch failed on pass {pass} for {repr input}"
   let report := LeanWasm.Conformance.run
   check report.passed s!"conformance report failed: {repr report}"
   check (report.natExact == 1208925819614629174718521) "Nat lost precision"

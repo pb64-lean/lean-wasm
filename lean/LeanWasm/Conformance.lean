@@ -7,6 +7,16 @@ namespace LeanWasm.Conformance
 
 def utf8Sample : String := "Lean λ🙂𐐷"
 
+/-!
+Keep this operation in the conformance surface because it exercises a representation-sensitive
+path used by applications that decode a small command prefix.  The input must remain a runtime
+argument: folding a literal would not test `String.toList`, `List.drop`, and `String.ofList` in the
+generated Wasm module.
+-/
+@[noinline]
+def dropLayoutPrefix (value : String) : String :=
+  String.ofList (value.toList.drop 7)
+
 /-- Exercise Lean's actual `IO` throw/catch path during every target module initialization. -/
 initialize verifyIoExceptionHandling : Unit ← do
   let caught : Bool ←
@@ -268,7 +278,10 @@ def dispatchRequest (request : Wire.Request) : Wire.Response :=
     Wire.failure request.requestId "unsupported operation"
 
 def dispatch (operation : String) : String :=
-  (dispatchRequest { requestId := 0, operation }).encode
+  if operation.startsWith "layout:" then
+    (Wire.success 0 (Wire.jsonString (Conformance.dropLayoutPrefix operation))).encode
+  else
+    (dispatchRequest { requestId := 0, operation }).encode
 
 @[export lean_wasm_lean_abi_version]
 def exportedAbiVersion (_ : Unit) : UInt32 := abiVersion

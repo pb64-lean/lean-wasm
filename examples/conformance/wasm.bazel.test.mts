@@ -44,6 +44,23 @@ test("the AOT Wasm runtime preserves Lean values under repeated allocation press
   const module = await createLeanWasmModule({ noInitialRun: true, wasmBinary });
   assert.deepEqual(consume(module, module._lean_wasm_initialize()), { status: 0, body: "" });
   try {
+    const prefixCases = [
+      ["layout:", ""],
+      ["layout:a\0b", "a\0b"],
+      ["layout:board", "board"],
+      ["layout:list", "list"],
+      ["layout:λ🙂𐐷", "λ🙂𐐷"],
+    ] as const;
+    for (let pass = 0; pass < 256; pass += 1) {
+      for (const [input, expected] of prefixCases) {
+        const response = JSON.parse(invoke(module, input)) as {
+          readonly ok?: unknown;
+          readonly payload?: unknown;
+        };
+        assert.equal(response.ok, true, `prefix dispatch pass ${pass} for ${JSON.stringify(input)}`);
+        assert.equal(response.payload, expected, `prefix round trip pass ${pass} for ${JSON.stringify(input)}`);
+      }
+    }
     for (let pass = 0; pass < 4; pass += 1) {
       const response = JSON.parse(invoke(module, "lean-wasm.v1/conformance")) as {
         readonly ok?: unknown;
