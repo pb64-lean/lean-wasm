@@ -6,5 +6,5 @@
     "rootDir": "."
   },
   "include": ["runtime/**/*.mts", "testing/**/*.mts", "examples/**/*.mts"],
-  "exclude": ["dist", "node_modules"]
+  "exclude": ["**/*.bazel.test.mts", "dist", "node_modules"]
 }

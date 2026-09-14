@@ -41,7 +41,7 @@ ts_project(
     name = "wasm_test_ts",
     testonly = True,
     srcs = [
-        "wasm.test.mts",
+        "wasm.bazel.test.mts",
         ":conformance_types",
     ],
     declaration = True,
@@ -58,5 +58,5 @@ js_test(
         ":conformance_wasm",
         ":wasm_test_ts",
     ],
-    entry_point = "wasm.test.mjs",
+    entry_point = "wasm.bazel.test.mjs",
 )

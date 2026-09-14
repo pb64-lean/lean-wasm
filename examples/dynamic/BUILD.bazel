@@ -1,0 +1,96 @@
+load("@aspect_rules_ts//ts:defs.bzl", "ts_project")
+load("@rules_lean//lean:defs.bzl", "lean_library")
+load("//bazel/lean_wasm:defs.bzl", "lean_wasm_dynamic_binary", "lean_wasm_side_library", "lean_wasm_side_module")
+load("//bazel/lean_wasm:testing.bzl", "browser_test")
+
+lean_library(
+    name = "host",
+    srcs = ["Host.lean"],
+    strip_module_prefix = "examples/dynamic",
+)
+
+lean_library(
+    name = "side",
+    srcs = ["Side.lean"],
+    strip_module_prefix = "examples/dynamic",
+    deps = [":host"],
+    visibility = ["//:__pkg__"],
+)
+
+lean_wasm_side_library(
+    name = "side_library",
+    lean = ":side",
+    base_lean = ":host",
+    entry_module = "Side",
+    dispatch_function = "lean_wasm_dynamic_side_dispatch",
+    dispatch_mode = "io",
+)
+
+lean_wasm_dynamic_binary(
+    name = "host_wasm",
+    lean = ":host",
+    entry_module = "Host",
+    dispatch_function = "lean_wasm_dynamic_host_dispatch",
+    dynamic_libraries = [":side_library"],
+    uses_lean_api = False,
+)
+
+lean_wasm_side_module(
+    name = "side_module",
+    library = ":side_library",
+    main = ":host_wasm",
+    module_id = "lean-wasm.dynamic-example.side",
+)
+
+ts_project(
+    name = "client_ts",
+    srcs = ["client.mts"],
+    declaration = True,
+    extends = "//:tsconfig",
+    transpiler = "tsc",
+    tsconfig = {},
+)
+
+ts_project(
+    name = "worker_ts",
+    srcs = ["worker.mts"],
+    declaration = True,
+    extends = "//:tsconfig",
+    transpiler = "tsc",
+    tsconfig = {},
+    deps = ["//runtime:runtime_ts"],
+)
+
+ts_project(
+    name = "browser_test_ts",
+    testonly = True,
+    srcs = ["browser.test.mts"],
+    declaration = True,
+    extends = "//:tsconfig",
+    transpiler = "tsc",
+    tsconfig = {},
+    deps = [
+        "//:node_modules/@types/node",
+        "//:node_modules/playwright-core",
+        "//testing:browser",
+        "//testing:static_server",
+    ],
+)
+
+browser_test(
+    name = "browser_test",
+    size = "large",
+    src = "browser.test.mjs",
+    data = [
+        "index.html",
+        ":browser_test_ts",
+        ":client_ts",
+        ":host_wasm",
+        ":side_module",
+        ":worker_ts",
+        "//runtime",
+        "//testing:browser",
+        "//testing:static_server",
+    ],
+    timeout = "long",
+)

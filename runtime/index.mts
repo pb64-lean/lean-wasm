@@ -7,6 +7,7 @@ export * from "./scope.mjs";
 export * from "./handles.mjs";
 export * from "./capabilities.mjs";
 export * from "./development.mjs";
+export * from "./dynamic.mjs";
 export * from "./host-protocol.mjs";
 export * from "./effect-provider.mjs";
 export * from "./dom.mjs";

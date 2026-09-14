@@ -2,6 +2,7 @@ import "./application-client.test.mjs";
 import "./application-protocol.test.mjs";
 import "./capabilities.test.mjs";
 import "./development.test.mjs";
+import "./dynamic.test.mjs";
 import "./effect-provider.test.mjs";
 import "./handles.test.mjs";
 import "./host-protocol.test.mjs";

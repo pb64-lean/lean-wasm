@@ -1,0 +1,29 @@
+load("@aspect_rules_js//js:defs.bzl", "js_binary")
+load("@aspect_rules_ts//ts:defs.bzl", "ts_project")
+
+package(default_visibility = ["//bazel/lean_wasm:__subpackages__"])
+
+ts_project(
+    name = "pack_ts",
+    srcs = [
+        "imports.mts",
+        "pack.mts",
+    ],
+    declaration = True,
+    extends = "//:tsconfig",
+    transpiler = "tsc",
+    tsconfig = {},
+    deps = ["//:node_modules/@types/node"],
+)
+
+js_binary(
+    name = "pack",
+    entry_point = "pack.mjs",
+    data = [":pack_ts"],
+)
+
+js_binary(
+    name = "imports",
+    entry_point = "imports.mjs",
+    data = [":pack_ts"],
+)
