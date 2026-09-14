@@ -134,6 +134,16 @@ const requestsFor = (requests: readonly string[], hostname: string, suffix: stri
     return url.hostname === hostname && url.pathname.endsWith(suffix);
   });
 
+const manifestResponse = (page: Page) => page.waitForResponse(response =>
+  new URL(response.url()).pathname.endsWith("/counter_wasm.manifest.json"));
+
+async function assertManifestTransferFinished(responsePromise: ReturnType<typeof manifestResponse>): Promise<void> {
+  const response = await responsePromise;
+  assert.equal(response.status(), 200);
+  assert.equal(await response.finished(), null,
+    "the manifest response body must finish before the page and its abort scope are closed");
+}
+
 async function exerciseEngine(
   name: string,
   launch: () => Promise<Browser>,
@@ -169,10 +179,12 @@ async function exerciseEngine(
     const trustedPage = await browserContext.newPage();
     trustedPage.setDefaultTimeout(20_000);
     observeErrors(trustedPage);
+    const trustedManifest = manifestResponse(trustedPage);
     const trustedNavigation = await trustedPage.goto(applicationUrl.href, { waitUntil: "load" });
     assert.equal(trustedNavigation?.status(), 200);
     await assertReady(trustedPage);
     await exerciseCounter(trustedPage);
+    await assertManifestTransferFinished(trustedManifest);
     const runtimeWorkers = trustedPage.workers().filter(worker =>
       worker.url().endsWith("/examples/counter/worker.mjs"));
     assert.equal(runtimeWorkers.length, 1, `${name} did not keep exactly one runtime worker`);
@@ -190,6 +202,7 @@ async function exerciseEngine(
       await insecurePage.setViewportSize({ width: 375, height: 812 });
       insecurePage.setDefaultTimeout(20_000);
       observeErrors(insecurePage);
+      const insecureManifest = manifestResponse(insecurePage);
       const insecureNavigation = await insecurePage.goto(insecureUrl.href, { waitUntil: "load" });
       assert.equal(insecureNavigation?.status(), 200);
       assert.equal(await insecurePage.evaluate(() => globalThis.isSecureContext), false);
@@ -203,6 +216,7 @@ async function exerciseEngine(
       await insecurePage.locator("#increment").click();
       await insecurePage.locator('#application[data-count="1"]').waitFor();
       assert.equal(await insecurePage.locator("#count").textContent(), "1");
+      await assertManifestTransferFinished(insecureManifest);
       await insecurePage.close();
       hostnames.push("0.0.0.0");
     }
