@@ -6,19 +6,29 @@ export const HOST_PROTOCOL_VERSION = 1 as const;
 export const DEFAULT_HOST_JSON_LIMIT = 16 * 1024 * 1024;
 export const DEFAULT_HOST_BINARY_LIMIT = 8 * 1024 * 1024;
 
-export type HostErrorCode = "malformed" | "unavailable" | "invalidHandle" | "disposed" | "cancelled" | "hostException";
+export type HostErrorCode = "malformed" | "unavailable" | "invalidHandle" | "disposed" | "cancelled" | "timeout" | "network" | "hostException";
 /** Fetch has no protocol-version selector; HTTP/1.1 is the wire-format sentinel for Std.Http. */
 export type HttpVersionWire = "HTTP/1.1";
 export type ConsoleLevelWire = "debug" | "info" | "warning" | "error";
 export type StorageAreaWire = "session" | "local";
+export type FetchCancellationWire = "abort";
+export type FetchRetryModeWire = "never" | "read" | "keyed";
 
 export interface HostHeaderWire { readonly name: string; readonly value: string; }
+export interface HostFetchPolicyWire {
+  /** One deadline for all attempts, encoded as a canonical UInt64 decimal string. */
+  readonly timeoutMs: string;
+  readonly cancellation: FetchCancellationWire;
+  readonly retry: FetchRetryModeWire;
+  readonly attempts: number;
+}
 export interface HostFetchRequestWire {
   readonly url: string;
   readonly method: string;
   readonly version: HttpVersionWire;
   readonly headers: readonly HostHeaderWire[];
   readonly body: string;
+  readonly policy?: HostFetchPolicyWire;
 }
 
 export type HostDomCallWire =
@@ -90,10 +100,12 @@ interface RequiredLimits {
 const u64Maximum = (1n << 64n) - 1n;
 const base64Alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 const base64Values = new Map([...base64Alphabet].map((character, index) => [character, index]));
-const hostErrorCodes = new Set<HostErrorCode>(["malformed", "unavailable", "invalidHandle", "disposed", "cancelled", "hostException"]);
+const hostErrorCodes = new Set<HostErrorCode>(["malformed", "unavailable", "invalidHandle", "disposed", "cancelled", "timeout", "network", "hostException"]);
 const httpVersions = new Set<HttpVersionWire>(["HTTP/1.1"]);
 const consoleLevels = new Set<ConsoleLevelWire>(["debug", "info", "warning", "error"]);
 const storageAreas = new Set<StorageAreaWire>(["session", "local"]);
+const fetchCancellations = new Set<FetchCancellationWire>(["abort"]);
+const fetchRetryModes = new Set<FetchRetryModeWire>(["never", "read", "keyed"]);
 
 function positive(value: number | undefined, fallback: number, label: string): number {
   const result = value ?? fallback;
@@ -220,18 +232,50 @@ function decodeHeaderArray(value: unknown, label: string, options: RequiredLimit
   return Object.freeze(value.map((item, index) => header(item, `${label}[${index}]`, options.maxTextScalars)));
 }
 
+function fetchPolicy(value: unknown, method: string, headers: readonly HostHeaderWire[]): HostFetchPolicyWire {
+  const label = "host request operation.request.policy";
+  const input = record(value, label, ["timeoutMs", "cancellation", "retry", "attempts"]);
+  const timeoutMs = parseUInt64(input.timeoutMs, `${label}.timeoutMs`);
+  if (timeoutMs === 0n || timeoutMs > 0x7fffffffn) {
+    throw new HostProtocolError(`${label}.timeoutMs must be between 1 and 2147483647 milliseconds`);
+  }
+  const attempts = uint32(input.attempts, `${label}.attempts`);
+  if (attempts < 1 || attempts > 5) throw new HostProtocolError(`${label}.attempts must be between one and five`);
+  const cancellation = choice(input.cancellation, `${label}.cancellation`, fetchCancellations);
+  const retry = choice(input.retry, `${label}.retry`, fetchRetryModes);
+  const readMethod = method === "GET" || method === "HEAD" || method === "OPTIONS";
+  const keys = headers.filter(header => header.name.toLowerCase() === "idempotency-key").map(header => header.value);
+  if (retry === "never" && attempts !== 1) {
+    throw new HostProtocolError(`${label} without retry requires exactly one attempt`);
+  }
+  if (retry === "read" && !readMethod) {
+    throw new HostProtocolError(`${label}.retry read requires GET, HEAD, or OPTIONS`);
+  }
+  if (retry === "keyed" && (readMethod || keys.length !== 1 || !/^[A-Za-z0-9_.-]{1,128}$/.test(keys[0]!))) {
+    throw new HostProtocolError(`${label}.retry keyed requires a non-read method and exactly one valid Idempotency-Key`);
+  }
+  return Object.freeze({ timeoutMs: timeoutMs.toString(), cancellation, retry, attempts });
+}
+
 function fetchRequest(value: unknown, options: RequiredLimits): HostFetchRequestWire {
-  const input = record(value, "host request operation.request", ["url", "method", "version", "headers", "body"]);
+  const label = "host request operation.request";
+  if (value === null || typeof value !== "object" || Array.isArray(value)) throw new HostProtocolError(`${label} must be an object`);
+  const hasPolicy = Object.hasOwn(value, "policy");
+  const input = record(value, label, hasPolicy
+    ? ["url", "method", "version", "headers", "body", "policy"]
+    : ["url", "method", "version", "headers", "body"]);
   const method = text(input.method, "host request operation.request.method", 32, false).toUpperCase();
   if (!/^[!#$%&'*+.^_`|~0-9A-Z-]+$/.test(method)) throw new HostProtocolError("host request operation.request.method is not an HTTP token");
   const body = text(input.body, "host request operation.request.body", Math.ceil(options.maxBinaryBytes * 4 / 3));
   decodeBase64Url(body, "host request operation.request.body", options.maxBinaryBytes);
+  const headers = decodeHeaderArray(input.headers, "host request operation.request.headers", options);
   return Object.freeze({
     url: text(input.url, "host request operation.request.url", options.maxTextScalars, false),
     method,
     version: choice(input.version, "host request operation.request.version", httpVersions),
-    headers: decodeHeaderArray(input.headers, "host request operation.request.headers", options),
+    headers,
     body,
+    ...(hasPolicy ? { policy: fetchPolicy(input.policy, method, headers) } : {}),
   });
 }
 

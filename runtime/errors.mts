@@ -38,7 +38,7 @@ export class WasmCallError extends LeanWasmError {
 
 export class CapabilityError extends LeanWasmError {
   readonly capability: string;
-  readonly code: "unavailable" | "invalid-input" | "limit" | "failed";
+  readonly code: "unavailable" | "invalid-input" | "limit" | "failed" | "timeout" | "network";
 
   constructor(capability: string, code: CapabilityError["code"], message: string, cause?: unknown) {
     super("capability", message, cause);

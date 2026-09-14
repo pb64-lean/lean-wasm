@@ -122,6 +122,46 @@ def main : IO Unit := do
       "\"version\":\"HTTP/1.1\",\"headers\":[{" ++
       "\"name\":\"Accept\",\"value\":\"application/wasm\"}],\"body\":\"TGVhbg\"}}}")
     s!"typed Fetch request wire encoding changed: {encodedFetch}"
+  let retryFetch : LeanWasm.Browser.FetchRequest := {
+    url := "https://example.test/read"
+    request := { line := { method := .get, version := .v11 }, body := ByteArray.empty }
+    policy := some {
+      timeoutMs := 30000
+      cancellation := .abort
+      retry := .read
+      attempts := 3
+    }
+  }
+  let encodedRetryFetch ← IO.ofExcept <| LeanWasm.Browser.Wire.HostRequest.encode
+    (LeanWasm.Browser.HostRequest.mk 17 { slot := 2, generation := 3 } (.fetch retryFetch))
+  check
+    (encodedRetryFetch ==
+      "{\"version\":1,\"requestId\":\"17\",\"scope\":{\"slot\":2,\"generation\":3}," ++
+      "\"operation\":{\"kind\":\"fetch\",\"request\":{" ++
+      "\"url\":\"https://example.test/read\",\"method\":\"GET\"," ++
+      "\"version\":\"HTTP/1.1\",\"headers\":[],\"body\":\"\",\"policy\":{" ++
+      "\"timeoutMs\":\"30000\",\"cancellation\":\"abort\",\"retry\":\"read\"," ++
+      "\"attempts\":3}}}}")
+    s!"typed Fetch policy wire encoding changed: {encodedRetryFetch}"
+  let invalidRetry := { retryFetch with request := request }
+  check (match LeanWasm.Browser.Wire.HostRequest.encode
+      (LeanWasm.Browser.HostRequest.mk 18 { slot := 2, generation := 3 }
+        (.fetch invalidRetry)) with
+    | .error _ => true
+    | .ok _ => false)
+    "browser Fetch accepted read retries for POST"
+  let keyedHeaders := headers.insert! "Idempotency-Key" "compile-9"
+  let keyedRetry : LeanWasm.Browser.FetchRequest := {
+    url := "https://example.test/compile"
+    request := { request with line := { request.line with headers := keyedHeaders } }
+    policy := some { timeoutMs := 30000, retry := .keyed, attempts := 2 }
+  }
+  check (match LeanWasm.Browser.Wire.HostRequest.encode
+      (LeanWasm.Browser.HostRequest.mk 19 { slot := 2, generation := 3 }
+        (.fetch keyedRetry)) with
+    | .ok _ => true
+    | .error _ => false)
+    "browser Fetch rejected a bounded POST retry with an idempotency key"
   let unsupportedFetch : LeanWasm.Browser.FetchRequest := {
     url := "https://example.test/http2"
     request := { line := { method := .get, version := .v20 }, body := ByteArray.empty }
@@ -271,6 +311,16 @@ def main : IO Unit := do
   check (match decodedFailureRoundTrip with
     | .failure 4 error => error.code == .cancelled && error.message == "scope ended"
     | _ => false) "typed host failure did not round-trip"
+  let decodedTimeout ← decodeCompletion
+    "{\"version\":1,\"requestId\":\"5\",\"kind\":\"failure\",\"error\":{\"code\":\"timeout\",\"message\":\"deadline elapsed\"}}"
+  check (match decodedTimeout with
+    | .failure 5 error => error.code == .timeout && error.message == "deadline elapsed"
+    | _ => false) "Fetch timeout failure did not decode"
+  let decodedNetwork ← decodeCompletion
+    "{\"version\":1,\"requestId\":\"6\",\"kind\":\"failure\",\"error\":{\"code\":\"network\",\"message\":\"connection lost\"}}"
+  check (match decodedNetwork with
+    | .failure 6 error => error.code == .network && error.message == "connection lost"
+    | _ => false) "Fetch network failure did not decode"
 
   expectDecodeFailure
     "{\"version\":1,\"requestId\":\"1\",\"requestId\":\"2\",\"kind\":\"success\",\"value\":{\"kind\":\"unit\"}}"

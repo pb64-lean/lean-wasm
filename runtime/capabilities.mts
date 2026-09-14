@@ -217,7 +217,10 @@ async function readBoundedResponseBody(
   } catch (error) {
     if (aborted || signal?.aborted) throw abortReason(signal!);
     if (error instanceof CapabilityError) throw error;
-    throw new CapabilityError("fetch", "failed", "could not read the fetch response body", error);
+    // A rejected reader is a transport failure just like a rejected `fetch` call.  Keep
+    // representation and size failures above non-retryable, while allowing an explicitly safe
+    // retry policy to restart a response whose connection failed mid-body.
+    throw new CapabilityError("fetch", "network", "could not read the fetch response body", error);
   } finally {
     signal?.removeEventListener("abort", abort);
     reader.releaseLock();
@@ -268,7 +271,7 @@ export function createFetchCapability(fetchImpl: typeof globalThis.fetch, maxByt
         });
       } catch (error) {
         if (context.signal?.aborted) throw abortReason(context.signal);
-        throw new CapabilityError("fetch", "failed", `fetch failed for ${input.url}`, error);
+        throw new CapabilityError("fetch", "network", `fetch failed for ${input.url}`, error);
       }
       const bytes = await readBoundedResponseBody(response, limit, context.signal);
       return Object.freeze({

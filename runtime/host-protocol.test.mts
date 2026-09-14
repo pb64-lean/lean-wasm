@@ -37,6 +37,59 @@ test("host wire codecs preserve UInt64 identifiers and canonical base64url bytes
   if (decoded.operation.kind === "fetch") assert.deepEqual(decodeBase64Url(decoded.operation.request.body), bytes);
 });
 
+test("Fetch policies round-trip and reject unsafe retry configurations", () => {
+  const withPolicy = {
+    ...request(),
+    operation: {
+      ...request().operation,
+      request: {
+        ...request().operation.request,
+        method: "GET",
+        policy: { timeoutMs: "30000", cancellation: "abort", retry: "read", attempts: 3 },
+      },
+    },
+  } as const;
+  const decoded = decodeHostRequest(encodeHostRequest(withPolicy));
+  assert.equal(decoded.operation.kind, "fetch");
+  if (decoded.operation.kind === "fetch") {
+    assert.deepEqual(decoded.operation.request.policy, withPolicy.operation.request.policy);
+  }
+
+  const invalid = [
+    { method: "POST", policy: { timeoutMs: "30000", cancellation: "abort", retry: "read", attempts: 2 } },
+    { method: "GET", policy: { timeoutMs: "30000", cancellation: "abort", retry: "keyed", attempts: 2 } },
+    { method: "POST", headers: [], policy: { timeoutMs: "30000", cancellation: "abort", retry: "keyed", attempts: 2 } },
+    { method: "POST", headers: [{ name: "Idempotency-Key", value: "contains space" }], policy: { timeoutMs: "30000", cancellation: "abort", retry: "keyed", attempts: 2 } },
+    { method: "GET", policy: { timeoutMs: "30000", cancellation: "abort", retry: "never", attempts: 2 } },
+    { method: "GET", policy: { timeoutMs: "0", cancellation: "abort", retry: "never", attempts: 1 } },
+    { method: "GET", policy: { timeoutMs: "2147483648", cancellation: "abort", retry: "never", attempts: 1 } },
+    { method: "GET", policy: { timeoutMs: "30000", cancellation: "abort", retry: "read", attempts: 0 } },
+    { method: "GET", policy: { timeoutMs: "30000", cancellation: "abort", retry: "read", attempts: 6 } },
+  ] as const;
+  for (const changes of invalid) {
+    assert.throws(() => decodeHostRequest({
+      ...request(),
+      operation: {
+        ...request().operation,
+        request: { ...request().operation.request, ...changes },
+      },
+    }), HostProtocolError);
+  }
+
+  assert.doesNotThrow(() => decodeHostRequest({
+    ...request(),
+    operation: {
+      ...request().operation,
+      request: {
+        ...request().operation.request,
+        method: "POST",
+        headers: [{ name: "Idempotency-Key", value: "order-42" }],
+        policy: { timeoutMs: "30000", cancellation: "abort", retry: "keyed", attempts: 2 },
+      },
+    },
+  }));
+});
+
 test("wire encoders enforce the aggregate JSON scalar limit", () => {
   const encodedRequest = encodeHostRequest(request());
   assert.equal(encodeHostRequest(request(), { maxJsonChars: [...encodedRequest].length }), encodedRequest);

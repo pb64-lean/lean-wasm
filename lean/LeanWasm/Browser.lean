@@ -68,16 +68,40 @@ inductive ConsoleLevel where
   | error
   deriving BEq, DecidableEq, Repr
 
+inductive FetchCancellation where
+  | abort
+  deriving BEq, DecidableEq, Repr
+
+inductive FetchRetryMode where
+  | never
+  | read
+  | keyed
+  deriving BEq, DecidableEq, Repr
+
+/--
+A bounded browser-side transport policy. Its deadline covers all attempts together. Retrying is
+restricted to transport failures: `.read` requires GET, HEAD, or OPTIONS; `.keyed` requires a
+non-read method and exactly one valid `Idempotency-Key` header. Responses are never retried.
+-/
+structure FetchPolicy where
+  timeoutMs : UInt64
+  cancellation : FetchCancellation := .abort
+  retry : FetchRetryMode := .never
+  attempts : UInt32 := 1
+  deriving BEq, Repr
+
 /--
 The URL is separate because browser Fetch accepts absolute URL forms and schemes beyond the HTTP
 request-target grammar. Method, headers, and body retain their `Std.Http` representations. The
 separate URL is authoritative over the request head's URI, and process-local `extensions` metadata
 is not serialized. The request-line version must be `.v11`, used only as a compatibility sentinel:
-Fetch chooses the transport protocol and does not expose a version selector.
+Fetch chooses the transport protocol and does not expose a version selector. An absent policy
+preserves the original single-attempt request with no provider-owned deadline.
 -/
 structure FetchRequest where
   url : String
   request : Std.Http.Request ByteArray
+  policy : Option FetchPolicy := none
 
 /--
 The final URL records redirects. Fetch does not expose the negotiated HTTP version, so this type
@@ -158,6 +182,8 @@ inductive HostErrorCode where
   | invalidHandle
   | disposed
   | cancelled
+  | timeout
+  | network
   | hostException
   deriving BEq, DecidableEq, Repr
 
@@ -249,13 +275,57 @@ private def headerJson (header : Std.Http.Header.Name × Std.Http.Header.Value) 
   "{\"name\":" ++ LeanWasm.Wire.jsonString (toString header.1) ++
   ",\"value\":" ++ LeanWasm.Wire.jsonString (toString header.2) ++ "}"
 
+private def fetchCancellationName : FetchCancellation → String
+  | .abort => "abort"
+
+private def fetchRetryName : FetchRetryMode → String
+  | .never => "never"
+  | .read => "read"
+  | .keyed => "keyed"
+
+private def fetchPolicyJson (policy : FetchPolicy) : String :=
+  "{\"timeoutMs\":\"" ++ toString policy.timeoutMs ++
+  "\",\"cancellation\":\"" ++ fetchCancellationName policy.cancellation ++
+  "\",\"retry\":\"" ++ fetchRetryName policy.retry ++
+  "\",\"attempts\":" ++ toString policy.attempts ++ "}"
+
 private def fetchRequestJson (request : FetchRequest) : String :=
   let headers := request.request.line.headers.toList.map headerJson
   "{\"url\":" ++ LeanWasm.Wire.jsonString request.url ++
   ",\"method\":" ++ LeanWasm.Wire.jsonString (toString request.request.line.method) ++
   ",\"version\":" ++ LeanWasm.Wire.jsonString (toString request.request.line.version) ++
   ",\"headers\":[" ++ String.intercalate "," headers ++ "]" ++
-  ",\"body\":" ++ LeanWasm.Wire.jsonString (base64Url request.request.body) ++ "}"
+  ",\"body\":" ++ LeanWasm.Wire.jsonString (base64Url request.request.body) ++
+  (request.policy.map (fun policy => ",\"policy\":" ++ fetchPolicyJson policy)).getD "" ++ "}"
+
+private def validIdempotencyKey (value : String) : Bool :=
+  !value.isEmpty && value.utf8ByteSize ≤ 128 && value.toList.all (fun character =>
+    ('a' ≤ character && character ≤ 'z') || ('A' ≤ character && character ≤ 'Z') ||
+    ('0' ≤ character && character ≤ '9') ||
+    character == '-' || character == '_' || character == '.')
+
+private def validateFetchPolicy (request : FetchRequest) : Except String Unit := do
+  let some policy := request.policy | return
+  unless policy.timeoutMs > 0 && policy.timeoutMs ≤ 2147483647 do
+    throw "browser Fetch timeout must be between 1 and 2147483647 milliseconds"
+  let attempts := policy.attempts.toNat
+  unless attempts > 0 && attempts ≤ 5 do
+    throw "browser Fetch attempts must be between one and five"
+  let method := (toString request.request.line.method).toUpper
+  let readMethod := ["GET", "HEAD", "OPTIONS"].contains method
+  let keys := request.request.line.headers.toList.filterMap fun (name, value) =>
+    if (toString name).toLower == "idempotency-key" then some (toString value) else none
+  match policy.retry with
+  | .never =>
+    unless attempts == 1 do throw "browser Fetch without retry requires exactly one attempt"
+  | .read =>
+    unless readMethod do throw "browser Fetch read retry requires GET, HEAD, or OPTIONS"
+  | .keyed =>
+    if readMethod then throw "browser Fetch keyed retry requires a non-read method"
+    match keys with
+    | [key] => unless validIdempotencyKey key do
+        throw "browser Fetch keyed retry requires a valid Idempotency-Key"
+    | _ => throw "browser Fetch keyed retry requires exactly one Idempotency-Key"
 
 private def domOperationJson : DomOperation → String × String
   | .setText value =>
@@ -322,6 +392,7 @@ def HostRequest.encode (request : HostRequest) : Except String String := do
     match fetchRequest.request.line.version with
     | .v11 => pure ()
     | _ => throw "browser Fetch requests require the HTTP/1.1 compatibility sentinel"
+    validateFetchPolicy fetchRequest
   | _ => pure ()
   return "{\"version\":" ++ toString version ++
     ",\"requestId\":\"" ++ toString request.requestId ++ "\"" ++
@@ -504,6 +575,8 @@ private def errorCode (value : String) : Except String HostErrorCode :=
   | "invalidHandle" => pure .invalidHandle
   | "disposed" => pure .disposed
   | "cancelled" => pure .cancelled
+  | "timeout" => pure .timeout
+  | "network" => pure .network
   | "hostException" => pure .hostException
   | _ => throw s!"host completion error.code has unsupported value {value}"
 
@@ -522,6 +595,8 @@ private def errorCodeName : HostErrorCode → String
   | .invalidHandle => "invalidHandle"
   | .disposed => "disposed"
   | .cancelled => "cancelled"
+  | .timeout => "timeout"
+  | .network => "network"
   | .hostException => "hostException"
 
 private def fetchResponseJson (value : FetchResponse) : String :=

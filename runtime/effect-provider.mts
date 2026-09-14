@@ -1,6 +1,6 @@
-import type { BrowserCapabilities, CapabilityContext, ConsoleLevel, WorkerCapability } from "./capabilities.mjs";
+import type { BrowserCapabilities, CapabilityContext, ConsoleLevel, FetchReply, FetchRequest, WorkerCapability } from "./capabilities.mjs";
 import type { DomCapability } from "./dom.mjs";
-import { CapabilityError, HandleError, HostProtocolError } from "./errors.mjs";
+import { abortReason, CapabilityError, HandleError, HostProtocolError } from "./errors.mjs";
 import { OpaqueHandleTable } from "./handles.mjs";
 import type { HandleCleanup, OpaqueHandle } from "./handles.mjs";
 import {
@@ -19,6 +19,7 @@ import type {
   HostCompletionWire,
   HostDomCallWire,
   HostErrorCode,
+  HostFetchPolicyWire,
   HostOperationWire,
   HostProtocolLimits,
   HostRequestWire,
@@ -33,6 +34,9 @@ export interface BrowserEffectProviderOptions extends HostProtocolLimits {
   readonly parentScope?: ResourceScope;
   /** A caller-owned table shared with worker handles or a custom DOM capability. */
   readonly handles?: OpaqueHandleTable;
+  /** Injectable browser timers used for total Fetch deadlines. */
+  readonly setTimeout?: (callback: () => void, milliseconds: number) => ReturnType<typeof globalThis.setTimeout>;
+  readonly clearTimeout?: (timer: ReturnType<typeof globalThis.setTimeout>) => void;
 }
 
 interface PendingEffect {
@@ -76,6 +80,8 @@ export class BrowserEffectProvider implements ScopedResource {
   readonly #root: ResourceScope;
   readonly #scopeHandles: OpaqueHandleTable;
   readonly #handles: OpaqueHandleTable;
+  readonly #setTimeout: (callback: () => void, milliseconds: number) => ReturnType<typeof globalThis.setTimeout>;
+  readonly #clearTimeout: (timer: ReturnType<typeof globalThis.setTimeout>) => void;
   readonly #pending = new Map<string, PendingEffect>();
   #closed = false;
 
@@ -109,6 +115,11 @@ export class BrowserEffectProvider implements ScopedResource {
     }
     const borrowedHandles = options.handles ?? domHandles;
     this.#handles = borrowedHandles ?? this.#root.use(new OpaqueHandleTable());
+    this.#setTimeout = options.setTimeout ?? globalThis.setTimeout.bind(globalThis);
+    this.#clearTimeout = options.clearTimeout ?? globalThis.clearTimeout.bind(globalThis);
+    if (typeof this.#setTimeout !== "function" || typeof this.#clearTimeout !== "function") {
+      throw new TypeError("Fetch deadline timers must be functions");
+    }
   }
 
   get closed(): boolean { return this.#closed; }
@@ -239,12 +250,12 @@ export class BrowserEffectProvider implements ScopedResource {
         if (bodyForbidden && body.byteLength !== 0) {
           throw new HostProtocolError(`${operation.request.method} requests cannot contain a body`);
         }
-        const response = await this.#required("fetch", this.#capabilities.fetch).request({
+        const response = await this.#fetch({
           url: operation.request.url,
           method: operation.request.method,
           headers: operation.request.headers.map(header => [header.name, header.value] as const),
           ...(bodyForbidden ? {} : { body }),
-        }, context);
+        }, operation.request.policy, context);
         return { kind: "fetchResponse", value: {
           url: response.url,
           status: response.status,
@@ -335,6 +346,67 @@ export class BrowserEffectProvider implements ScopedResource {
     }
   }
 
+  async #fetch(
+    request: FetchRequest,
+    policy: HostFetchPolicyWire | undefined,
+    context: CapabilityContext & { readonly scope: ResourceScope },
+  ): Promise<FetchReply> {
+    const capability = this.#required("fetch", this.#capabilities.fetch);
+    if (policy === undefined) {
+      try {
+        return await capability.request(request, context);
+      } catch (error) {
+        // Preserve the original no-policy completion contract. The more precise network code is
+        // part of the opt-in policy extension and is needed to decide which failures may retry.
+        if (error instanceof CapabilityError && error.code === "network") {
+          throw new CapabilityError("fetch", "failed", error.message, error);
+        }
+        throw error;
+      }
+    }
+
+    const controller = new AbortController();
+    const propagateCancellation = (): void => controller.abort(abortReason(context.signal!));
+    if (context.signal?.aborted) propagateCancellation();
+    else context.signal?.addEventListener("abort", propagateCancellation, { once: true });
+
+    const timeout = new CapabilityError(
+      "fetch",
+      "timeout",
+      `fetch timed out after ${policy.timeoutMs} milliseconds`,
+    );
+    let timer: ReturnType<typeof globalThis.setTimeout> | undefined;
+    let rejectStopped: (() => void) | undefined;
+    try {
+      if (controller.signal.aborted) throw abortReason(controller.signal);
+      let stop!: (reason: unknown) => void;
+      const stopped = new Promise<never>((_resolve, reject) => { stop = reject; });
+      rejectStopped = (): void => stop(abortReason(controller.signal));
+      controller.signal.addEventListener("abort", rejectStopped, { once: true });
+      timer = this.#setTimeout(() => controller.abort(timeout), Number(BigInt(policy.timeoutMs)));
+      for (let attempt = 1; attempt <= policy.attempts; attempt += 1) {
+        if (controller.signal.aborted) throw abortReason(controller.signal);
+        try {
+          return await Promise.race([
+            capability.request(request, { ...context, signal: controller.signal }),
+            stopped,
+          ]);
+        } catch (error) {
+          if (controller.signal.aborted) throw abortReason(controller.signal);
+          if (!(error instanceof CapabilityError) || error.code !== "network") throw error;
+          if (attempt === policy.attempts) {
+            throw error;
+          }
+        }
+      }
+      throw new CapabilityError("fetch", "network", "fetch exhausted its bounded attempts");
+    } finally {
+      if (timer !== undefined) this.#clearTimeout(timer);
+      if (rejectStopped !== undefined) controller.signal.removeEventListener("abort", rejectStopped);
+      context.signal?.removeEventListener("abort", propagateCancellation);
+    }
+  }
+
   #requireAllowed(capability: BrowserCapabilityName): void {
     if (!this.#allowed.has(capability)) throw new CapabilityError(capability, "unavailable", `capability ${capability} was not declared`);
   }
@@ -352,6 +424,8 @@ export class BrowserEffectProvider implements ScopedResource {
     if (error instanceof CapabilityError) {
       if (error.code === "unavailable") return failure(requestId, "unavailable", this.#message(error));
       if (error.code === "invalid-input") return failure(requestId, "malformed", this.#message(error));
+      if (error.code === "timeout") return failure(requestId, "timeout", this.#message(error));
+      if (error.code === "network") return failure(requestId, "network", this.#message(error));
     }
     return failure(requestId, "hostException", this.#message(error));
   }

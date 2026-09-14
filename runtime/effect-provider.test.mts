@@ -1,13 +1,19 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { createFetchCapability } from "./capabilities.mjs";
 import type { BrowserCapabilities, TimerCapability } from "./capabilities.mjs";
 import { createDomCapability } from "./dom.mjs";
 import { BrowserEffectProvider } from "./effect-provider.mjs";
+import { CapabilityError } from "./errors.mjs";
 import { decodeBase64Url, decodeHostCompletion, encodeBase64Url } from "./host-protocol.mjs";
-import type { HostOperationWire, HostRequestWire } from "./host-protocol.mjs";
+import type { HostFetchPolicyWire, HostOperationWire, HostRequestWire } from "./host-protocol.mjs";
 
 function request(scope: HostRequestWire["scope"], requestId: string, operation: HostOperationWire): HostRequestWire {
   return { version: 1, requestId, scope, operation };
+}
+
+function fetchPolicy(changes: Partial<HostFetchPolicyWire> = {}): HostFetchPolicyWire {
+  return { timeoutMs: "1000", cancellation: "abort", retry: "never", attempts: 1, ...changes };
 }
 
 test("the effect provider executes a binary fetch and returns a typed completion", async () => {
@@ -75,6 +81,194 @@ test("the effect provider sends GET without a body and rejects a nonempty GET bo
   } }));
   assert.equal(invalid.kind, "failure");
   if (invalid.kind === "failure") assert.equal(invalid.error.code, "malformed");
+  await provider.dispose();
+});
+
+test("Fetch policy retries transport failures, preserves keys, and never retries responses", async () => {
+  let attempts = 0;
+  const keys: string[] = [];
+  const provider = new BrowserEffectProvider({
+    fetch: { async request(input) {
+      attempts += 1;
+      keys.push(input.headers?.find(([name]) => name.toLowerCase() === "idempotency-key")?.[1] ?? "");
+      if (attempts === 1) throw new CapabilityError("fetch", "network", "connection lost");
+      return { url: input.url, status: 503, statusText: "Unavailable", headers: [], body: new Uint8Array() };
+    } },
+  }, { allowedCapabilities: ["fetch"] });
+  const scope = provider.openScope();
+  const completion = await provider.handle(request(scope, "30", { kind: "fetch", request: {
+    url: "https://example.test/update", method: "POST", version: "HTTP/1.1",
+    headers: [{ name: "Idempotency-Key", value: "order-42" }], body: "",
+    policy: fetchPolicy({ retry: "keyed", attempts: 3 }),
+  } }));
+  assert.equal(completion.kind, "success");
+  assert.equal(attempts, 2);
+  assert.deepEqual(keys, ["order-42", "order-42"]);
+  if (completion.kind === "success" && completion.value.kind === "fetchResponse") {
+    assert.equal(completion.value.value.status, 503);
+  }
+  await provider.dispose();
+});
+
+test("Fetch policy reports bounded network exhaustion", async () => {
+  let attempts = 0;
+  const provider = new BrowserEffectProvider({
+    fetch: { async request() { attempts += 1; throw new CapabilityError("fetch", "network", "offline"); } },
+  }, { allowedCapabilities: ["fetch"] });
+  const scope = provider.openScope();
+  const completion = await provider.handle(request(scope, "31", { kind: "fetch", request: {
+    url: "https://example.test/read", method: "GET", version: "HTTP/1.1", headers: [], body: "",
+    policy: fetchPolicy({ retry: "read", attempts: 3 }),
+  } }));
+  assert.equal(attempts, 3);
+  assert.equal(completion.kind, "failure");
+  if (completion.kind === "failure") assert.equal(completion.error.code, "network");
+  await provider.dispose();
+});
+
+test("Fetch policy retries a response body transport failure", async () => {
+  let attempts = 0;
+  const fetchImpl = async (): Promise<Response> => {
+    attempts += 1;
+    if (attempts === 1) {
+      return new Response(new ReadableStream<Uint8Array>({
+        pull(controller) { controller.error(new Error("connection reset while reading")); },
+      }));
+    }
+    return new Response(new Uint8Array([7, 8, 9]), { status: 200 });
+  };
+  const provider = new BrowserEffectProvider({
+    fetch: createFetchCapability(fetchImpl as typeof globalThis.fetch),
+  }, { allowedCapabilities: ["fetch"] });
+  const scope = provider.openScope();
+  const completion = await provider.handle(request(scope, "34", { kind: "fetch", request: {
+    url: "https://example.test/stream", method: "GET", version: "HTTP/1.1", headers: [], body: "",
+    policy: fetchPolicy({ retry: "read", attempts: 2 }),
+  } }));
+  assert.equal(attempts, 2);
+  assert.equal(completion.kind, "success");
+  if (completion.kind === "success" && completion.value.kind === "fetchResponse") {
+    assert.deepEqual(decodeBase64Url(completion.value.value.body), new Uint8Array([7, 8, 9]));
+  }
+  await provider.dispose();
+});
+
+test("Fetch policy does not retry an untyped or non-transport capability failure", async () => {
+  for (const failure of [
+    new Error("provider bug"),
+    new CapabilityError("fetch", "failed", "invalid response representation"),
+  ]) {
+    let attempts = 0;
+    const provider = new BrowserEffectProvider({
+      fetch: { async request() { attempts += 1; throw failure; } },
+    }, { allowedCapabilities: ["fetch"] });
+    const scope = provider.openScope();
+    const completion = await provider.handle(request(scope, "36", { kind: "fetch", request: {
+      url: "https://example.test/failure", method: "GET", version: "HTTP/1.1", headers: [], body: "",
+      policy: fetchPolicy({ retry: "read", attempts: 3 }),
+    } }));
+    assert.equal(attempts, 1);
+    assert.equal(completion.kind, "failure");
+    if (completion.kind === "failure") assert.equal(completion.error.code, "hostException");
+    await provider.dispose();
+  }
+});
+
+test("Fetch without a policy retains one attempt, no provider timer, and legacy failure mapping", async () => {
+  let attempts = 0;
+  let timers = 0;
+  const provider = new BrowserEffectProvider({
+    fetch: { async request() {
+      attempts += 1;
+      throw new CapabilityError("fetch", "network", "offline");
+    } },
+  }, {
+    allowedCapabilities: ["fetch"],
+    setTimeout() { timers += 1; return 1 as unknown as ReturnType<typeof setTimeout>; },
+    clearTimeout() {},
+  });
+  const scope = provider.openScope();
+  const completion = await provider.handle(request(scope, "37", { kind: "fetch", request: {
+    url: "https://example.test/legacy", method: "GET", version: "HTTP/1.1", headers: [], body: "",
+  } }));
+  assert.equal(attempts, 1);
+  assert.equal(timers, 0);
+  assert.equal(completion.kind, "failure");
+  if (completion.kind === "failure") assert.equal(completion.error.code, "hostException");
+  await provider.dispose();
+});
+
+test("Fetch policy enforces one total deadline even for a non-cooperative capability", async () => {
+  const provider = new BrowserEffectProvider({
+    fetch: { async request() { return new Promise(() => undefined); } },
+  }, { allowedCapabilities: ["fetch"] });
+  const scope = provider.openScope();
+  const completion = await provider.handle(request(scope, "32", { kind: "fetch", request: {
+    url: "https://example.test/stalled", method: "GET", version: "HTTP/1.1", headers: [], body: "",
+    policy: fetchPolicy({ timeoutMs: "10", retry: "read", attempts: 3 }),
+  } }));
+  assert.equal(completion.kind, "failure");
+  if (completion.kind === "failure") assert.equal(completion.error.code, "timeout");
+  await provider.dispose();
+});
+
+test("Fetch retries share one total deadline", async () => {
+  let expire!: () => void;
+  let timerCount = 0;
+  let attempts = 0;
+  let secondStarted!: () => void;
+  const activeSecond = new Promise<void>(resolve => { secondStarted = resolve; });
+  const provider = new BrowserEffectProvider({
+    fetch: { async request() {
+      attempts += 1;
+      if (attempts === 1) throw new CapabilityError("fetch", "network", "offline once");
+      secondStarted();
+      return new Promise(() => undefined);
+    } },
+  }, {
+    allowedCapabilities: ["fetch"],
+    setTimeout(callback) { timerCount += 1; expire = callback; return 1 as unknown as ReturnType<typeof setTimeout>; },
+    clearTimeout() {},
+  });
+  const scope = provider.openScope();
+  const pending = provider.handle(request(scope, "35", { kind: "fetch", request: {
+    url: "https://example.test/deadline", method: "GET", version: "HTTP/1.1", headers: [], body: "",
+    policy: fetchPolicy({ retry: "read", attempts: 3 }),
+  } }));
+  await activeSecond;
+  assert.equal(timerCount, 1);
+  expire();
+  const completion = await pending;
+  assert.equal(attempts, 2);
+  assert.equal(completion.kind, "failure");
+  if (completion.kind === "failure") assert.equal(completion.error.code, "timeout");
+  await provider.dispose();
+});
+
+test("Fetch cancellation stops the active attempt without retrying", async () => {
+  let started!: () => void;
+  const active = new Promise<void>(resolve => { started = resolve; });
+  let attempts = 0;
+  const provider = new BrowserEffectProvider({
+    fetch: { request(_input, context = {}) {
+      attempts += 1;
+      started();
+      return new Promise((_resolve, reject) => {
+        context.signal?.addEventListener("abort", () => reject(context.signal?.reason), { once: true });
+      });
+    } },
+  }, { allowedCapabilities: ["fetch"] });
+  const scope = provider.openScope();
+  const pending = provider.handle(request(scope, "33", { kind: "fetch", request: {
+    url: "https://example.test/cancel", method: "GET", version: "HTTP/1.1", headers: [], body: "",
+    policy: fetchPolicy({ retry: "read", attempts: 3 }),
+  } }));
+  await active;
+  assert.equal(provider.cancel("33"), true);
+  const completion = await pending;
+  assert.equal(attempts, 1);
+  assert.equal(completion.kind, "failure");
+  if (completion.kind === "failure") assert.equal(completion.error.code, "cancelled");
   await provider.dispose();
 });
 
