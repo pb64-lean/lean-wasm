@@ -25,6 +25,9 @@ export interface LeanWasmManifest {
   readonly target: "wasm32-emscripten";
   readonly wordBits: 32;
   readonly profile: DeploymentProfile;
+  readonly emscriptenVersion?: string;
+  readonly checksOleanRevision?: boolean;
+  readonly useGmp?: boolean;
   readonly files: {
     readonly glue: string;
     readonly wasm: string;
@@ -100,7 +103,7 @@ export function validateManifest(value: unknown, expected: ManifestExpectations 
   const input = exactObject(value, "manifest", [
     "schemaVersion", "runtimeAbi", "id", "leanVersion", "leanRevision", "target", "wordBits",
     "profile", "files", "sha256", "features", "capabilities", "entryModule", "modules", "exports",
-    "moduleData",
+    "moduleData", "emscriptenVersion", "checksOleanRevision", "useGmp",
   ]);
   if (input.schemaVersion !== MANIFEST_SCHEMA_VERSION) {
     throw new ManifestError(`unsupported manifest schema ${String(input.schemaVersion)}`);
@@ -119,6 +122,12 @@ export function validateManifest(value: unknown, expected: ManifestExpectations 
     throw new ManifestError(`unsupported deployment profile ${String(input.profile)}`);
   }
   const profile = input.profile as DeploymentProfile;
+  const emscriptenVersion = input.emscriptenVersion === undefined ? undefined : string(input.emscriptenVersion, "manifest.emscriptenVersion");
+  const checksOleanRevision = input.checksOleanRevision === undefined ? undefined : boolean(input.checksOleanRevision, "manifest.checksOleanRevision");
+  const useGmp = input.useGmp === undefined ? undefined : boolean(input.useGmp, "manifest.useGmp");
+  if (profile === "development" && (!emscriptenVersion || checksOleanRevision !== true || useGmp !== false)) {
+    throw new ManifestError("development manifests require an Emscripten version, checked module revisions and non-GMP object layouts");
+  }
   const filesInput = exactObject(input.files, "manifest.files", ["glue", "wasm", "types"]);
   const files = Object.freeze({
     glue: string(filesInput.glue, "manifest.files.glue"),
@@ -134,6 +143,7 @@ export function validateManifest(value: unknown, expected: ManifestExpectations 
     threads: boolean(featuresInput.threads, "manifest.features.threads"),
     exceptions: "wasm" as const,
   });
+  if (profile === "development" && !features.threads) throw new ManifestError("development manifests require the threaded compiler runtime");
   const declaredCapabilities = stringArray(input.capabilities, "manifest.capabilities") as BrowserCapabilityName[];
   if (new Set(declaredCapabilities).size !== declaredCapabilities.length) throw new ManifestError("manifest.capabilities contains duplicates");
   for (const capability of declaredCapabilities) {
@@ -148,8 +158,8 @@ export function validateManifest(value: unknown, expected: ManifestExpectations 
     if (!/^[0-9a-f]{64}$/.test(wasm)) throw new ManifestError("manifest.sha256.wasm must contain 64 hexadecimal characters");
     sha256 = Object.freeze({ glue, wasm });
   }
-  if (profile === "application" && sha256 === undefined) {
-    throw new ManifestError("application manifests must authenticate both Emscripten glue and WebAssembly");
+  if (sha256 === undefined) {
+    throw new ManifestError("manifests must authenticate both Emscripten glue and WebAssembly");
   }
   const entryModule = input.entryModule === undefined ? undefined : string(input.entryModule, "manifest.entryModule");
   const modules = Object.freeze(stringArray(input.modules, "manifest.modules"));
@@ -196,6 +206,9 @@ export function validateManifest(value: unknown, expected: ManifestExpectations 
     target: "wasm32-emscripten",
     wordBits: 32,
     profile,
+    ...(emscriptenVersion === undefined ? {} : { emscriptenVersion }),
+    ...(checksOleanRevision === undefined ? {} : { checksOleanRevision }),
+    ...(useGmp === undefined ? {} : { useGmp }),
     files,
     ...(sha256 === undefined ? {} : { sha256 }),
     features,

@@ -8,6 +8,7 @@ export interface StaticServerOptions {
   readonly host?: string;
   readonly port?: number;
   readonly contentSecurityPolicy?: string;
+  readonly crossOriginIsolated?: boolean;
 }
 
 export interface StaticServer {
@@ -69,6 +70,10 @@ export async function serveStatic(rootUrl: URL, options: StaticServerOptions = {
         "Content-Security-Policy": options.contentSecurityPolicy ?? defaultCsp,
         "Content-Type": contentTypes[extname(path)] ?? "application/octet-stream",
         "X-Content-Type-Options": "nosniff",
+        ...(options.crossOriginIsolated ? {
+          "Cross-Origin-Opener-Policy": "same-origin",
+          "Cross-Origin-Embedder-Policy": "require-corp",
+        } : {}),
       });
       response.end(request.method === "HEAD" ? undefined : body);
     } catch {

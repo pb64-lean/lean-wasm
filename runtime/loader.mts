@@ -18,6 +18,7 @@ export interface EmscriptenModuleOptions {
   readonly printErr?: (text: string) => void;
   readonly onAbort?: (reason: unknown) => void;
   readonly onExit?: (status: number) => void;
+  readonly mainScriptUrlOrBlob?: string;
 }
 
 /** The stable adapter surface exported by a lean_wasm_binary module. */
@@ -33,6 +34,11 @@ export interface EmscriptenLeanWasmModule {
   readonly _lean_wasm_result_len: (handle: number) => number;
   readonly _lean_wasm_result_drop: (handle: number) => void;
   readonly _lean_wasm_finalize: () => void;
+  readonly PThread?: { terminateAllThreads(): void };
+  readonly FS?: {
+    mkdirTree(path: string): void;
+    writeFile(path: string, data: Uint8Array): void;
+  };
 }
 
 export type EmscriptenModuleFactory = (
@@ -48,6 +54,11 @@ export type ModuleImporter = (specifier: string, verifiedSource?: Uint8Array) =>
 export interface EmscriptenInstantiateOptions extends RuntimeLimits {
   readonly moduleOptions?: Omit<EmscriptenModuleOptions, "noInitialRun">;
   readonly requiredExports?: readonly string[];
+  readonly sharedMemory?: boolean;
+  /** Release module resources after shutdown, including partially failed initialization. */
+  readonly onDispose?: () => void;
+  /** Populate a virtual filesystem or register bindings before Lean module initialization. */
+  readonly prepareModule?: (module: EmscriptenLeanWasmModule) => void | Promise<void>;
 }
 
 /** Options for the deliberately low-level standalone WebAssembly path. */
@@ -73,6 +84,7 @@ export interface LoadOptions extends RuntimeLimits, ManifestLoadOptions {
   readonly maxGlueBytes?: number;
   /** Maximum downloaded WebAssembly module size; defaults to 512 MiB. */
   readonly maxWasmBytes?: number;
+  readonly prepareModule?: (module: EmscriptenLeanWasmModule) => void | Promise<void>;
 }
 
 export type WasmSource = WebAssembly.Module | ArrayBuffer | ArrayBufferView | Response | URL | string;
@@ -192,7 +204,10 @@ function emscriptenRuntimeAdapter(module: EmscriptenLeanWasmModule): RuntimeAdap
     resultPointer: moduleFunction(module, "_lean_wasm_result_ptr") as (handle: number) => number,
     resultLength: moduleFunction(module, "_lean_wasm_result_len") as (handle: number) => number,
     resultDrop: moduleFunction(module, "_lean_wasm_result_drop") as (handle: number) => void,
-    finalize: moduleFunction(module, "_lean_wasm_finalize") as () => void,
+    finalize: () => {
+      try { moduleFunction(module, "_lean_wasm_finalize")(); }
+      finally { module.PThread?.terminateAllThreads(); }
+    },
   };
 }
 
@@ -242,6 +257,7 @@ export class LeanWasmRuntime {
   readonly #maxInputBytes: number;
   readonly #maxOutputBytes: number;
   #closed = false;
+  #onDispose?: () => void;
 
   private constructor(adapter: RuntimeAdapter, limits: RuntimeLimits) {
     this.#adapter = adapter;
@@ -271,9 +287,22 @@ export class LeanWasmRuntime {
     if (typeof factory !== "function") throw new TypeError("factory must be an Emscripten module factory");
     try {
       const module = await factory({ ...options.moduleOptions, noInitialRun: true });
-      requireModuleExports(module, options.requiredExports ?? []);
-      return new LeanWasmRuntime(emscriptenRuntimeAdapter(module), options);
+      try {
+        requireModuleExports(module, options.requiredExports ?? []);
+        const shared = typeof SharedArrayBuffer === "function" && module.HEAPU8.buffer instanceof SharedArrayBuffer;
+        if (options.sharedMemory !== undefined && shared !== options.sharedMemory) {
+          throw new WasmAbiError("instantiation", "WebAssembly shared memory does not match the manifest");
+        }
+        await options.prepareModule?.(module);
+        const runtime = new LeanWasmRuntime(emscriptenRuntimeAdapter(module), options);
+        runtime.#onDispose = options.onDispose;
+        return runtime;
+      } catch (error) {
+        module.PThread?.terminateAllThreads();
+        throw error;
+      }
     } catch (error) {
+      options.onDispose?.();
       if (error instanceof WasmAbiError || error instanceof WasmCallError) throw error;
       throw new WasmAbiError("instantiation", "could not instantiate the Lean Emscripten module", error);
     }
@@ -341,7 +370,8 @@ export class LeanWasmRuntime {
   dispose(): void {
     if (this.#closed) return;
     this.#closed = true;
-    this.#adapter.finalize?.();
+    try { this.#adapter.finalize?.(); }
+    finally { this.#onDispose?.(); }
   }
 
   #consumeResult(handle: number, phase: "initialization" | "call"): { status: number; body: Uint8Array } {
@@ -536,11 +566,14 @@ function importedFactory(namespace: unknown): EmscriptenModuleFactory {
 
 export async function loadLeanWasm(source: ManifestSource, options: LoadOptions = {}): Promise<LoadedLeanWasm> {
   const { manifest, baseUrl: base } = await loadLeanWasmManifest(source, options);
-  if (manifest.profile !== "application") {
+  if (manifest.profile !== "application" && options.expected?.profile !== manifest.profile) {
     throw new ManifestError(`the AOT runtime loader does not support the ${manifest.profile} deployment profile`);
   }
   if (manifest.features.threads) {
-    throw new ManifestError("the AOT runtime loader does not support shared-memory threaded applications");
+    if (globalThis.crossOriginIsolated !== true || typeof globalThis.document !== "undefined" ||
+        typeof globalThis.Worker !== "function") {
+      throw new ManifestError("threaded applications must load in a cross-origin isolated browser worker");
+    }
   }
   const glueUrl = artifactUrl(manifest.files.glue, base, "Emscripten glue");
   const wasmUrl = artifactUrl(manifest.files.wasm, base, "WebAssembly module");
@@ -585,8 +618,21 @@ export async function loadLeanWasm(source: ManifestSource, options: LoadOptions 
     glueSource = new Uint8Array(glueBuffer);
     wasmBinary = fetchedWasm;
   }
-  const namespace = await (options.importModule ?? defaultImportModule)(glueUrl, glueSource);
-  const factory = importedFactory(namespace);
+  // Pthreads load the same module in additional workers. Keep the verified source URL alive
+  // until every thread has stopped; using the network URL could mix deployment revisions.
+  const threadScript = manifest.features.threads && glueSource !== undefined
+    ? URL.createObjectURL(new Blob([Uint8Array.from(glueSource)], { type: "text/javascript" }))
+    : undefined;
+  const releaseThreadScript = (): void => {
+    if (threadScript !== undefined) URL.revokeObjectURL(threadScript);
+  };
+  let factory: EmscriptenModuleFactory;
+  try {
+    factory = importedFactory(await (options.importModule ?? defaultImportModule)(glueUrl, glueSource));
+  } catch (error) {
+    releaseThreadScript();
+    throw error;
+  }
 
   const locateFile = (path: string, scriptDirectory: string): string => {
     if (path.endsWith(".wasm")) return wasmUrl;
@@ -597,15 +643,15 @@ export async function loadLeanWasm(source: ManifestSource, options: LoadOptions 
     maxInputBytes: options.maxInputBytes,
     maxOutputBytes: options.maxOutputBytes,
     requiredExports: manifest.exports,
+    sharedMemory: manifest.features.threads,
+    onDispose: releaseThreadScript,
+    prepareModule: options.prepareModule,
     moduleOptions: {
       ...options.moduleOptions,
       locateFile,
       ...(wasmBinary === undefined ? {} : { wasmBinary }),
+      ...(threadScript === undefined ? {} : { mainScriptUrlOrBlob: threadScript }),
     },
   });
-  if (runtime.sharedMemory) {
-    runtime.dispose();
-    throw new WasmAbiError("instantiation", "a single-threaded manifest instantiated shared WebAssembly memory");
-  }
   return Object.freeze({ manifest, runtime });
 }

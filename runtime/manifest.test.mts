@@ -56,12 +56,19 @@ test("manifest validation rejects incompatible ABI, target, capabilities and art
   assert.throws(() => validateManifest(valid(), { leanRevision: "0".repeat(40) }), /Lean revision mismatch/);
 });
 
-test("dynamic and development manifests may declare version-matched module data", () => {
-  const manifest = validateManifest({ ...valid(), profile: "development", moduleData: ["Init.olean", "Init.ir"] });
+test("development module data requires the matching compiler layout", () => {
+  const compiler = {
+    ...valid(), profile: "development", emscriptenVersion: "6.0.9", checksOleanRevision: true, useGmp: false,
+    features: { ...valid().features, threads: true },
+  };
+  const manifest = validateManifest({ ...compiler, moduleData: ["Init.olean", "Init.ir"] });
   assert.deepEqual(manifest.moduleData, ["Init.olean", "Init.ir"]);
   assert.ok(Object.isFrozen(manifest.moduleData));
   assert.throws(
-    () => validateManifest({ ...valid(), profile: "development", moduleData: ["Init.ir", "Init.ir"] }),
+    () => validateManifest({ ...compiler, moduleData: ["Init.ir", "Init.ir"] }),
     /manifest\.moduleData contains duplicates/,
   );
+  assert.throws(() => validateManifest({ ...compiler, useGmp: true }), /non-GMP/);
+  assert.throws(() => validateManifest({ ...compiler, checksOleanRevision: false }), /checked module revisions/);
+  assert.throws(() => validateManifest({ ...compiler, features: valid().features }), /threaded compiler/);
 });

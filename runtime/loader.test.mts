@@ -65,6 +65,30 @@ test("the Emscripten loader exchanges UTF-8 safely across memory growth", async 
   runtime.dispose();
 });
 
+test("module disposal joins Lean work, terminates pthreads and releases loader resources once", async () => {
+  const events: string[] = [];
+  const module = await emscriptenEchoFixture();
+  const runtime = await LeanWasmRuntime.instantiateFactory(async () => ({
+    ...module,
+    _lean_wasm_finalize: () => { events.push("finalize"); },
+    PThread: { terminateAllThreads: () => { events.push("threads"); } },
+  }), { onDispose: () => { events.push("release"); }, sharedMemory: false });
+  runtime.dispose();
+  runtime.dispose();
+  assert.deepEqual(events, ["finalize", "threads", "release"]);
+});
+
+test("shared memory mismatches release pthreads before any Lean initialization", async () => {
+  const events: string[] = [];
+  const module = await emscriptenEchoFixture();
+  await assert.rejects(LeanWasmRuntime.instantiateFactory(async () => ({
+    ...module,
+    _lean_wasm_initialize: () => { events.push("initialize"); return 0; },
+    PThread: { terminateAllThreads: () => { events.push("threads"); } },
+  }), { sharedMemory: true, onDispose: () => { events.push("release"); } }), /shared memory does not match/);
+  assert.deepEqual(events, ["threads", "release"]);
+});
+
 test("the loader reports Lean failures and validates every returned memory span", async () => {
   const failed = await LeanWasmRuntime.instantiateFactory(async () =>
     emscriptenEchoFixture(echoFixture({ callStatus: 17, growMemory: false })));
@@ -321,6 +345,10 @@ test("the AOT loader fails closed for dynamic and development manifests", async 
   await assert.rejects(() => loadLeanWasm({
     ...validManifest(),
     profile: "development",
+    emscriptenVersion: "6.0.9",
+    checksOleanRevision: true,
+    useGmp: false,
+    features: { ...validManifest().features, threads: true },
     moduleData: ["Init.olean", "Init.ir"],
   }, {
     baseUrl: "https://example.test/fixture.manifest.json",
@@ -333,5 +361,5 @@ test("the AOT loader fails closed for dynamic and development manifests", async 
   }, {
     baseUrl: "https://example.test/fixture.manifest.json",
     importModule: async () => { throw new Error("must not import glue"); },
-  }), /does not support shared-memory threaded applications/);
+  }), /threaded applications must load in a cross-origin isolated browser worker/);
 });
