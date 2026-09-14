@@ -55,6 +55,7 @@ wasm_runtime.runtime(
         "@lean-wasm//bazel/lean_wasm:patches/0003-emscripten-os-group-stub-abi.patch",
         "@lean-wasm//bazel/lean_wasm:patches/0004-emscripten-temp-path-stub-abi.patch",
         "@lean-wasm//bazel/lean_wasm:patches/0005-wasm-erased-argument-abi.patch",
+        "@lean-wasm//bazel/lean_wasm:patches/0006-32bit-boxed-values.patch",
     ],
 )
 use_repo(wasm_runtime, "lean_wasm_runtime")

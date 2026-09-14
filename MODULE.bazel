@@ -46,10 +46,53 @@ wasm_runtime.runtime(
         "//bazel/lean_wasm:patches/0003-emscripten-os-group-stub-abi.patch",
         "//bazel/lean_wasm:patches/0004-emscripten-temp-path-stub-abi.patch",
         "//bazel/lean_wasm:patches/0005-wasm-erased-argument-abi.patch",
+        "//bazel/lean_wasm:patches/0006-32bit-boxed-values.patch",
     ],
 )
 use_repo(wasm_runtime, "lean_wasm_runtime")
 register_toolchains("@lean_wasm_runtime//:toolchain", dev_dependency = True)
+
+wasm_runtime.runtime(
+    name = "lean_wasm_threaded_runtime",
+    host_lean = "@lean4_toolchain//:bin/lean",
+    nix_file = "//bazel/lean_wasm:runtime.nix",
+    nix_file_deps = [
+        "//bazel/lean_wasm:patches/0001-emscripten-pthreads-follow-multi-thread.patch",
+        "//bazel/lean_wasm:patches/0002-emscripten-event-loop-stub-abi.patch",
+        "//bazel/lean_wasm:patches/0003-emscripten-os-group-stub-abi.patch",
+        "//bazel/lean_wasm:patches/0004-emscripten-temp-path-stub-abi.patch",
+        "//bazel/lean_wasm:patches/0005-wasm-erased-argument-abi.patch",
+        "//bazel/lean_wasm:patches/0006-32bit-boxed-values.patch",
+    ],
+    profile = "threaded",
+)
+use_repo(wasm_runtime, "lean_wasm_threaded_runtime")
+register_toolchains("@lean_wasm_threaded_runtime//:toolchain", dev_dependency = True)
+
+wasm_runtime.runtime(
+    name = "lean_wasm_compiler_runtime",
+    host_lean = "@lean4_toolchain//:bin/lean",
+    nix_file = "//bazel/lean_wasm:runtime.nix",
+    nix_file_deps = [
+        "//bazel/lean_wasm:patches/0001-emscripten-pthreads-follow-multi-thread.patch",
+        "//bazel/lean_wasm:patches/0002-emscripten-event-loop-stub-abi.patch",
+        "//bazel/lean_wasm:patches/0003-emscripten-os-group-stub-abi.patch",
+        "//bazel/lean_wasm:patches/0004-emscripten-temp-path-stub-abi.patch",
+        "//bazel/lean_wasm:patches/0005-wasm-erased-argument-abi.patch",
+        "//bazel/lean_wasm:patches/0006-32bit-boxed-values.patch",
+    ],
+    profile = "compiler",
+)
+use_repo(wasm_runtime, "lean_wasm_compiler_runtime")
+register_toolchains("@lean_wasm_compiler_runtime//:toolchain", dev_dependency = True)
+
+wasm_runtime.module_data(
+    name = "lean_wasm_modules",
+    host_lean = "@lean4_toolchain//:bin/lean",
+    nix_file = "//bazel/lean_wasm:native32.nix",
+    nix_file_deps = ["//bazel/lean_wasm:patches/0006-32bit-boxed-values.patch"],
+)
+use_repo(wasm_runtime, "lean_wasm_modules")
 
 browsers = use_extension("//bazel/lean_wasm:testing.bzl", "browsers", dev_dependency = True)
 use_repo(browsers, "lean_wasm_browsers")

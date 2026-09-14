@@ -3,6 +3,8 @@
 load(":providers.bzl", "LeanWasmToolchainInfo")
 
 LEAN_WASM_TOOLCHAIN_TYPE = Label("//bazel/lean_wasm:toolchain_type")
+LEAN_WASM_THREADED_TOOLCHAIN_TYPE = Label("//bazel/lean_wasm:threaded_toolchain_type")
+LEAN_WASM_COMPILER_TOOLCHAIN_TYPE = Label("//bazel/lean_wasm:compiler_toolchain_type")
 
 _LINK_INPUT_SUFFIXES = [".a", ".bc", ".o", ".obj"]
 _THREAD_FLAG_FRAGMENTS = [
@@ -55,7 +57,7 @@ def _validate_single_thread_flags(values, attribute):
                 fail(
                     "lean_wasm_toolchain.%s contains %r, which enables shared-memory " %
                     (attribute, value) +
-                    "threading; the implemented profile is single_threaded",
+                    "threading; the selected profile is single_threaded",
                 )
 
 def _lean_wasm_toolchain_impl(ctx):
@@ -70,14 +72,9 @@ def _lean_wasm_toolchain_impl(ctx):
             fail("lean_wasm_toolchain.lean_commit must contain 40 lowercase hexadecimal characters")
     if ctx.attr.runtime_abi != 1:
         fail("lean_wasm_toolchain.runtime_abi must be 1 for the implemented host adapter")
-    if ctx.attr.profile != "single_threaded":
-        fail(
-            "lean_wasm_toolchain profile %r is unavailable; only single_threaded has " %
-            ctx.attr.profile +
-            "a declared output set and browser conformance contract",
-        )
-    _validate_single_thread_flags(ctx.attr.compile_opts, "compile_opts")
-    _validate_single_thread_flags(ctx.attr.linkopts, "linkopts")
+    if ctx.attr.profile == "single_threaded":
+        _validate_single_thread_flags(ctx.attr.compile_opts, "compile_opts")
+        _validate_single_thread_flags(ctx.attr.linkopts, "linkopts")
 
     headers = ctx.files.headers
     init = ctx.files.init
@@ -105,6 +102,7 @@ def _lean_wasm_toolchain_impl(ctx):
     info = LeanWasmToolchainInfo(
         emcc = ctx.attr.emcc[DefaultInfo].files_to_run,
         sha256sum = ctx.attr.sha256sum[DefaultInfo].files_to_run,
+        nm = ctx.attr.nm[DefaultInfo].files_to_run if ctx.attr.nm else None,
         headers = depset(headers),
         include_roots = _include_roots(headers),
         init = depset(init),
@@ -138,6 +136,7 @@ will otherwise fail at emcc's architecture check; callers should expose explicit
 wasm32 targets rather than a host Lean toolchain's lib directory.
 """,
     attrs = {
+        "nm": attr.label(executable = True, cfg = "exec", allow_files = True),
         "emcc": attr.label(
             executable = True,
             cfg = "exec",
@@ -196,8 +195,8 @@ wasm32 targets rather than a host Lean toolchain's lib directory.
         ),
         "profile": attr.string(
             default = "single_threaded",
-            values = ["single_threaded"],
-            doc = "Runtime profile. Threaded output and deployment support is not yet exposed.",
+            values = ["single_threaded", "threaded", "compiler"],
+            doc = "Runtime archive threading mode; applications must select the matching toolchain.",
         ),
         "emscripten_version": attr.string(mandatory = True),
         "lean_version": attr.string(mandatory = True),

@@ -1,0 +1,92 @@
+import { DevelopmentCompilerClient } from "../../runtime/development.mjs";
+
+function element<T extends HTMLElement>(id: string): T {
+  const value = document.getElementById(id);
+  if (!value) throw new Error(`missing #${id}`);
+  return value as T;
+}
+
+const source = element<HTMLTextAreaElement>("source");
+const compile = element<HTMLButtonElement>("compile");
+const reset = element<HTMLButtonElement>("reset");
+const stop = element<HTMLButtonElement>("stop");
+const status = element("status");
+const output = element("diagnostics");
+let client: DevelopmentCompilerClient | undefined;
+let generation = 0;
+
+async function start(): Promise<void> {
+  const version = ++generation;
+  status.textContent = "Loading compiler and module data…";
+  compile.disabled = true;
+  reset.disabled = true;
+  stop.disabled = true;
+  try {
+    const worker = new Worker(new URL("./worker.mjs", import.meta.url), { type: "module" });
+    const modules = new URLSearchParams(location.search).get("libraries") === "full"
+      ? ["init_modules", "std_modules", "lean_modules"] : ["init_modules"];
+    const loaded = await DevelopmentCompilerClient.create(worker, {
+      compilerManifestUrl: new URL("../../lean/LeanWasm/Development/compiler_wasm.manifest.json", import.meta.url).href,
+      moduleManifestUrls: modules.map(name => new URL(`../../lean/LeanWasm/Development/${name}.json`, import.meta.url).href),
+      deadlineMs: 120000,
+    });
+    if (version !== generation) { loaded.dispose(); return; }
+    client = loaded;
+    status.textContent = "Ready";
+    compile.disabled = false;
+    reset.disabled = false;
+    stop.disabled = false;
+  } catch (error) {
+    if (version !== generation) return;
+    status.textContent = "Compiler unavailable";
+    output.textContent = error instanceof Error ? error.message : String(error);
+    reset.disabled = false;
+  }
+}
+
+compile.addEventListener("click", () => {
+  if (!client) return;
+  const version = generation;
+  const active = client;
+  compile.disabled = true;
+  reset.disabled = true;
+  status.textContent = "Checking…";
+  output.textContent = "";
+  void active.compile({ source: source.value, fileName: "Main.lean", deadlineMs: 120000 }).then(result => {
+    if (version !== generation) return;
+    status.textContent = result.accepted ? "Accepted" : "Rejected";
+    output.textContent = result.diagnostics.map(d => `${d.severity} ${d.line}:${d.column + 1}\n${d.message}`).join("\n\n") || result.error;
+    status.dataset.revision = String(result.revision);
+    status.dataset.environments = String(result.cachedEnvironments);
+  }).catch(error => {
+    if (version !== generation) return;
+    status.textContent = "Compiler stopped";
+    output.textContent = error instanceof Error ? error.message : String(error);
+  }).finally(() => {
+    if (version !== generation) return;
+    compile.disabled = active.closed;
+    reset.disabled = false;
+    stop.disabled = active.closed;
+    if (active.closed) client = undefined;
+  });
+});
+
+stop.addEventListener("click", () => {
+  generation += 1;
+  client?.dispose();
+  client = undefined;
+  status.textContent = "Stopped";
+  compile.disabled = true;
+  reset.disabled = false;
+  stop.disabled = true;
+});
+
+reset.addEventListener("click", () => {
+  client?.dispose();
+  client = undefined;
+  output.textContent = "";
+  void start();
+});
+
+window.addEventListener("pagehide", () => client?.dispose(), { once: true });
+void start();

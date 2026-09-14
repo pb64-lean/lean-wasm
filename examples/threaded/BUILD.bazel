@@ -1,0 +1,62 @@
+load("@rules_lean//lean:defs.bzl", "lean_library")
+load("@aspect_rules_ts//ts:defs.bzl", "ts_project")
+load("//bazel/lean_wasm:defs.bzl", "lean_wasm_threaded_binary")
+load("//bazel/lean_wasm:testing.bzl", "browser_test")
+
+lean_library(
+    name = "Threads",
+    visibility = ["//:__pkg__"],
+    srcs = ["Threads.lean"],
+    strip_module_prefix = "examples/threaded",
+)
+
+lean_wasm_threaded_binary(
+    name = "threads_wasm",
+    lean = ":Threads",
+    entry_module = "Threads",
+    dispatch_function = "lean_wasm_threads_dispatch",
+    dispatch_mode = "io",
+    uses_lean_api = False,
+    worker_count = 2,
+)
+
+ts_project(
+    name = "worker_ts",
+    srcs = ["worker.mts"],
+    declaration = True,
+    extends = "//:tsconfig",
+    transpiler = "tsc",
+    tsconfig = {},
+    deps = ["//runtime:runtime_ts"],
+)
+
+ts_project(
+    name = "browser_test_ts",
+    testonly = True,
+    srcs = ["browser.test.mts"],
+    declaration = True,
+    extends = "//:tsconfig",
+    transpiler = "tsc",
+    tsconfig = {},
+    deps = [
+        "//:node_modules/@types/node",
+        "//:node_modules/playwright-core",
+        "//testing:browser",
+        "//testing:static_server",
+    ],
+)
+
+browser_test(
+    name = "browser_test",
+    size = "medium",
+    src = "browser.test.mjs",
+    data = [
+        "index.html",
+        ":browser_test_ts",
+        ":worker_ts",
+        ":threads_wasm",
+        "//runtime",
+        "//testing:browser",
+        "//testing:static_server",
+    ],
+)

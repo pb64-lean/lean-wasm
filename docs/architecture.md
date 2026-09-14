@@ -29,7 +29,7 @@ manifest.json ── identifies ──> Emscripten module factory (.mjs)
 ```
 
 `.olean` and `.ir` remain build inputs. They are deployment inputs only for the
-separate dynamic or development profiles.
+separate development profile; native dynamic modules are compiled Wasm.
 
 ## Stable application ABI
 
@@ -109,18 +109,30 @@ Manifest, Emscripten glue, and Wasm downloads also have configurable limits
 which are enforced while their response streams are read. The defaults are 1,
 64, and 512 MiB respectively.
 
-DOM event listeners remain application-adapter owned in this profile. The current
-wire is a one-request/one-completion protocol and has no safe way to push an
-unbounded event stream into synchronous Lean or to define reentrancy. A generic
-listener operation needs a bounded event queue, a pull or subscription protocol,
-event-payload schemas, overflow behavior, and scope-driven listener cancellation;
-the runtime does not claim those semantics before they are implemented.
+`LeanWasm.Application.Description` owns initialization, state transitions, views,
+effect continuations and subscription decoders. These functions and the model
+stay in the Wasm heap. The browser receives versioned frames, scoped operations
+and generation-tagged binding IDs through the byte-span ABI. It sends event
+snapshots and effect completions back to the resident dispatcher.
 
-The current AOT dispatcher is synchronous. Asynchronous browser work is performed
-by the TypeScript capability or worker layers and fed back into an application's
-explicit state machine. Disposing a worker rejects pending calls and aborts
-cooperative handlers. JavaScript cannot interrupt a synchronous Lean invocation;
-long computations should run in a worker that the host can terminate.
+`LeanApplicationClient` serializes commands through a bounded queue. Effects
+execute concurrently, but their completions enter that same queue. A replaced or
+cancelled effect cannot update a newer continuation. Subscription changes remove
+old listeners, and disposal cancels work and releases handles. Overflow is an
+explicit error. Browser events do not synchronously reenter Lean while it is
+already executing a transition.
+
+Each individual Lean invocation is synchronous. The scheduler supports asynchronous
+application behavior through continuations; it does not suspend arbitrary native
+blocking `IO`. Long computations belong in workers. A host can terminate a worker
+when cooperative cancellation cannot interrupt a synchronous invocation.
+
+The sibling `lean-web` module supplies the UI framework. Its Wasm backend uses
+these resident applications with the existing semantic HTML representation,
+incremental renderer, forms, routing, stylesheets and native server. Event handlers
+remain Lean closures; the wire carries binding addresses rather than function
+implementations. The backend shares the existing DOM host rather than duplicating
+a UI framework inside the execution runtime.
 
 The virtual filesystem adapter refers to an Emscripten-mounted filesystem. It
 does not grant access to the user's host filesystem. Fetch and WebSockets are the
@@ -133,13 +145,25 @@ libraries are outside the application profile.
 | --- | --- | --- |
 | AOT application | Implemented | Static module graph, generated Emscripten factory and wasm32 module; no Lean module data in the browser. |
 | Worker-hosted AOT | Implemented | The same application runtime behind correlated binary worker requests, cancellation and explicit disposal. |
-| Shared-memory threads | Unavailable | Requires a separately built runtime, cross-origin isolation and scheduling/deadlock conformance. |
-| Dynamic modules | Contract only | Requires executable module-data loading, symbol resolution, initializer tracking and exact ABI validation. |
-| Browser development | Contract only | Requires the compiler/elaborator/kernel bundle and exact `.olean`/`.ir` artifact set described separately. |
+| Shared-memory threads | Implemented, opt-in | Separate pthread runtime, bounded worker pool, worker-only loading, cross-origin isolation and explicit shutdown. |
+| Dynamic modules | Implemented, opt-in | Separately served native Wasm modules against a declared main-module import set, with digest/ABI validation and one-time initialization. |
+| Browser development | Implemented, opt-in | Persistent compiler worker with parser, elaborator, kernel, interpreter and exact 32-bit `.olean`/`.ir` module packs. |
 | Direct JavaScript backend | Out of scope | Would require a new LCNF backend and compatible value, arithmetic, string, ownership and exception semantics. |
 
-The AOT loader rejects non-application manifests. This prevents a manifest from
-claiming support that its loader does not implement.
+`loadLeanWasm` defaults to application loading. Dynamic and development engines
+require an explicit matching `expected.profile`. Shared-memory profiles load in
+a dedicated worker on a secure, cross-origin isolated origin. Their server must
+supply COOP and COEP headers; localhost development is supported. The loader
+checks actual shared memory before initializing Lean and terminates the pthread
+pool during disposal.
+
+Dynamic applications declare side libraries at build time. The build extracts
+their actual Wasm imports, exports those symbols from the host, and packages
+each side module against the final host digest. This avoids exporting every
+compiler helper and exceeding browser limits. A side module may be downloaded
+later, but it must match that declared ABI. Modules stay linked until the host
+worker is disposed; arbitrary native-library loading and safe unloading are not
+provided.
 
 ## Assurance boundary
 
@@ -152,6 +176,12 @@ and catches a real `IO` exception before the runtime accepts calls. Chromium
 tests execute this report, the typed
 asynchronous host protocol, and an interactive Lean reducer through the generated
 deployment.
+
+Dynamic string inputs also exercise character-list conversion and reconstruction.
+This found an upstream 32-bit boxing error: the empty list was represented as a
+boxed `UInt32` instead of a scalar constructor. The runtime patch also gives shell
+exit values their proper `UInt32` unboxing. The same fixes apply to the native
+32-bit module producer and the Wasm runtime.
 
 These tests establish concrete compatibility evidence. They do not prove the C
 backend, Emscripten, Blink, or the host adapter correct. A visual theorem still

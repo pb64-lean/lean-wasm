@@ -1,0 +1,68 @@
+load("@aspect_rules_ts//ts:defs.bzl", "ts_project")
+load("@aspect_rules_js//js:defs.bzl", "js_binary")
+load("@bazel_lib//lib:copy_to_directory.bzl", "copy_to_directory")
+load("//bazel/lean_wasm:testing.bzl", "browser_test")
+
+ts_project(
+    name = "client_ts",
+    srcs = ["client.mts", "worker.mts"],
+    declaration = True,
+    extends = "//:tsconfig",
+    transpiler = "tsc",
+    tsconfig = {},
+    deps = ["//runtime:runtime_ts"],
+)
+
+ts_project(
+    name = "browser_test_ts",
+    testonly = True,
+    srcs = ["browser.test.mts"],
+    declaration = True,
+    extends = "//:tsconfig",
+    transpiler = "tsc",
+    tsconfig = {},
+    deps = ["//:node_modules/@types/node", "//:node_modules/playwright-core", "//testing:browser", "//testing:static_server"],
+)
+
+browser_test(
+    name = "browser_test",
+    size = "large",
+    src = "browser.test.mjs",
+    data = [
+        ":browser_test_ts",
+        ":site",
+        "//testing:browser",
+        "//testing:static_server",
+    ],
+)
+
+copy_to_directory(
+    name = "site",
+    srcs = [
+        "index.html",
+        ":client_ts",
+        "//lean/LeanWasm/Development:compiler_wasm",
+        "//lean/LeanWasm/Development:init_modules",
+        "//lean/LeanWasm/Development:std_modules",
+        "//lean/LeanWasm/Development:lean_modules",
+        "//runtime",
+    ],
+    include_srcs_patterns = ["**/*.html", "**/*.mjs", "**/*.wasm", "**/*.json", "**/*.gz"],
+    root_paths = [],
+)
+
+ts_project(
+    name = "serve_ts",
+    srcs = ["serve.mts"],
+    declaration = True,
+    extends = "//:tsconfig",
+    transpiler = "tsc",
+    tsconfig = {},
+    deps = ["//:node_modules/@types/node", "//testing:static_server"],
+)
+
+js_binary(
+    name = "serve",
+    entry_point = "serve.mjs",
+    data = [":serve_ts", ":site", "//testing:static_server"],
+)

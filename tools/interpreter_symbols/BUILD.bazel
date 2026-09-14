@@ -4,6 +4,7 @@ package(default_visibility = ["//bazel/lean_wasm:__subpackages__"])
 
 lean_binary(
     name = "interpreter_symbols",
-    srcs = ["Main.lean"],
+    srcs = ["InterpreterSymbols.lean"],
     strip_module_prefix = "tools/interpreter_symbols",
+    visibility = ["//:__pkg__", "//bazel/lean_wasm:__subpackages__"],
 )

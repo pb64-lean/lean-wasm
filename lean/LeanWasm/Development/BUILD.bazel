@@ -1,0 +1,49 @@
+load("@rules_lean//lean:defs.bzl", "lean_library", "lean_test")
+load("//bazel/lean_wasm:defs.bzl", "lean_wasm_compiler_binary", "lean_wasm_module_bundle")
+
+package(default_visibility = ["//visibility:public"])
+
+lean_library(
+    name = "Service",
+    srcs = ["Service.lean"],
+    strip_module_prefix = "lean",
+    deps = ["//lean/LeanWasm:Development"],
+)
+
+lean_test(
+    name = "service_test",
+    srcs = ["ServiceTest.lean"],
+    strip_module_prefix = "lean",
+    deps = [":Service"],
+)
+
+lean_wasm_compiler_binary(
+    name = "compiler_wasm",
+    lean = ":Service",
+    entry_module = "LeanWasm.Development.Service",
+    dispatch_function = "lean_wasm_development_dispatch",
+    dispatch_mode = "io",
+    initial_memory_mb = 256,
+    maximum_memory_mb = 4096,
+    stack_size_mb = 16,
+    worker_count = 2,
+    capabilities = ["virtual-filesystem"],
+)
+
+lean_wasm_module_bundle(
+    name = "init_modules",
+    srcs = ["@lean_wasm_modules//:init"],
+    lean_revision = "24bef91f9a20a45f074729e869461d374687de1c",
+)
+
+lean_wasm_module_bundle(
+    name = "std_modules",
+    srcs = ["@lean_wasm_modules//:std"],
+    lean_revision = "24bef91f9a20a45f074729e869461d374687de1c",
+)
+
+lean_wasm_module_bundle(
+    name = "lean_modules",
+    srcs = ["@lean_wasm_modules//:lean"],
+    lean_revision = "24bef91f9a20a45f074729e869461d374687de1c",
+)

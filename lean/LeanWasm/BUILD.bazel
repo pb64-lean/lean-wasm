@@ -38,5 +38,4 @@ lean_library(
     name = "Development",
     srcs = ["Development.lean"],
     strip_module_prefix = "lean",
-    deps = [":Core"],
 )

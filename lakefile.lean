@@ -12,10 +12,19 @@ lean_lib LeanWasm where
   srcDir := "lean"
   roots := #[`LeanWasm]
 
-/-- Development-profile contracts are isolated from the default AOT library. -/
+/-- Compiler hosting is separate from the default AOT library. -/
 lean_lib LeanWasmDevelopment where
   srcDir := "lean"
-  roots := #[`LeanWasm.Development]
+  roots := #[`LeanWasm.Development, `LeanWasm.Development.Service]
+
+lean_exe development_service_test where
+  srcDir := "lean"
+  root := `LeanWasm.Development.ServiceTest
+  supportInterpreter := true
+
+lean_exe application_test where
+  srcDir := "lean"
+  root := `LeanWasm.ApplicationTest
 
 lean_exe conformance where
   srcDir := "examples/conformance"
@@ -25,10 +34,6 @@ lean_exe conformance where
 lean_exe conformance_test where
   srcDir := "examples/conformance"
   root := `Test
-
-lean_exe development_profile_test where
-  srcDir := "examples/development-profile"
-  root := `DevelopmentProfileTest
 
 lean_lib CounterExample where
   srcDir := "examples/counter"

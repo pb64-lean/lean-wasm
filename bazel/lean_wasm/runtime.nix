@@ -1,4 +1,4 @@
-{ hostLean }:
+{ hostLean, threaded ? false, compiler ? false }:
 
 let
   nixpkgsRevision = "02f5696b0e6097e589076d886b317b83ff0437d7";
@@ -19,10 +19,16 @@ let
     url = "https://github.com/libuv/libuv/archive/refs/tags/v1.48.0.tar.gz";
     sha256 = "0cwgqmymp7ignx4i12agdaw8xg70p9m5ginirfk2c2c01zdkl9cc";
   };
-in
-assert pkgs.emscripten.version == "6.0.9";
-pkgs.stdenvNoCC.mkDerivation {
-  pname = "lean-wasm-runtime";
+  # Generated Lean libraries are independent of the C++ runtime fixes. Keep
+  # that expensive build reusable when only the runtime implementation changes.
+  buildRuntime = { compiler, patchedRuntime }:
+  let
+    applicationRuntime = if compiler || patchedRuntime then buildRuntime {
+      compiler = false;
+      patchedRuntime = false;
+    } else null;
+  in pkgs.stdenvNoCC.mkDerivation {
+  pname = "lean-wasm-runtime" + pkgs.lib.optionalString threaded "-threaded" + pkgs.lib.optionalString compiler "-compiler";
   version = "4.31.0-pre-${builtins.substring 0 7 leanRevision}";
   dontUnpack = true;
   dontConfigure = true;
@@ -48,7 +54,10 @@ pkgs.stdenvNoCC.mkDerivation {
     patch -d source -p1 < ${./patches/0004-emscripten-temp-path-stub-abi.patch}
     patch -d source -p1 < ${./patches/0005-wasm-erased-argument-abi.patch}
 
-    # ExternalProject may not fetch during a Nix build. Keep upstream's own
+    ${pkgs.lib.optionalString patchedRuntime "patch -d source -p1 < ${./patches/0006-32bit-boxed-values.patch}\n"}${pkgs.lib.optionalString compiler ''
+      substituteInPlace source/src/CMakeLists.txt \
+        --replace-fail 'set(GIT_SHA1 "")' 'set(GIT_SHA1 "${leanRevision}")'
+    ''}# ExternalProject may not fetch during a Nix build. Keep upstream's own
     # Emscripten libuv patch, but feed it the fixed v1.48.0 source tarball.
     substituteInPlace source/src/CMakeLists.txt \
       --replace-fail \
@@ -81,10 +90,10 @@ pkgs.stdenvNoCC.mkDerivation {
       -DPREV_STAGE=${hostLean} \
       -DUSE_GMP=OFF \
       -DUSE_MIMALLOC=OFF \
-      -DMULTI_THREAD=OFF \
+      -DMULTI_THREAD=${if threaded then "ON" else "OFF"} \
       -DMMAP=OFF \
       -DUSE_LAKE=OFF \
-      -DCHECK_OLEAN_VERSION=OFF \
+      -DCHECK_OLEAN_VERSION=${if compiler then "ON" else "OFF"} \
       -DCMAKE_BUILD_TYPE=Release \
       -DWFAIL=OFF \
       -DCMAKE_MAKE_PROGRAM=${pkgs.gnumake}/bin/make \
@@ -109,21 +118,22 @@ pkgs.stdenvNoCC.mkDerivation {
     # runtime profile to executable Init, Std, and Lean archives;
     # make_stdlib would additionally build Leanc and LeanIR for a
     # compiler-hosting profile.
+    ${pkgs.lib.optionalString (!compiler && !patchedRuntime) ''
     ${pkgs.gnumake}/bin/make \
       -C source/src \
       -f "$PWD/build/stdlib.make" \
       -j''${NIX_BUILD_CORES:-1} \
       LEAN_BASH=${pkgs.runtimeShell} \
       Init Std Lean
-    runHook postBuild
+    ''}runHook postBuild
   '';
 
   installPhase = ''
     runHook preInstall
     mkdir -p "$out/bin" "$out/include/lean" "$out/lib"
-    cp build/lib/lean/libInit.a "$out/lib/"
-    cp build/lib/lean/libStd.a "$out/lib/"
-    cp build/lib/lean/libLean.a "$out/lib/"
+    cp ${if compiler || patchedRuntime then "${applicationRuntime}/lib" else "build/lib/lean"}/libInit.a "$out/lib/"
+    cp ${if compiler || patchedRuntime then "${applicationRuntime}/lib" else "build/lib/lean"}/libStd.a "$out/lib/"
+    cp ${if compiler || patchedRuntime then "${applicationRuntime}/lib" else "build/lib/lean"}/libLean.a "$out/lib/"
     cp build/lib/lean/libleancpp.a "$out/lib/"
     cp build/lib/lean/libleanrt.a "$out/lib/"
     cp build/libuv/src/libuv/libuv.a "$out/lib/"
@@ -146,4 +156,8 @@ EOF
     printf '%s\n' '1' > "$out/runtime-abi"
     runHook postInstall
   '';
-}
+  };
+in
+assert pkgs.emscripten.version == "6.0.9";
+assert !compiler || threaded;
+buildRuntime { inherit compiler; patchedRuntime = true; }

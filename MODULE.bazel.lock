@@ -195,8 +195,8 @@
   "moduleExtensions": {
     "//bazel/lean_wasm:extensions.bzl%lean_wasm": {
       "general": {
-        "bzlTransitiveDigest": "HqKexk3rDgTTvTKzUX9o2inQtSybciH5OnoC0duEFv8=",
-        "usagesDigest": "vU/kfW1nHXo3XoqdA+h8DpU2isZXkgGUcNQ0Zju8ftw=",
+        "bzlTransitiveDigest": "90fN83imqViJmq3bLzKrMjO/4p8PYoYUYdWPjCxF2Pk=",
+        "usagesDigest": "2sYHnhAFPjqqP3TuUSPfm6uSUXny6i1t9bo7DvqIwYs=",
         "recordedFileInputs": {},
         "recordedDirentsInputs": {},
         "envVariables": {},
@@ -210,9 +210,53 @@
                 "@@//bazel/lean_wasm:patches/0002-emscripten-event-loop-stub-abi.patch",
                 "@@//bazel/lean_wasm:patches/0003-emscripten-os-group-stub-abi.patch",
                 "@@//bazel/lean_wasm:patches/0004-emscripten-temp-path-stub-abi.patch",
-                "@@//bazel/lean_wasm:patches/0005-wasm-erased-argument-abi.patch"
+                "@@//bazel/lean_wasm:patches/0005-wasm-erased-argument-abi.patch",
+                "@@//bazel/lean_wasm:patches/0006-32bit-boxed-values.patch"
               ],
-              "host_lean": "@@rules_lean++lean+lean4_toolchain//:bin/lean"
+              "host_lean": "@@rules_lean++lean+lean4_toolchain//:bin/lean",
+              "profile": "single_threaded"
+            }
+          },
+          "lean_wasm_threaded_runtime": {
+            "repoRuleId": "@@//bazel/lean_wasm:repositories.bzl%lean_wasm_nix_runtime_repository",
+            "attributes": {
+              "nix_file": "@@//bazel/lean_wasm:runtime.nix",
+              "nix_file_deps": [
+                "@@//bazel/lean_wasm:patches/0001-emscripten-pthreads-follow-multi-thread.patch",
+                "@@//bazel/lean_wasm:patches/0002-emscripten-event-loop-stub-abi.patch",
+                "@@//bazel/lean_wasm:patches/0003-emscripten-os-group-stub-abi.patch",
+                "@@//bazel/lean_wasm:patches/0004-emscripten-temp-path-stub-abi.patch",
+                "@@//bazel/lean_wasm:patches/0005-wasm-erased-argument-abi.patch",
+                "@@//bazel/lean_wasm:patches/0006-32bit-boxed-values.patch"
+              ],
+              "host_lean": "@@rules_lean++lean+lean4_toolchain//:bin/lean",
+              "profile": "threaded"
+            }
+          },
+          "lean_wasm_compiler_runtime": {
+            "repoRuleId": "@@//bazel/lean_wasm:repositories.bzl%lean_wasm_nix_runtime_repository",
+            "attributes": {
+              "nix_file": "@@//bazel/lean_wasm:runtime.nix",
+              "nix_file_deps": [
+                "@@//bazel/lean_wasm:patches/0001-emscripten-pthreads-follow-multi-thread.patch",
+                "@@//bazel/lean_wasm:patches/0002-emscripten-event-loop-stub-abi.patch",
+                "@@//bazel/lean_wasm:patches/0003-emscripten-os-group-stub-abi.patch",
+                "@@//bazel/lean_wasm:patches/0004-emscripten-temp-path-stub-abi.patch",
+                "@@//bazel/lean_wasm:patches/0005-wasm-erased-argument-abi.patch",
+                "@@//bazel/lean_wasm:patches/0006-32bit-boxed-values.patch"
+              ],
+              "host_lean": "@@rules_lean++lean+lean4_toolchain//:bin/lean",
+              "profile": "compiler"
+            }
+          },
+          "lean_wasm_modules": {
+            "repoRuleId": "@@//bazel/lean_wasm:repositories.bzl%lean_wasm_module_repository",
+            "attributes": {
+              "host_lean": "@@rules_lean++lean+lean4_toolchain//:bin/lean",
+              "nix_file": "@@//bazel/lean_wasm:native32.nix",
+              "nix_file_deps": [
+                "@@//bazel/lean_wasm:patches/0006-32bit-boxed-values.patch"
+              ]
             }
           }
         },

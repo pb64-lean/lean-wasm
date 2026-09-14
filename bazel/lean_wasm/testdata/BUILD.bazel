@@ -9,18 +9,21 @@ lean_library(
     name = "json_dispatcher",
     srcs = ["JsonDispatcher.lean"],
     strip_module_prefix = package_name(),
+    visibility = ["//:__pkg__"],
 )
 
 lean_library(
     name = "init_dispatcher",
     srcs = ["InitDispatcher.lean"],
     strip_module_prefix = package_name(),
+    visibility = ["//:__pkg__"],
 )
 
 lean_library(
     name = "io_dispatcher",
     srcs = ["IoDispatcher.lean"],
     strip_module_prefix = package_name(),
+    visibility = ["//:__pkg__"],
 )
 
 lean_wasm_binary(
