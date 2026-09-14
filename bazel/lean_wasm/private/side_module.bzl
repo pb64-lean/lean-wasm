@@ -1,4 +1,4 @@
-"""Builds Lean code as an Emscripten side module for the development runtime."""
+"""Builds Lean code as an Emscripten side module for a dynamic or development runtime."""
 
 load("@aspect_rules_js//js:libs.bzl", "js_binary_lib")
 load("@rules_lean//lean:defs.bzl", "LeanInfo")
@@ -419,7 +419,7 @@ def _side_module_impl(ctx):
 
 lean_wasm_side_module = rule(
     implementation = _side_module_impl,
-    doc = "Binds a side library to an exact development main bundle for separate deployment.",
+    doc = "Binds a side library to an exact dynamic or development main bundle for separate deployment.",
     attrs = {
         "library": attr.label(mandatory = True, providers = [LeanWasmSideLibraryInfo]),
         "main": attr.label(mandatory = True, providers = [LeanWasmBundleInfo]),

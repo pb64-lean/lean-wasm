@@ -27,28 +27,30 @@ use `-O3`, LTO, and section garbage collection. `optimization` can select
 ## Toolchain profiles
 
 The Bzlmod extension can materialize three separately registered toolchains.
-Each profile has its own toolchain type so choosing a single-threaded target
-does not build or resolve the threaded/compiler closures.
+Each profile has its own toolchain type, which prevents a target from resolving
+an incompatible runtime. Consumer roots should register only the profiles they
+use; this repository registers all three because its test suite covers all three.
 
 ```starlark
 wasm_runtime = use_extension(
-    "//bazel/lean_wasm:extensions.bzl",
+    "@lean-wasm//bazel/lean_wasm:extensions.bzl",
     "lean_wasm",
     dev_dependency = True,
 )
 
 lean_wasm_patches = [
-    "//bazel/lean_wasm:patches/0001-emscripten-pthreads-follow-multi-thread.patch",
-    "//bazel/lean_wasm:patches/0002-emscripten-event-loop-stub-abi.patch",
-    "//bazel/lean_wasm:patches/0003-emscripten-os-group-stub-abi.patch",
-    "//bazel/lean_wasm:patches/0004-emscripten-temp-path-stub-abi.patch",
-    "//bazel/lean_wasm:patches/0005-wasm-erased-argument-abi.patch",
+    "@lean-wasm//bazel/lean_wasm:patches/0001-emscripten-pthreads-follow-multi-thread.patch",
+    "@lean-wasm//bazel/lean_wasm:patches/0002-emscripten-event-loop-stub-abi.patch",
+    "@lean-wasm//bazel/lean_wasm:patches/0003-emscripten-os-group-stub-abi.patch",
+    "@lean-wasm//bazel/lean_wasm:patches/0004-emscripten-temp-path-stub-abi.patch",
+    "@lean-wasm//bazel/lean_wasm:patches/0005-wasm-erased-argument-abi.patch",
+    "@lean-wasm//bazel/lean_wasm:patches/0006-32bit-boxed-values.patch",
 ]
 
 wasm_runtime.runtime(
     name = "lean_wasm_runtime",
     host_lean = "@lean4_toolchain//:bin/lean",
-    nix_file = "//bazel/lean_wasm:runtime.nix",
+    nix_file = "@lean-wasm//bazel/lean_wasm:runtime.nix",
     nix_file_deps = lean_wasm_patches,
 )
 use_repo(wasm_runtime, "lean_wasm_runtime")
@@ -58,7 +60,7 @@ wasm_runtime.runtime(
     name = "lean_wasm_threaded_runtime",
     profile = "threaded",
     host_lean = "@lean4_toolchain//:bin/lean",
-    nix_file = "//bazel/lean_wasm:runtime.nix",
+    nix_file = "@lean-wasm//bazel/lean_wasm:runtime.nix",
     nix_file_deps = lean_wasm_patches,
 )
 use_repo(wasm_runtime, "lean_wasm_threaded_runtime")
@@ -68,7 +70,7 @@ wasm_runtime.runtime(
     name = "lean_wasm_compiler_runtime",
     profile = "compiler",
     host_lean = "@lean4_toolchain//:bin/lean",
-    nix_file = "//bazel/lean_wasm:runtime.nix",
+    nix_file = "@lean-wasm//bazel/lean_wasm:runtime.nix",
     nix_file_deps = lean_wasm_patches,
 )
 use_repo(wasm_runtime, "lean_wasm_compiler_runtime")
@@ -80,8 +82,8 @@ pins the Lean revision, Emscripten/nixpkgs closure, and libuv source, then
 builds commit-matched `libInit.a`, `libStd.a`, `libLean.a`, `libleanrt.a`,
 `libleancpp.a`, and the supported libuv subset for wasm32. It also exposes the
 matching headers, `emcc`, `llvm-nm`, and `sha256sum` as declared toolchain
-inputs. Generated C is rejected before compilation when the host `rules_lean`
-toolchain reports a different Lean revision.
+inputs. The final link is rejected when the host `rules_lean` toolchain reports
+a different Lean revision.
 
 The profile-specific runtime properties are:
 
@@ -107,7 +109,7 @@ Lean `String -> String` definition with `@[export ...]` has the expected pure
 ABI:
 
 ```starlark
-load("//bazel/lean_wasm:defs.bzl", "lean_wasm_binary")
+load("@lean-wasm//bazel/lean_wasm:defs.bzl", "lean_wasm_binary")
 
 lean_wasm_binary(
     name = "counter_wasm",
@@ -199,7 +201,7 @@ main module and additional generated Lean C:
 
 ```starlark
 load(
-    "//bazel/lean_wasm:defs.bzl",
+    "@lean-wasm//bazel/lean_wasm:defs.bzl",
     "lean_wasm_dynamic_binary",
     "lean_wasm_side_library",
     "lean_wasm_side_module",
@@ -271,7 +273,8 @@ installation by the development runtime:
 wasm_runtime.module_data(
     name = "lean_wasm_modules",
     host_lean = "@lean4_toolchain//:bin/lean",
-    nix_file = "//bazel/lean_wasm:native32.nix",
+    nix_file = "@lean-wasm//bazel/lean_wasm:native32.nix",
+    nix_file_deps = ["@lean-wasm//bazel/lean_wasm:patches/0006-32bit-boxed-values.patch"],
 )
 use_repo(wasm_runtime, "lean_wasm_modules")
 
@@ -288,7 +291,7 @@ only the module packs it chooses to install.
 
 ## Deployment and assurance boundary
 
-The TypeScript runtime authenticates manifests and artifacts, enforces bounded
+The TypeScript runtime validates manifests and artifact digests, enforces bounded
 input/output sizes, checks every Wasm memory span before copying, and owns
 initialization/finalization. Threaded, dynamic, and development profiles need a
 worker plus `Cross-Origin-Opener-Policy: same-origin` and

@@ -5,6 +5,7 @@ LeanWasmToolchainInfo = provider(
     fields = {
         "emcc": "FilesToRunProvider for the selected Emscripten compiler.",
         "sha256sum": "FilesToRunProvider for a SHA-256 digest tool with coreutils-compatible output.",
+        "nm": "Optional emnm executable for compiler and dynamic-module symbol exports.",
         "headers": "depset[File] containing the Lean runtime headers.",
         "include_roots": "List of execution-root paths passed to emcc with -I.",
         "init": "depset[File] containing the wasm32 Init archive or objects.",
@@ -16,7 +17,7 @@ LeanWasmToolchainInfo = provider(
         "linkopts": "List of flags used for the final Emscripten link.",
         "execution_requirements": "Execution requirements applied to Emscripten and revision-check actions.",
         "environment": "Emscripten ENVIRONMENT setting.",
-        "profile": "Runtime profile; currently always single_threaded.",
+        "profile": "Runtime profile: single_threaded, threaded, or compiler.",
         "emscripten_version": "Pinned Emscripten version represented by this toolchain.",
         "lean_version": "Pinned Lean version represented by Init, Std, Lean, and the runtime.",
         "lean_commit": "Exact Lean source commit represented by Init, Std, Lean, and the runtime.",
