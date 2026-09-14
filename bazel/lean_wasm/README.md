@@ -52,9 +52,9 @@ See the executable [external consumer](../../integration/consumer/BUILD.bazel)
 for the complete target and its
 [MODULE.bazel](../../integration/consumer/MODULE.bazel) for root toolchain
 setup. The [threaded worker](../../examples/threaded/worker.mts) shows the
-minimal `loadLeanWasm` / `invokeText` / `dispose` lifecycle, while the
-[counter client](../../examples/counter/client.mts) includes host effects and
-browser integration.
+minimal `loadLeanWasm` / `invokeText` / `dispose` lifecycle. For Lean-authored
+webpages, use the sibling lean-web framework's `wasm_application` rule; it
+generates the host integration from a Lean component and application declaration.
 
 ## Toolchains
 

@@ -34,11 +34,3 @@ lean_exe conformance where
 lean_exe conformance_test where
   srcDir := "examples/conformance"
   root := `Test
-
-lean_lib CounterExample where
-  srcDir := "examples/counter"
-  roots := #[`Counter]
-
-lean_exe counter_test where
-  srcDir := "examples/counter"
-  root := `CounterTest

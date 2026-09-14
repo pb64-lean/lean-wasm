@@ -31,7 +31,6 @@ lean_lsp_server(
         "//bazel/lean_wasm/testdata:json_dispatcher",
         "//examples/conformance:conformance",
         "//examples/conformance:conformance_test",
-        "//examples/counter:counter_test",
         "//examples/dynamic:side",
         "//examples/threaded:Threads",
         "//lean:LeanWasm",

@@ -2,18 +2,22 @@
 
 Compile Lean 4 applications to browser WebAssembly using Lean's C backend and
 an Emscripten build of its runtime. TypeScript adapters provide browser I/O.
-The sibling lean-web framework uses this runtime for its Wasm backend.
+The sibling [lean-web](../lean-web) framework supplies Lean-authored pages,
+components, stylesheets, and native serving on top of this runtime.
 
 ## Development
 
 Requires Bazel and Nix. The build pins and caches its Lean and Emscripten toolchains.
 
+The interactive counter and Workspace examples live in
+[lean-web](../lean-web/examples). Run the counter from that repository:
+
 ```sh
-bazel run //examples/counter:serve
+bazel run //examples/Counter:serve -- 8765
 ```
 
-Open <http://127.0.0.1:8080/examples/counter/>. The server binds to `0.0.0.0`;
-set `PORT` to change the port.
+Open <http://localhost:8765/examples/counter>. The native Lean server binds to
+`0.0.0.0`.
 
 Run the native, Wasm, and browser tests:
 

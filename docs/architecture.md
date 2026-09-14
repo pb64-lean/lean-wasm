@@ -77,12 +77,15 @@ Wasm or explicitly linked Emscripten JavaScript.
 ## Web-framework boundary
 
 The sibling `lean-web` project supplies semantic HTML, rendering, components,
-forms, routing, stylesheets, and serving. Its current Wasm adapter invokes Lean
-on the main thread and sends a complete serialized view to the DOM renderer after
-each transition. Worker placement, incremental view messages, server-rendered
-hydration, broader component effects, and component-level subscriptions remain
-integration work; the generic `lean-wasm` application runtime already supports
-worker invocation, typed effects, and subscriptions.
+forms, routing, stylesheets, documents, and native serving. Its `wasm_application`
+build rule generates the dispatch export and browser entry from a Lean application
+declaration. Execution can run in a worker or on the main thread. Components use
+typed, composable effect interpreters for browser calls, HTTP, and subscriptions.
+
+The adapter sends a complete serialized view to the DOM renderer after each
+transition. The renderer preserves keyed elements, controls, and event bindings.
+Incremental view messages and server-rendered hydration are separate work from
+this client-rendered application path.
 
 Lean application theorems do not verify the C/Emscripten toolchain, DOM adapter,
 or browser rendering.
