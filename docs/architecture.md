@@ -134,6 +134,14 @@ remain Lean closures; the wire carries binding addresses rather than function
 implementations. The backend shares the existing DOM host rather than duplicating
 a UI framework inside the execution runtime.
 
+The framework's current UI adapter invokes Wasm on the main thread and sends a
+complete serialized view to the incremental DOM renderer. Its component effect
+adapter supports HTTP; component-level subscriptions require further adaptation
+and are explicitly rejected, even though the underlying runtime supports
+subscriptions. The Wasm UI backend performs client rendering without server-view
+hydration. Worker placement, incremental view messages and broader framework
+effects remain separate integration work.
+
 The virtual filesystem adapter refers to an Emscripten-mounted filesystem. It
 does not grant access to the user's host filesystem. Fetch and WebSockets are the
 appropriate browser transports; native TCP, process creation, and dynamic native
