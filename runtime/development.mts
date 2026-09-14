@@ -539,7 +539,17 @@ function response(source: string): DevelopmentResponse {
 }
 
 function serviceRequest(operation: string, fields: Record<string, unknown> = {}): Uint8Array<ArrayBuffer> {
-  return encoder.encode(JSON.stringify({ operation, ...fields }));
+  // Lean's derived `FromJson` requires every structure member even when the
+  // Lean structure declaration supplies construction defaults.
+  return encoder.encode(JSON.stringify({
+    operation,
+    source: "",
+    fileName: "<browser>",
+    libraryRoot: "/lean",
+    maxHeartbeats: 200000,
+    maxRecDepth: 1000,
+    ...fields,
+  }));
 }
 
 /** Typed client for the dedicated compiler worker. A deadline breach always terminates the worker. */

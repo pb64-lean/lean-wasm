@@ -139,6 +139,7 @@ type Listener = (event: MessageEvent<unknown>) => void;
 class FakeCompilerWorker {
   readonly listeners = new Map<string, Set<EventListenerOrEventListenerObject>>();
   readonly operations: string[] = [];
+  readonly requests: Record<string, unknown>[] = [];
   ignoreCompile = false;
   terminated = false;
 
@@ -167,7 +168,8 @@ class FakeCompilerWorker {
     }
     const message = parseWorkerMessage(value);
     if (message === null || message.kind !== "request") return;
-    const request = JSON.parse(decoder.decode(message.body)) as { operation: string; source?: string };
+    const request = JSON.parse(decoder.decode(message.body)) as Record<string, unknown> & { operation: string; source?: string };
+    this.requests.push(request);
     this.operations.push(request.operation);
     if (request.operation === "compile" && this.ignoreCompile) return;
     const response: DevelopmentResponse = {
@@ -213,6 +215,9 @@ test("development compiler client initializes once and serializes typed commands
   assert.equal(left.diagnostics[0]?.message, "#check Nat");
   assert.equal(right.diagnostics[0]?.message, "#check String");
   assert.deepEqual(worker.operations, ["initialize", "compile", "compile"]);
+  assert.deepEqual(Object.keys(worker.requests[0]!).sort(), [
+    "fileName", "libraryRoot", "maxHeartbeats", "maxRecDepth", "operation", "source",
+  ]);
   await client.status();
   await client.reset();
   assert.deepEqual(worker.operations.slice(-2), ["status", "reset"]);
