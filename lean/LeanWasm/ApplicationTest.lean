@@ -85,15 +85,22 @@ def testMain : IO Unit := do
 
   let duplicate ← runtime.dispatch completion
   check (contains duplicate "stale, duplicate, or unknown") "duplicate completion was accepted"
+  let queued ← runtime.dispatch (
+    "{\"version\":1,\"kind\":\"event\",\"session\":\"test\"," ++
+    "\"bindingId\":\"1\",\"generation\":\"1\",\"payload\":{\"type\":\"click\"}}")
+  check (contains queued "\"count\":\"8\"") "queued event binding was not retained"
+  let released ← runtime.dispatch
+    "{\"version\":1,\"kind\":\"release\",\"session\":\"test\",\"bindingIds\":[\"1\"]}"
+  check (contains released "\"kind\":\"released\"") "binding release was not acknowledged"
   let stale ← runtime.dispatch (
     "{\"version\":1,\"kind\":\"event\",\"session\":\"test\"," ++
     "\"bindingId\":\"1\",\"generation\":\"1\",\"payload\":{\"type\":\"click\"}}")
-  check (contains stale "stale or unknown") "stale event binding was accepted"
+  check (contains stale "stale or unknown") "released event binding was accepted"
 
   let clicked ← runtime.dispatch (
     "{\"version\":1,\"kind\":\"event\",\"session\":\"test\"," ++
-    "\"bindingId\":\"2\",\"generation\":\"2\",\"payload\":{\"type\":\"click\"}}")
-  check (contains clicked "\"count\":\"8\"") "event decoder did not update the model"
+    "\"bindingId\":\"3\",\"generation\":\"3\",\"payload\":{\"type\":\"click\"}}")
+  check (contains clicked "\"count\":\"9\"") "event decoder did not update the model"
   let scheduled ← runtime.dispatch
     "{\"version\":1,\"kind\":\"dispatch\",\"session\":\"test\",\"payload\":\"requestClock\"}"
   check (contains scheduled "\"requestId\":\"2\"") "second effect was not scheduled"
@@ -112,7 +119,7 @@ def testMain : IO Unit := do
     "\"scope\":{\"slot\":5,\"generation\":3},\"payload\":\"1\"}")
   check (contains reinitialized "\"requestId\":\"3\"")
     "effect IDs were reused across application sessions"
-  check (contains reinitialized "\"bindingId\":\"6\"")
+  check (contains reinitialized "\"bindingId\":\"7\"")
     "binding IDs were reused across application sessions"
 
   let dispatcher ← Application.Runtime.createDispatcher description

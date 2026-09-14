@@ -5,6 +5,7 @@ import {
   decodeApplicationResponse,
   encodeEventCommand,
   encodeInitializeCommand,
+  encodeReleaseCommand,
 } from "./application-protocol.mjs";
 
 const scope = { slot: 3, generation: 7 };
@@ -54,5 +55,12 @@ test("command encoders preserve opaque payloads and validate generation IDs", ()
   assert.deepEqual(JSON.parse(encodeEventCommand("s", "2", "3", { type: "click" })), {
     version: 1, kind: "event", session: "s", bindingId: "2", generation: "3", payload: { type: "click" },
   });
+  assert.deepEqual(JSON.parse(encodeReleaseCommand("s", ["2", "3"])), {
+    version: 1, kind: "release", session: "s", bindingIds: ["2", "3"],
+  });
+  assert.deepEqual(decodeApplicationResponse('{"version":1,"kind":"released","session":"s"}'), {
+    version: 1, kind: "released", session: "s",
+  });
   assert.throws(() => encodeEventCommand("s", "-1", "3", null), /canonical/);
+  assert.throws(() => encodeReleaseCommand("s", ["2", "2"]), /duplicate/);
 });

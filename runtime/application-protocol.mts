@@ -53,6 +53,12 @@ export interface ApplicationDisposed {
   readonly cancellations: readonly string[];
 }
 
+export interface ApplicationReleased {
+  readonly version: typeof APPLICATION_PROTOCOL_VERSION;
+  readonly kind: "released";
+  readonly session: string;
+}
+
 export interface ApplicationRemoteError {
   readonly version: typeof APPLICATION_PROTOCOL_VERSION;
   readonly kind: "error";
@@ -62,6 +68,7 @@ export interface ApplicationRemoteError {
 
 export type ApplicationResponse<View = unknown, Output = unknown> =
   | ApplicationFrame<View, Output>
+  | ApplicationReleased
   | ApplicationDisposed
   | ApplicationRemoteError;
 
@@ -204,6 +211,14 @@ export function decodeApplicationResponse<View = unknown, Output = unknown>(
       cancellations: stringArray(input.cancellations, "application disposed response.cancellations", resolved.maxEffects),
     });
   }
+  if (preliminary.kind === "released") {
+    const input = record(parsed, "application released response", ["version", "kind", "session"]);
+    return Object.freeze({
+      version: APPLICATION_PROTOCOL_VERSION,
+      kind: "released",
+      session: text(input.session, "application released response.session", 256, false),
+    });
+  }
   if (preliminary.kind !== "frame") {
     throw new ApplicationProtocolError("malformed", `application response kind ${preliminary.kind} is unsupported`);
   }
@@ -290,3 +305,14 @@ export function encodeCompletionCommand(session: string, completion: HostComplet
 }
 
 export function encodeDisposeCommand(session: string): string { return encode("dispose", session); }
+
+export function encodeReleaseCommand(session: string, bindingIds: readonly string[]): string {
+  const seen = new Set<string>();
+  const encoded = bindingIds.map((value, index) => {
+    const bindingId = parseUInt64(value, `bindingIds[${index}]`).toString();
+    if (seen.has(bindingId)) throw new TypeError(`bindingIds contains duplicate ID ${bindingId}`);
+    seen.add(bindingId);
+    return bindingId;
+  });
+  return encode("release", session, { bindingIds: encoded });
+}

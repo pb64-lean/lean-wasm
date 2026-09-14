@@ -74,6 +74,10 @@ test("the application client binds events and cancels scoped effects through gen
       assert.deepEqual(payload.target, { value: "5" });
       return frame("scheduler-test", scope!, ++revision, { cancel: true, subscription: true });
     }
+    if (command.kind === "release") {
+      assert.deepEqual(command.bindingIds, ["1"]);
+      return JSON.stringify({ version: 1, kind: "released", session: "scheduler-test" });
+    }
     if (command.kind === "dispose") {
       return JSON.stringify({ version: 1, kind: "disposed", session: "scheduler-test", cancellations: [] });
     }
@@ -88,10 +92,10 @@ test("the application client binds events and cancels scoped effects through gen
   const click = new Event("click", { cancelable: true });
   element.dispatchEvent(click);
   assert.equal(click.defaultPrevented, true);
-  await eventually(() => commands.filter(kind => kind === "event").length === 1 && client.activeEffects === 0);
+  await eventually(() => commands.includes("release") && client.activeEffects === 0);
   assert.equal(client.activeEffects, 0);
   await new Promise(resolve => setTimeout(resolve, 0));
-  assert.deepEqual(commands, ["initialize", "event"]);
+  assert.deepEqual(commands, ["initialize", "event", "release"]);
   assert.deepEqual(errors, []);
   await client.dispose();
   await provider.dispose();
@@ -131,6 +135,9 @@ test("application subscriptions can target the owning document and window", asyn
     const command = JSON.parse(source) as Record<string, unknown>;
     if (command.kind === "initialize") scope = command.scope;
     if (command.kind === "event") events.push(command.payload as Record<string, unknown>);
+    if (command.kind === "release") {
+      return JSON.stringify({ version: 1, kind: "released", session: "global-events" });
+    }
     if (command.kind === "dispose") {
       return JSON.stringify({ version: 1, kind: "disposed", session: "global-events", cancellations: [] });
     }
@@ -144,6 +151,53 @@ test("application subscriptions can target the owning document and window", asyn
   await eventually(() => events.length === 2);
   assert.deepEqual(events.map(event => event.type), ["visibilitychange", "resize"]);
   assert.ok(events.every(event => !("target" in event)));
+  await client.dispose();
+  await provider.dispose();
+});
+
+test("captured subscription events run before their binding generation is released", async () => {
+  const provider = new BrowserEffectProvider({}, { allowedCapabilities: [] });
+  const element = new FakeElement();
+  const commands: Array<{ kind: string; bindingId?: unknown; bindingIds?: unknown }> = [];
+  let scope: { slot: number; generation: number } | undefined;
+  let revision = 0;
+  let finishDispatch: (() => void) | undefined;
+  const dispatchGate = new Promise<void>(resolve => { finishDispatch = resolve; });
+  const client = new LeanApplicationClient(async source => {
+    const command = JSON.parse(source) as Record<string, unknown>;
+    commands.push({ kind: String(command.kind), bindingId: command.bindingId, bindingIds: command.bindingIds });
+    if (command.kind === "initialize") {
+      scope = command.scope as typeof scope;
+      return frame("binding-queue", scope!, ++revision, { subscription: true });
+    }
+    if (command.kind === "dispatch") {
+      await dispatchGate;
+      return frame("binding-queue", scope!, ++revision, { subscription: true });
+    }
+    if (command.kind === "event") {
+      return frame("binding-queue", scope!, ++revision, { subscription: true });
+    }
+    if (command.kind === "release") {
+      return JSON.stringify({ version: 1, kind: "released", session: "binding-queue" });
+    }
+    if (command.kind === "dispose") {
+      return JSON.stringify({ version: 1, kind: "disposed", session: "binding-queue", cancellations: [] });
+    }
+    throw new Error(`unexpected ${String(command.kind)}`);
+  }, provider, {
+    session: "binding-queue", root: new FakeRoot(element) as unknown as ParentNode,
+  });
+
+  await client.initialize(null);
+  const dispatch = client.dispatch(null);
+  element.dispatchEvent(new Event("click"));
+  finishDispatch!();
+  await dispatch;
+  await eventually(() => commands.filter(command => command.kind === "release").length === 2);
+  assert.deepEqual(commands.map(command => command.kind), ["initialize", "dispatch", "event", "release", "release"]);
+  assert.equal(commands[2]?.bindingId, "1");
+  assert.deepEqual(commands[3]?.bindingIds, ["1"]);
+  assert.deepEqual(commands[4]?.bindingIds, ["2"]);
   await client.dispose();
   await provider.dispose();
 });
@@ -208,6 +262,54 @@ test("effect completion re-enters Lean through the same queue exactly once", asy
   assert.deepEqual(commands, ["initialize", "complete"]);
   assert.deepEqual(frames, [1, 2]);
   assert.equal(client.activeEffects, 0);
+  await client.dispose();
+  await provider.dispose();
+});
+
+test("a queued effect completion is discarded when an earlier frame cancels it", async () => {
+  let finishTimer: (() => void) | undefined;
+  const provider = new BrowserEffectProvider({
+    timer: {
+      sleep() { return new Promise<void>(resolve => { finishTimer = resolve; }); },
+    },
+  }, { allowedCapabilities: ["timer"] });
+  let scope: { slot: number; generation: number } | undefined;
+  let finishDispatch: (() => void) | undefined;
+  let dispatchStarted: (() => void) | undefined;
+  const dispatchGate = new Promise<void>(resolve => { finishDispatch = resolve; });
+  const started = new Promise<void>(resolve => { dispatchStarted = resolve; });
+  const commands: string[] = [];
+  const errors: unknown[] = [];
+  let revision = 0;
+  const client = new LeanApplicationClient(async source => {
+    const command = JSON.parse(source) as Record<string, unknown>;
+    commands.push(String(command.kind));
+    if (command.kind === "initialize") {
+      scope = command.scope as typeof scope;
+      return frame("cancel-before-complete", scope!, ++revision, { effect: true });
+    }
+    if (command.kind === "dispatch") {
+      dispatchStarted!();
+      await dispatchGate;
+      return frame("cancel-before-complete", scope!, ++revision, { cancel: true });
+    }
+    if (command.kind === "dispose") {
+      return JSON.stringify({ version: 1, kind: "disposed", session: "cancel-before-complete", cancellations: [] });
+    }
+    throw new Error(`unexpected ${String(command.kind)}`);
+  }, provider, { session: "cancel-before-complete", onError: error => errors.push(error) });
+
+  await client.initialize(null);
+  const dispatch = client.dispatch(null);
+  await started;
+  finishTimer!();
+  await eventually(() => client.queuedCommands === 1);
+  finishDispatch!();
+  await dispatch;
+  await eventually(() => client.queuedCommands === 0);
+  assert.deepEqual(commands, ["initialize", "dispatch"]);
+  assert.equal(client.activeEffects, 0);
+  assert.deepEqual(errors, []);
   await client.dispose();
   await provider.dispose();
 });

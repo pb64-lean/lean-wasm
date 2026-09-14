@@ -9,6 +9,7 @@ import {
   encodeDisposeCommand,
   encodeEventCommand,
   encodeInitializeCommand,
+  encodeReleaseCommand,
 } from "./application-protocol.mjs";
 import type {
   ApplicationDisposed,
@@ -291,10 +292,13 @@ export class LeanApplicationClient<View = unknown, Output = unknown> {
       this.#effects.delete(requestId);
       this.#provider.cancel(requestId);
     }
-    // Invalidate old closures before rendering can synchronously emit an event.
-    this.#removeSubscriptions();
-    this.#options.onFrame?.(frame);
-    this.#installSubscriptions(frame.subscriptions);
+    const retiredBindings = this.#removeSubscriptions();
+    try {
+      this.#options.onFrame?.(frame);
+      this.#installSubscriptions(frame.subscriptions);
+    } finally {
+      this.#releaseBindings(retiredBindings);
+    }
     for (const output of frame.outputs) this.#options.onOutput?.(output, frame);
 
     for (const effect of frame.effects) {
@@ -321,12 +325,23 @@ export class LeanApplicationClient<View = unknown, Output = unknown> {
 
   async #completeEffect(requestId: string, token: symbol, completion: HostCompletionWire): Promise<void> {
     if (this.#effects.get(requestId) !== token || this.#disposing || this.#disposed) return;
-    this.#effects.delete(requestId);
     await this.#enqueue(async () => {
+      if (this.#effects.get(requestId) !== token || this.#disposing || this.#disposed) return;
+      this.#effects.delete(requestId);
       const response = await this.#call(encodeCompletionCommand(this.#session, completion));
       if (response.kind !== "frame") throw new ApplicationProtocolError("malformed", "completion did not return a frame");
       this.#acceptFrame(response);
     }, true);
+  }
+
+  #releaseBindings(bindingIds: readonly string[]): void {
+    if (bindingIds.length === 0 || this.#disposing || this.#disposed) return;
+    void this.#enqueue(async () => {
+      const response = await this.#call(encodeReleaseCommand(this.#session, bindingIds));
+      if (response.kind !== "released") {
+        throw new ApplicationProtocolError("malformed", "binding release did not return an acknowledgement");
+      }
+    }, true).catch(error => this.#report(error));
   }
 
   #installSubscriptions(sources: readonly ApplicationSubscriptionWire[]): void {
@@ -379,13 +394,16 @@ export class LeanApplicationClient<View = unknown, Output = unknown> {
     }
   }
 
-  #removeSubscriptions(): void {
+  #removeSubscriptions(): readonly string[] {
+    const bindingIds: string[] = [];
     for (const installed of this.#subscriptions.values()) {
+      bindingIds.push(installed.source.bindingId);
       installed.target.removeEventListener(installed.source.eventType, installed.listener, {
         capture: installed.source.options.capture,
       });
     }
     this.#subscriptions.clear();
+    return bindingIds;
   }
 
   #report(error: unknown): void {
