@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
+import { networkInterfaces } from "node:os";
 import { resolve } from "node:path";
 import test from "node:test";
 import type { Browser, Page } from "playwright-core";
@@ -114,10 +115,20 @@ async function exerciseCounter(page: Page): Promise<void> {
   await page.locator("#increment").click();
   await page.locator('#application[data-count="2"]').waitFor();
   assert.equal(await page.locator("#count").textContent(), "2");
+  await page.locator("#step").fill("0");
+  await page.locator("#step").press("Enter");
+  await page.locator("#step").blur();
+  await page.locator("#application-error").waitFor({ state: "visible" });
+  assert.match(await page.locator("#application-error").textContent() ?? "",
+    /step must be between 1 and 1000/);
+  assert.equal(await page.locator("#application").getAttribute("data-count"), "2");
+  assert.equal(await page.locator("#application").getAttribute("data-step"), "1");
+  assert.equal(await page.locator("#summary").textContent(), "Count 2; step 1");
   await page.locator("#step").fill("7");
   await page.locator("#step").press("Enter");
   await page.locator("#step").blur();
   await page.locator('#application[data-step="7"]').waitFor();
+  await page.locator("#application-error").waitFor({ state: "hidden" });
   await page.locator("#decrement").click();
   await page.locator('#application[data-count="-5"]').waitFor();
   assert.equal(await page.locator("#count").textContent(), "-5");
@@ -137,6 +148,23 @@ const requestsFor = (requests: readonly string[], hostname: string, suffix: stri
 const manifestResponse = (page: Page) => page.waitForResponse(response =>
   new URL(response.url()).pathname.endsWith("/counter_wasm.manifest.json"));
 
+function observeManifestResponse(page: Page): ReturnType<typeof manifestResponse> {
+  const response = manifestResponse(page);
+  // The caller awaits the original promise. This immediate branch only prevents a navigation
+  // failure from turning its later response timeout into an unrelated unhandled rejection.
+  void response.catch(() => undefined);
+  return response;
+}
+
+function externalIPv4Hostname(): string {
+  for (const addresses of Object.values(networkInterfaces())) {
+    for (const address of addresses ?? []) {
+      if (address.family === "IPv4" && !address.internal) return address.address;
+    }
+  }
+  throw new Error("counter browser test requires a non-internal IPv4 interface for insecure HTTP");
+}
+
 async function assertManifestTransferFinished(responsePromise: ReturnType<typeof manifestResponse>): Promise<void> {
   const response = await responsePromise;
   assert.equal(response.status(), 200);
@@ -144,11 +172,29 @@ async function assertManifestTransferFinished(responsePromise: ReturnType<typeof
     "the manifest response body must finish before the page and its abort scope are closed");
 }
 
+async function navigateFromSlashless(page: Page, applicationUrl: URL, engine: string): Promise<void> {
+  const requested = new URL(applicationUrl);
+  requested.pathname = requested.pathname.replace(/\/$/, "");
+  requested.searchParams.set("engine", engine.toLowerCase());
+  const expected = new URL(applicationUrl);
+  expected.search = requested.search;
+  const navigation = await page.goto(requested.href, { waitUntil: "load" });
+  assert.equal(navigation?.status(), 200);
+  assert.equal(page.url(), expected.href);
+  const redirectedRequest = navigation?.request().redirectedFrom();
+  assert.equal(redirectedRequest?.url(), requested.href);
+  const redirect = await redirectedRequest?.response();
+  assert.equal(redirect?.status(), 308);
+  const location = redirect?.headers()["location"];
+  assert.equal(location === undefined ? undefined : new URL(location, requested).href, expected.href,
+    "the directory redirect must preserve the query and add the canonical trailing slash");
+}
+
 async function exerciseEngine(
   name: string,
   launch: () => Promise<Browser>,
   applicationUrl: URL,
-  includeInsecureHost: boolean,
+  insecureHostname: string,
   diagnostic: (message: string) => void,
 ): Promise<void> {
   const browser = await launch();
@@ -159,6 +205,12 @@ async function exerciseEngine(
     browserContext.on("request", request => requests.push(request.url()));
     browserContext.on("requestfailed", request => {
       const message = `${name}: ${request.url()}: ${request.failure()?.errorText ?? "request failed"}`;
+      errors.push(message);
+      diagnostic(message);
+    });
+    browserContext.on("response", response => {
+      if (response.status() < 400) return;
+      const message = `${name}: HTTP ${response.status()} for ${response.url()}`;
       errors.push(message);
       diagnostic(message);
     });
@@ -179,9 +231,8 @@ async function exerciseEngine(
     const trustedPage = await browserContext.newPage();
     trustedPage.setDefaultTimeout(20_000);
     observeErrors(trustedPage);
-    const trustedManifest = manifestResponse(trustedPage);
-    const trustedNavigation = await trustedPage.goto(applicationUrl.href, { waitUntil: "load" });
-    assert.equal(trustedNavigation?.status(), 200);
+    const trustedManifest = observeManifestResponse(trustedPage);
+    await navigateFromSlashless(trustedPage, applicationUrl, name);
     await assertReady(trustedPage);
     await exerciseCounter(trustedPage);
     await assertManifestTransferFinished(trustedManifest);
@@ -194,36 +245,29 @@ async function exerciseEngine(
       url.endsWith("/examples/counter/counter_wasm.wasm")).length, 1);
     await trustedPage.close();
 
-    const hostnames = ["127.0.0.1"];
-    if (includeInsecureHost) {
-      const insecureUrl = new URL(applicationUrl.href);
-      insecureUrl.hostname = "0.0.0.0";
-      const insecurePage = await browserContext.newPage();
-      await insecurePage.setViewportSize({ width: 375, height: 812 });
-      insecurePage.setDefaultTimeout(20_000);
-      observeErrors(insecurePage);
-      const insecureManifest = manifestResponse(insecurePage);
-      const insecureNavigation = await insecurePage.goto(insecureUrl.href, { waitUntil: "load" });
-      assert.equal(insecureNavigation?.status(), 200);
-      assert.equal(await insecurePage.evaluate(() => globalThis.isSecureContext), false);
-      assert.equal(await insecurePage.evaluate(() => globalThis.crypto?.subtle === undefined), true);
-      await assertReady(insecurePage);
-      const insecureWorkers = insecurePage.workers().filter(worker =>
-        worker.url().endsWith("/examples/counter/worker.mjs"));
-      assert.equal(insecureWorkers.length, 1);
-      assert.equal(await insecureWorkers[0]!.evaluate(() => globalThis.crypto?.subtle === undefined), true,
-        "the runtime worker must exercise the portable SHA-256 fallback");
-      await insecurePage.locator("#increment").click();
-      await insecurePage.locator('#application[data-count="1"]').waitFor();
-      assert.equal(await insecurePage.locator("#count").textContent(), "1");
-      await assertManifestTransferFinished(insecureManifest);
-      await insecurePage.close();
-      hostnames.push("0.0.0.0");
-    }
+    const insecureUrl = new URL(applicationUrl.href);
+    insecureUrl.hostname = insecureHostname;
+    const insecurePage = await browserContext.newPage();
+    await insecurePage.setViewportSize({ width: 375, height: 812 });
+    insecurePage.setDefaultTimeout(20_000);
+    observeErrors(insecurePage);
+    const insecureManifest = observeManifestResponse(insecurePage);
+    await navigateFromSlashless(insecurePage, insecureUrl, name);
+    assert.equal(await insecurePage.evaluate(() => globalThis.isSecureContext), false);
+    assert.equal(await insecurePage.evaluate(() => globalThis.crypto?.subtle === undefined), true);
+    await assertReady(insecurePage);
+    const insecureWorkers = insecurePage.workers().filter(worker =>
+      worker.url().endsWith("/examples/counter/worker.mjs"));
+    assert.equal(insecureWorkers.length, 1);
+    assert.equal(await insecureWorkers[0]!.evaluate(() => globalThis.crypto?.subtle === undefined), true,
+      "the runtime worker must exercise the portable SHA-256 fallback");
+    await exerciseCounter(insecurePage);
+    await assertManifestTransferFinished(insecureManifest);
+    await insecurePage.close();
 
     assert.deepEqual(errors, []);
     assert.equal(requests.some(url => /\.(lean|olean|ir|c)$/.test(new URL(url).pathname)), false);
-    for (const hostname of hostnames) {
+    for (const hostname of ["127.0.0.1", insecureHostname]) {
       assert.equal(requestsFor(requests, hostname, "/counter_wasm.manifest.json").length, 1);
       assert.equal(requestsFor(requests, hostname, "/counter_wasm.wasm").length, 1,
         "verified Wasm bytes must be reused for instantiation");
@@ -246,13 +290,14 @@ test("the runnable server executes the Lean counter in Chromium, Firefox, and We
   assert.equal((await fetch(origin + "/runtime/index.mts")).status, 404);
 
   const tools = await browserTools();
+  const insecureHostname = externalIPv4Hostname();
   const diagnostic = (message: string): void => context.diagnostic(message);
   await exerciseEngine("Chromium", () => tools.chromium.launch({ headless: true }),
-    server.applicationUrl, true, diagnostic);
+    server.applicationUrl, insecureHostname, diagnostic);
   await exerciseEngine("Firefox", () => tools.firefox.launch({ headless: true }),
-    server.applicationUrl, false, diagnostic);
+    server.applicationUrl, insecureHostname, diagnostic);
   await exerciseEngine("WebKit", () => tools.webkit.launch({ headless: true }),
-    server.applicationUrl, false, diagnostic);
+    server.applicationUrl, insecureHostname, diagnostic);
 
   const processExit = await server.stop();
   assert.deepEqual(processExit, { code: 0, signal: null }, server.output());

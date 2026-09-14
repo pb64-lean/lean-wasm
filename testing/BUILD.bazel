@@ -1,4 +1,4 @@
-load("@aspect_rules_js//js:defs.bzl", "js_library")
+load("@aspect_rules_js//js:defs.bzl", "js_library", "js_test")
 load("@aspect_rules_ts//ts:defs.bzl", "ts_project")
 
 package(default_visibility = ["//visibility:public"])
@@ -16,6 +16,30 @@ ts_project(
 js_library(
     name = "static_server",
     srcs = [":static_server_ts"],
+)
+
+ts_project(
+    name = "static_server_test_ts",
+    testonly = True,
+    srcs = ["static-server.test.mts"],
+    declaration = True,
+    extends = "//:tsconfig",
+    transpiler = "tsc",
+    tsconfig = {},
+    deps = [
+        ":static_server_ts",
+        "//:node_modules/@types/node",
+    ],
+)
+
+js_test(
+    name = "static_server_test",
+    size = "small",
+    data = [
+        ":static_server",
+        ":static_server_test_ts",
+    ],
+    entry_point = "static-server.test.mjs",
 )
 
 ts_project(

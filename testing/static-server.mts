@@ -45,6 +45,17 @@ function requestPath(root: string, url: URL): string | undefined {
   return candidate === root || candidate.startsWith(root + sep) ? candidate : undefined;
 }
 
+function requestUrl(target: string | undefined): URL | undefined {
+  if (target === undefined || !target.startsWith("/")) return undefined;
+  try { return new URL("http://localhost" + target); }
+  catch { return undefined; }
+}
+
+function directoryLocation(url: URL): string {
+  const pathname = "/" + url.pathname.replace(/^\/+/, "");
+  return pathname + "/" + url.search;
+}
+
 export async function serveStatic(rootUrl: URL, options: StaticServerOptions = {}): Promise<StaticServer> {
   const root = resolve(fileURLToPath(rootUrl));
   const host = options.host ?? "127.0.0.1";
@@ -56,13 +67,27 @@ export async function serveStatic(rootUrl: URL, options: StaticServerOptions = {
         response.writeHead(405, { Allow: "GET, HEAD" }).end();
         return;
       }
-      const url = new URL(request.url ?? "/", "http://localhost");
+      const url = requestUrl(request.url);
+      if (url === undefined) {
+        response.writeHead(403).end("Forbidden");
+        return;
+      }
       let path = requestPath(root, url);
       if (path === undefined) {
         response.writeHead(403).end("Forbidden");
         return;
       }
-      if ((await stat(path)).isDirectory()) path = resolve(path, "index.html");
+      if ((await stat(path)).isDirectory()) {
+        if (!url.pathname.endsWith("/")) {
+          response.writeHead(308, {
+            "Cache-Control": "no-store",
+            "Content-Length": 0,
+            Location: directoryLocation(url),
+          }).end();
+          return;
+        }
+        path = resolve(path, "index.html");
+      }
       const body = await readFile(path);
       response.writeHead(200, {
         "Cache-Control": "no-store",
