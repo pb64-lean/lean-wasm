@@ -332,23 +332,23 @@ export async function connectLeanApplicationWorker(
 ): Promise<LeanApplicationWorkerConnection> {
   if (worker === null || typeof worker !== "object" || typeof worker.postMessage !== "function" ||
       typeof worker.terminate !== "function") throw new TypeError("application worker is invalid");
-  const loadedManifest = await loadLeanWasmManifest(source, {
-    baseUrl: options.baseUrl,
-    fetch: options.fetch,
-    signal: options.signal,
-    maxManifestBytes: options.maxManifestBytes,
-    expected: { ...options.expected, profile: "application" },
-  });
-  const manifest = loadedManifest.manifest;
-  const token = newToken();
-  const initialization: WorkerInitialization = {
-    protocol: APPLICATION_WORKER_PROTOCOL,
-    kind: "initialize",
-    token,
-    manifest,
-    baseUrl: loadedManifest.baseUrl?.href ?? null,
-  };
   try {
+    const loadedManifest = await loadLeanWasmManifest(source, {
+      baseUrl: options.baseUrl,
+      fetch: options.fetch,
+      signal: options.signal,
+      maxManifestBytes: options.maxManifestBytes,
+      expected: { ...options.expected, profile: "application" },
+    });
+    const manifest = loadedManifest.manifest;
+    const token = newToken();
+    const initialization: WorkerInitialization = {
+      protocol: APPLICATION_WORKER_PROTOCOL,
+      kind: "initialize",
+      token,
+      manifest,
+      baseUrl: loadedManifest.baseUrl?.href ?? null,
+    };
     const readyPromise = waitForWorkerReady(
       worker,
       token,

@@ -124,6 +124,21 @@ test("application worker startup rejects mismatched, failed, and silent workers"
   }
 });
 
+test("manifest fetch and validation failures terminate the owned worker", async () => {
+  for (const mode of ["fetch", "invalid"] as const) {
+    const worker = new FakeBrowserWorker();
+    await assert.rejects(connectLeanApplicationWorker(worker as unknown as Worker,
+      "https://example.test/application.manifest.json", {
+        fetch: async () => {
+          if (mode === "fetch") throw new Error("manifest unavailable");
+          return new Response("{}", { headers: { "content-type": "application/json" } });
+        },
+      }));
+    assert.equal(worker.terminated, 1);
+    assert.deepEqual(worker.sent, []);
+  }
+});
+
 class FakeWorkerGlobal {
   readonly posted: unknown[] = [];
   readonly #listeners = new Set<(event: MessageEvent<unknown>) => void>();
