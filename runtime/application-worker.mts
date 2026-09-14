@@ -90,6 +90,34 @@ function positiveInteger(value: number | undefined, fallback: number, label: str
   return result;
 }
 
+async function withinStartupDeadline<Result>(
+  timeout: number,
+  signal: AbortSignal | undefined,
+  action: (signal: AbortSignal) => Promise<Result>,
+): Promise<Result> {
+  if (signal?.aborted) throw abortReason(signal);
+  const controller = new AbortController();
+  let rejectDeadline!: (reason: unknown) => void;
+  const deadline = new Promise<never>((_resolve, reject) => { rejectDeadline = reject; });
+  const stop = (reason: unknown): void => {
+    if (controller.signal.aborted) return;
+    controller.abort(reason);
+    rejectDeadline(reason);
+  };
+  const aborted = (): void => stop(abortReason(signal!));
+  const timer = setTimeout(() => stop(new WorkerProtocolError(
+    "startup-timeout", "application worker initialization exceeded its deadline",
+  )), timeout);
+  signal?.addEventListener("abort", aborted, { once: true });
+  if (signal?.aborted) aborted();
+  try {
+    return await Promise.race([action(controller.signal), deadline]);
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", aborted);
+  }
+}
+
 function plain(value: unknown, label: string): Record<string, unknown> {
   if (value === null || typeof value !== "object" || Array.isArray(value)) {
     throw new WorkerProtocolError("invalid-startup", `${label} must be an object`);
@@ -333,47 +361,49 @@ export async function connectLeanApplicationWorker(
   if (worker === null || typeof worker !== "object" || typeof worker.postMessage !== "function" ||
       typeof worker.terminate !== "function") throw new TypeError("application worker is invalid");
   try {
-    const loadedManifest = await loadLeanWasmManifest(source, {
-      baseUrl: options.baseUrl,
-      fetch: options.fetch,
-      signal: options.signal,
-      maxManifestBytes: options.maxManifestBytes,
-      expected: { ...options.expected, profile: "application" },
+    const timeout = positiveInteger(options.startupDeadlineMs, defaultStartupDeadline, "startupDeadlineMs");
+    return await withinStartupDeadline(timeout, options.signal, async signal => {
+      const loadedManifest = await loadLeanWasmManifest(source, {
+        baseUrl: options.baseUrl,
+        fetch: options.fetch,
+        signal,
+        maxManifestBytes: options.maxManifestBytes,
+        expected: { ...options.expected, profile: "application" },
+      });
+      const manifest = loadedManifest.manifest;
+      const token = newToken();
+      const initialization: WorkerInitialization = {
+        protocol: APPLICATION_WORKER_PROTOCOL,
+        kind: "initialize",
+        token,
+        manifest,
+        baseUrl: loadedManifest.baseUrl?.href ?? null,
+      };
+      const response = await waitForWorkerReady(
+        worker,
+        token,
+        timeout,
+        () => worker.postMessage(initialization),
+        signal,
+      );
+      if (response.kind === "failure") {
+        throw new WorkerProtocolError(response.code, response.message);
+      }
+      const digests = manifest.sha256!;
+      if (response.manifestId !== manifest.id || response.glueSha256 !== digests.glue ||
+          response.wasmSha256 !== digests.wasm || !sameRuntimeInfo(response.runtimeInfo, manifest)) {
+        throw new WorkerProtocolError("startup-mismatch", "application worker loaded a different runtime bundle");
+      }
+      return new LeanApplicationWorkerConnection(
+        manifest,
+        response.runtimeInfo,
+        new WorkerClient(browserWorkerTransport(worker), {
+          maxMessageBytes: options.maxMessageBytes,
+          ownWorker: true,
+        }),
+        options.shutdownDeadlineMs,
+      );
     });
-    const manifest = loadedManifest.manifest;
-    const token = newToken();
-    const initialization: WorkerInitialization = {
-      protocol: APPLICATION_WORKER_PROTOCOL,
-      kind: "initialize",
-      token,
-      manifest,
-      baseUrl: loadedManifest.baseUrl?.href ?? null,
-    };
-    const readyPromise = waitForWorkerReady(
-      worker,
-      token,
-      positiveInteger(options.startupDeadlineMs, defaultStartupDeadline, "startupDeadlineMs"),
-      () => worker.postMessage(initialization),
-      options.signal,
-    );
-    const response = await readyPromise;
-    if (response.kind === "failure") {
-      throw new WorkerProtocolError(response.code, response.message);
-    }
-    const digests = manifest.sha256!;
-    if (response.manifestId !== manifest.id || response.glueSha256 !== digests.glue ||
-        response.wasmSha256 !== digests.wasm || !sameRuntimeInfo(response.runtimeInfo, manifest)) {
-      throw new WorkerProtocolError("startup-mismatch", "application worker loaded a different runtime bundle");
-    }
-    return new LeanApplicationWorkerConnection(
-      manifest,
-      response.runtimeInfo,
-      new WorkerClient(browserWorkerTransport(worker), {
-        maxMessageBytes: options.maxMessageBytes,
-        ownWorker: true,
-      }),
-      options.shutdownDeadlineMs,
-    );
   } catch (error) {
     try { worker.terminate(); } catch {}
     throw error;

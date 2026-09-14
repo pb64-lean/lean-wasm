@@ -139,6 +139,41 @@ test("manifest fetch and validation failures terminate the owned worker", async 
   }
 });
 
+test("the startup deadline includes a stalled manifest fetch", async () => {
+  const worker = new FakeBrowserWorker();
+  let fetchSignal: AbortSignal | null | undefined;
+  const stalled = new Promise<Response>(() => {});
+  await assert.rejects(connectLeanApplicationWorker(worker as unknown as Worker,
+    "https://example.test/application.manifest.json", {
+      startupDeadlineMs: 5,
+      fetch: ((_input, init) => {
+        fetchSignal = init?.signal;
+        return stalled;
+      }) as typeof globalThis.fetch,
+    }), /exceeded its deadline/);
+  assert.equal(fetchSignal?.aborted, true);
+  assert.equal(worker.terminated, 1);
+  assert.deepEqual(worker.sent, []);
+});
+
+test("connection disposal terminates a worker with a hung invocation", async () => {
+  const worker = new FakeBrowserWorker();
+  worker.respond = value => {
+    const input = value as Record<string, unknown>;
+    if (input.protocol === APPLICATION_WORKER_PROTOCOL) {
+      queueMicrotask(() => worker.emit(ready(input)));
+    }
+  };
+  const connection = await connectLeanApplicationWorker(worker as unknown as Worker, manifest(), {
+    baseUrl: "https://example.test/application.manifest.json",
+    shutdownDeadlineMs: 5,
+  });
+  const invocation = assert.rejects(connection.invokeText("never returns"), /disposed/);
+  await connection.dispose();
+  await invocation;
+  assert.equal(worker.terminated, 1);
+});
+
 class FakeWorkerGlobal {
   readonly posted: unknown[] = [];
   readonly #listeners = new Set<(event: MessageEvent<unknown>) => void>();
