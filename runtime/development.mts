@@ -576,7 +576,10 @@ export class DevelopmentCompilerClient {
         options.moduleManifestUrls.length > 1024) {
       throw new DevelopmentRuntimeError("protocol", "moduleManifestUrls must contain between 1 and 1024 URLs");
     }
-    const defaultDeadline = deadline(options.deadlineMs, 10000, "deadlineMs");
+    // A cold import of the full Lean environment can take tens of seconds in
+    // today's interpreter build.  Keep the hard deadline, but make its default
+    // large enough for the supported full-library profile.
+    const defaultDeadline = deadline(options.deadlineMs, 120000, "deadlineMs");
     const initializationDeadline = deadline(
       options.initializationDeadlineMs, 120000, "initializationDeadlineMs",
     );
