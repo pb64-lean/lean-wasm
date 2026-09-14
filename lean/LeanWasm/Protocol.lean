@@ -5,7 +5,6 @@ def abiVersion : UInt32 := 1
 
 namespace Wire
 
-/-- A request before it is lowered to the single-string foreign interface. -/
 structure Request where
   version : UInt32 := abiVersion
   requestId : UInt64
@@ -13,7 +12,7 @@ structure Request where
   payload : String := "null"
   deriving BEq, Repr
 
-/-- A response payload is already encoded JSON so callers can preserve exact integers. -/
+/-- `payload` is encoded JSON, preserving integers outside JavaScript's exact range. -/
 structure Response where
   version : UInt32 := abiVersion
   requestId : UInt64

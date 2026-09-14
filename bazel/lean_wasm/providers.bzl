@@ -1,11 +1,11 @@
-"""Providers shared by the Lean WebAssembly rules."""
+"""Providers for Lean/Wasm rules."""
 
 LeanWasmToolchainInfo = provider(
     doc = "A wasm32 Emscripten compiler plus a matching Lean runtime.",
     fields = {
         "emcc": "FilesToRunProvider for the selected Emscripten compiler.",
         "sha256sum": "FilesToRunProvider for a SHA-256 digest tool with coreutils-compatible output.",
-        "nm": "Optional emnm executable for compiler and dynamic-module symbol exports.",
+        "nm": "Optional llvm-nm FilesToRunProvider for symbol exports.",
         "headers": "depset[File] containing the Lean runtime headers.",
         "include_roots": "List of execution-root paths passed to emcc with -I.",
         "init": "depset[File] containing the wasm32 Init archive or objects.",

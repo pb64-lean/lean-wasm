@@ -384,9 +384,7 @@ export async function loadDevelopmentModulePack(
     const fetchImpl = options.fetch ?? globalThis.fetch;
     if (typeof fetchImpl !== "function") throw new DevelopmentRuntimeError("pack", "fetch is unavailable for module pack loading");
     const response = await fetchImpl(source, { signal: options.signal });
-    // Fetch exposes the final URL after redirects. Unless the caller supplied
-    // an explicit override, resolve the authenticated pack beside that final
-    // manifest rather than beside the originally requested URL.
+    // Resolve the pack beside the final redirected manifest unless baseUrl overrides it.
     base = sourceBase(response, options.baseUrl) ?? base;
     manifestValue = parseManifestBytes(
       await boundedResponse(response, resolved.maxManifestBytes, "module pack manifest", options.signal),
@@ -543,8 +541,7 @@ function response(source: string): DevelopmentResponse {
 }
 
 function serviceRequest(operation: string, fields: Record<string, unknown> = {}): Uint8Array<ArrayBuffer> {
-  // Lean's derived `FromJson` requires every structure member even when the
-  // Lean structure declaration supplies construction defaults.
+  // Derived `FromJson` requires fields that have Lean construction defaults.
   return encoder.encode(JSON.stringify({
     operation,
     source: "",
@@ -580,9 +577,7 @@ export class DevelopmentCompilerClient {
         options.moduleManifestUrls.length > 1024) {
       throw new DevelopmentRuntimeError("protocol", "moduleManifestUrls must contain between 1 and 1024 URLs");
     }
-    // A cold import of the full Lean environment can take tens of seconds in
-    // today's interpreter build.  Keep the hard deadline, but make its default
-    // large enough for the supported full-library profile.
+    // The default accommodates a cold full-environment import while retaining a hard deadline.
     const defaultDeadline = deadline(options.deadlineMs, 120000, "deadlineMs");
     const initializationDeadline = deadline(
       options.initializationDeadlineMs, 120000, "initializationDeadlineMs",
@@ -729,7 +724,7 @@ export class DevelopmentCompilerClient {
     if (this.#closed) return;
     this.#closed = true;
     this.#client.dispose();
-    // WorkerClient owns the transport; this direct call also covers transport setup failures.
+    // Also terminate when transport setup failed before WorkerClient took ownership.
     try { this.#worker.terminate(); } catch {}
   }
 }

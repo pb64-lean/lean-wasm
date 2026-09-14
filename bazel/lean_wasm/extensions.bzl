@@ -1,4 +1,4 @@
-"""Bzlmod extension that materializes the pinned Lean/Wasm runtime."""
+"""Bzlmod repositories for Lean/Wasm toolchains and module data."""
 
 load(":repositories.bzl", "lean_wasm_module_repository", "lean_wasm_nix_runtime_repository")
 

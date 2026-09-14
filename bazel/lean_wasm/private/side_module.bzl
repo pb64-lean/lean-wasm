@@ -1,4 +1,4 @@
-"""Builds Lean code as an Emscripten side module for a dynamic or development runtime."""
+"""Builds Lean code as an Emscripten side module."""
 
 load("@aspect_rules_js//js:libs.bzl", "js_binary_lib")
 load("@rules_lean//lean:defs.bzl", "LeanInfo")

@@ -7,17 +7,11 @@ namespace LeanWasm.Conformance
 
 def utf8Sample : String := "Lean λ🙂𐐷"
 
-/-!
-Keep this operation in the conformance surface because it exercises a representation-sensitive
-path used by applications that decode a small command prefix.  The input must remain a runtime
-argument: folding a literal would not test `String.toList`, `List.drop`, and `String.ofList` in the
-generated Wasm module.
--/
+/-- The runtime argument prevents constant folding of this representation-sensitive path. -/
 @[noinline]
 def dropLayoutPrefix (value : String) : String :=
   String.ofList (value.toList.drop 7)
 
-/-- Exercise Lean's actual `IO` throw/catch path during every target module initialization. -/
 initialize verifyIoExceptionHandling : Unit ← do
   let caught : Bool ←
     try
@@ -116,7 +110,6 @@ private def floatComputation : UInt64 × Bool :=
     nan.isNaN && !nan.isFinite && infinity.isInf && !infinity.isFinite &&
       negativeZero.toBits == 0x8000000000000000)
 
-/-- Allocate and traverse enough boxed values to exercise the allocator and reference counts. -/
 @[noinline]
 private def allocationPressureComputation : Nat :=
   let values := (Array.range 65536).map fun value => value * 3 + 1

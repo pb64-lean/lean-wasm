@@ -259,8 +259,7 @@ globalThis.addEventListener("pagehide", event => {
 
 try {
   const manifestUrl = new URL("./counter_wasm.manifest.json", import.meta.url);
-  // Resolve policy and artifact identity once. Passing this validated value into the worker keeps
-  // the main-thread capability allowlist and worker bundle on one deployment during rolling updates.
+  // Share one validated manifest between the capability policy and worker during rolling updates.
   const loadedManifest = await loadLeanWasmManifest(manifestUrl, {
     expected: { profile: "application", threads: false },
     signal: scope.signal,

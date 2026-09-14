@@ -1,4 +1,4 @@
-"""Public Bazel API for compiling Lean-generated C to browser WebAssembly."""
+"""Public Lean/Wasm Bazel rules."""
 
 load("@rules_lean//lean:defs.bzl", "LeanInfo")
 load(":providers.bzl", "LeanWasmBundleInfo")
@@ -848,48 +848,43 @@ fi
         ),
     ]
 
-_BINARY_DOC = """Links rules_lean generated C with wasm32 Lean libraries and runtime artifacts.
+_BINARY_DOC = """Builds a browser module from rules_lean generated C.
 
-The `lean` target must provide the pb64 rules_lean `LeanInfo`; all direct and
-transitive generated C is recompiled with Emscripten. Host-native `.o` and `.a`
-outputs from rules_lean are intentionally ignored. The selected WebAssembly
-toolchain supplies separately built wasm32 Init, Std, Lean, and runtime
-archives. A revision-check action rejects generated C from a different host
-Lean commit before the final link.
+The selected toolchain recompiles all transitive C with Emscripten and rejects
+a host Lean revision that differs from its wasm32 runtime. Host-native objects
+are ignored.
 
-The result is `<name>.mjs`, `<name>.wasm`, `<name>.d.mts`, and
-`<name>.manifest.json`; debug builds also declare `<name>.wasm.map`. The module
-factory does not invoke Lean automatically; after awaiting it, use the generated
-`_lean_wasm_initialize` and result-handle adapter through the typed browser loader.
+Outputs are `<name>.mjs`, `<name>.wasm`, `<name>.d.mts`, and
+`<name>.manifest.json`, plus `<name>.wasm.map` in debug mode.
 """
 
 _BINARY_ATTRS = {
         "lean": attr.label(
             mandatory = True,
             providers = [LeanInfo],
-            doc = "lean_library or lean_binary whose LeanInfo supplies generated C.",
+            doc = "lean_library or lean_binary supplying generated C through LeanInfo.",
         ),
         "entry_module": attr.string(
-            doc = "Direct Lean module whose generated initializer starts the transitive graph; inferred only for one direct module.",
+            doc = "Direct module to initialize; inferred only when there is one.",
         ),
         "initializer_symbol": attr.string(
-            doc = "Override for the exact generated initializer C symbol. By default the adapter prefers runtime_initialize_* for a phased `module` and falls back to initialize_* for a legacy module.",
+            doc = "Exact initializer C symbol. The default supports runtime_initialize_* and legacy initialize_* forms.",
         ),
         "dispatch_function": attr.string(
             default = "lean_wasm_dispatch",
-            doc = "C symbol with owned `lean_object* -> lean_object*` ABI. Its result follows dispatch_mode.",
+            doc = "C symbol with owned lean_object* -> lean_object* ABI; its result follows dispatch_mode.",
         ),
         "dispatch_mode": attr.string(
             default = "pure",
             values = ["pure", "io"],
-            doc = "Whether dispatch_function returns String directly or IO String as an IO.Result object.",
+            doc = "Whether dispatch_function returns String or IO String.",
         ),
         "uses_lean_api": attr.bool(
             default = True,
-            doc = "Call lean_initialize before the entry initializer, which links Lean's kernel and compiler initialization closure. Set False for a verified statically linked application that only needs the core runtime; importing Lean.* modules alone does not require the native kernel API.",
+            doc = "Call lean_initialize before the module initializer. Disable for applications that need only generated code and the core runtime; Lean.* imports alone do not require the native kernel API.",
         ),
         "bundle_id": attr.string(
-            doc = "Stable deployment identity written to the manifest; defaults to a valid dot-separated workspace/package/target name.",
+            doc = "Stable manifest identity; defaults to the workspace, package, and target name.",
         ),
         "capabilities": attr.string_list(
             doc = "Browser capabilities required by the application adapter.",
@@ -898,29 +893,29 @@ _BINARY_ATTRS = {
             doc = "Additional C symbols to expose (leading underscore is optional).",
         ),
         "export_signatures": attr.string_dict(
-            doc = "Optional C symbol to TypeScript call-signature mapping; also exports each key.",
+            doc = "C symbol to TypeScript signature mapping; each key is exported.",
         ),
         "exported_runtime_methods": attr.string_list(
-            doc = "Additional Emscripten runtime methods; stable adapter methods are always exported.",
+            doc = "Additional Emscripten runtime methods.",
         ),
         "build_mode": attr.string(
             default = "auto",
             values = ["auto", "release", "debug"],
-            doc = "Release or debug output; auto follows Bazel -c dbg and otherwise selects release.",
+            doc = "Output mode; auto follows Bazel -c dbg and otherwise uses release.",
         ),
         "optimization": attr.string(
             values = ["", "0", "1", "2", "3", "s", "z"],
-            doc = "Emscripten optimization level; defaults to 0 in debug builds and 3 in release builds.",
+            doc = "Emscripten optimization level; defaults to 0 for debug and 3 for release.",
         ),
         "copts": attr.string_list(doc = "Additional generated-C compile options."),
         "linkopts": attr.string_list(doc = "Additional final Emscripten link options."),
         "wasm_libraries": attr.label_list(
             allow_files = [".a", ".bc", ".o", ".obj"],
-            doc = "Target-local wasm32 native FFI archives or objects, linked with Init, Std, Lean, and the runtime.",
+            doc = "Target-local wasm32 FFI archives or objects.",
         ),
         "js_libraries": attr.label_list(
             allow_files = [".js", ".mjs"],
-            doc = "Target-local Emscripten JavaScript libraries implementing imported host primitives.",
+            doc = "Emscripten JavaScript libraries implementing host imports.",
         ),
         "allow_memory_growth": attr.bool(default = True),
         "initial_memory_mb": attr.int(default = 64),

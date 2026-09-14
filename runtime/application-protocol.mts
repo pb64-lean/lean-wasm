@@ -168,7 +168,6 @@ function subscription(value: unknown, label: string): ApplicationSubscriptionWir
   });
 }
 
-/** Strictly decode a versioned response from a resident Lean application. */
 export function decodeApplicationResponse<View = unknown, Output = unknown>(
   source: string,
   options: ApplicationProtocolLimits = {},

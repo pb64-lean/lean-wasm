@@ -1,4 +1,4 @@
-"""Hermetic browser-test support for lean-wasm's own integration suite."""
+"""Browser-test support for this repository."""
 
 load("@aspect_rules_js//js:defs.bzl", "js_test")
 
@@ -64,7 +64,7 @@ def _browsers_impl(ctx):
 browsers = module_extension(implementation = _browsers_impl)
 
 def browser_test(name, src, data = [], env = {}, **kwargs):
-    """Runs one TypeScript-compiled Node test with pinned Playwright browsers."""
+    """Runs a TypeScript test with pinned Playwright browsers."""
     tools = Label("@lean_wasm_browsers//:tools.json")
     kwargs.setdefault("copy_data_to_bin", False)
     js_test(

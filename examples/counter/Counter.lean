@@ -3,12 +3,7 @@ import LeanWasm.Conformance
 import LeanWasm.Browser
 import Std.Data.String.ToInt
 
-/-!
-A small browser application whose model remains on the JavaScript side between dispatches. The
-versioned `lean-wasm.counter.v1/initialize` operation produces the initial model and view. Later
-wire requests are `count|step|command`; commands are `increment`, `decrement`, `reset`, and
-`step=N`. Successful responses contain the next model and render-ready text as JSON.
--/
+/-! Counter protocol with JavaScript-owned model state between Lean dispatches. -/
 
 namespace Counter
 

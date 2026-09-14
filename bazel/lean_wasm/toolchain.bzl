@@ -1,4 +1,4 @@
-"""Toolchain declaration for Lean's wasm32 Emscripten runtime."""
+"""Lean/Wasm toolchain rule."""
 
 load(":providers.bzl", "LeanWasmToolchainInfo")
 
@@ -124,16 +124,11 @@ def _lean_wasm_toolchain_impl(ctx):
 
 lean_wasm_toolchain = rule(
     implementation = _lean_wasm_toolchain_impl,
-    doc = """Declares an Emscripten toolchain paired with wasm32 Lean library/runtime artifacts.
+    doc = """Declares Emscripten and matching wasm32 Lean artifacts.
 
-The Init, Std, Lean, and runtime inputs must be compiled from the same Lean
-commit, with the same pointer width, allocator, threading mode, exception
-model, and runtime ABI.
-The SHA-256 executable is part of the execution toolchain so manifests can
-bind the final Wasm bytes without relying on an undeclared host utility.
-Native Lean installation archives are deliberately rejected only by suffix and
-will otherwise fail at emcc's architecture check; callers should expose explicit
-wasm32 targets rather than a host Lean toolchain's lib directory.
+Inputs must agree on Lean commit, pointer width, allocator, threading,
+exceptions, and runtime ABI. Archives must target wasm32; emcc rejects native
+archives that pass the suffix check.
 """,
     attrs = {
         "nm": attr.label(executable = True, cfg = "exec", allow_files = True),
@@ -142,14 +137,14 @@ wasm32 targets rather than a host Lean toolchain's lib directory.
             cfg = "exec",
             mandatory = True,
             allow_files = True,
-            doc = "emcc executable; its runfiles or immutable host closure must include the complete SDK/sysroot.",
+            doc = "emcc with a complete SDK/sysroot in its runfiles or host closure.",
         ),
         "sha256sum": attr.label(
             executable = True,
             cfg = "exec",
             mandatory = True,
             allow_files = True,
-            doc = "Hermetic SHA-256 executable using coreutils sha256sum output format.",
+            doc = "Hermetic SHA-256 tool using coreutils sha256sum output.",
         ),
         "headers": attr.label_list(
             allow_files = True,
@@ -187,7 +182,7 @@ wasm32 targets rather than a host Lean toolchain's lib directory.
             doc = "Extra final-link options required by this exact runtime build.",
         ),
         "execution_requirements": attr.string_dict(
-            doc = "Bazel execution requirements for compiler/linker actions; use no-remote for host-local SDK closures.",
+            doc = "Compiler/linker execution requirements; host-local SDK closures require no-remote.",
         ),
         "environment": attr.string(
             default = "web,worker,node",

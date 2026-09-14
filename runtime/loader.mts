@@ -9,7 +9,6 @@ export interface RuntimeLimits {
   readonly maxOutputBytes?: number;
 }
 
-/** Options for the generated Emscripten ES-module factory. */
 export interface EmscriptenModuleOptions {
   readonly noInitialRun?: boolean;
   readonly locateFile?: (path: string, scriptDirectory: string) => string;
@@ -61,7 +60,6 @@ export interface EmscriptenInstantiateOptions extends RuntimeLimits {
   readonly prepareModule?: (module: EmscriptenLeanWasmModule) => void | Promise<void>;
 }
 
-/** Options for the deliberately low-level standalone WebAssembly path. */
 export interface RawInstantiateOptions extends RuntimeLimits {
   readonly imports?: WebAssembly.Imports;
   readonly fetch?: typeof globalThis.fetch;
@@ -71,7 +69,6 @@ export interface ManifestLoadOptions {
   readonly expected?: ManifestExpectations;
   readonly baseUrl?: string | URL;
   readonly fetch?: typeof globalThis.fetch;
-  /** Cancels downloads performed by the load operation. */
   readonly signal?: AbortSignal;
   /** Maximum downloaded deployment-manifest size; defaults to 1 MiB. */
   readonly maxManifestBytes?: number;
@@ -326,9 +323,8 @@ export class LeanWasmRuntime {
     }
   }
 
-  /** Current linear-memory size without exposing a mutable view of application memory. */
+  /** Current linear-memory size without exposing mutable application memory. */
   get memoryByteLength(): number { return this.#adapter.heap().byteLength; }
-  /** Whether the instantiated module uses shared linear memory. */
   get sharedMemory(): boolean {
     const buffer = this.#adapter.heap().buffer;
     return typeof SharedArrayBuffer === "function" && buffer instanceof SharedArrayBuffer;
@@ -491,9 +487,7 @@ async function fetchManifest(
     }
     throw new ManifestError("manifest is not valid UTF-8 JSON", error);
   }
-  // Fetch resolves redirects before exposing Response.url. Relative deployment
-  // artifacts belong beside that final manifest unless the caller supplied an
-  // explicit baseUrl override.
+  // Resolve artifacts beside the final redirected manifest unless baseUrl overrides it.
   const base = manifestBase(response, options.baseUrl) ?? manifestBase(source, options.baseUrl);
   return { manifest: validateManifest(value, options.expected), ...(base === undefined ? {} : { base }) };
 }
@@ -538,8 +532,7 @@ async function defaultImportModule(specifier: string, verifiedSource?: Uint8Arra
   } catch (error) {
     throw new ManifestError("verified Emscripten glue is not valid UTF-8", error);
   }
-  // Browsers can execute the digest-verified bytes from a temporary module URL. Node does
-  // not import blob: URLs, so its equivalent is a data: URL containing the validated UTF-8 source.
+  // Node needs a data URL because it cannot import the browser's temporary blob URL.
   const processLike = (globalThis as { process?: { versions?: { node?: unknown } } }).process;
   if (processLike?.versions?.node === undefined && typeof URL.createObjectURL === "function") {
     const verifiedUrl = URL.createObjectURL(new Blob([Uint8Array.from(verifiedSource)], { type: "text/javascript" }));

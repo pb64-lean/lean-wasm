@@ -40,9 +40,7 @@ test("Lean.Data.Json parses and prints JSON through the Wasm adapter", async () 
   const module = await createLeanWasmModule({
     noInitialRun: true,
     wasmBinary,
-    // A supplied, authenticated binary must be authoritative. This deliberately unusable path
-    // catches generated glue that silently ignores the incoming wasmBinary option and fetches or
-    // reads the adjacent deployment artifact again.
+    // An invalid path proves the glue instantiates only the supplied, authenticated bytes.
     locateFile: path => `file:///lean-wasm-must-not-load/${path}`,
   });
   assert.equal(consumeResult(module, module._lean_wasm_initialize()), "");

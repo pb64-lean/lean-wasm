@@ -521,7 +521,6 @@ export class LeanWasmDynamicHost {
   }
 }
 
-/** Loads the authenticated compiler runtime and retains its dynamic-linking surface behind a guard. */
 async function loadDynamicProfile(
   source: ManifestSource,
   profile: "dynamic" | "development",
@@ -549,12 +548,10 @@ async function loadDynamicProfile(
   }
 }
 
-/** Loads a compact host whose declared native side libraries form its dynamic ABI. */
 export function loadLeanWasmDynamic(source: ManifestSource, options: LoadOptions = {}): Promise<LoadedLeanWasmDynamic> {
   return loadDynamicProfile(source, "dynamic", options);
 }
 
-/** Loads the browser compiler runtime with dynamic native side-module support. */
 export function loadLeanWasmDevelopment(source: ManifestSource, options: LoadOptions = {}): Promise<LoadedLeanWasmDevelopment> {
   return loadDynamicProfile(source, "development", options);
 }

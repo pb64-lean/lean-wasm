@@ -82,7 +82,7 @@ function eventString(event: Event, name: string): string | undefined {
   return typeof value === "string" ? value : undefined;
 }
 
-/** Create the bounded, portable event value sent to a Lean subscription decoder. */
+/** Create the bounded event value sent to a Lean subscription decoder. */
 export function snapshotApplicationEvent(event: Event, target: Element): Readonly<Record<string, unknown>> {
   const snapshot: Record<string, unknown> = {
     type: event.type,
@@ -115,10 +115,8 @@ export function snapshotApplicationEvent(event: Event, target: Element): Readonl
 }
 
 /**
- * Runs a resident Lean application over one serialized, bounded command queue.
- *
- * Effects execute concurrently in `BrowserEffectProvider`; their completions re-enter the same
- * queue. DOM listeners are reconciled from each frame and carry only generation-tagged IDs.
+ * Serializes application commands. Effects run concurrently, but their completions re-enter this
+ * queue; DOM listeners carry only generation-tagged IDs.
  */
 export class LeanApplicationClient<View = unknown, Output = unknown> {
   readonly #invoke: ApplicationInvoke;
@@ -288,8 +286,7 @@ export class LeanApplicationClient<View = unknown, Output = unknown> {
       this.#effects.delete(requestId);
       this.#provider.cancel(requestId);
     }
-    // Invalidate closures from the previous frame before user rendering can synchronously emit an
-    // event. The renderer creates the new targets; subscriptions are installed immediately after.
+    // Invalidate old closures before rendering can synchronously emit an event.
     this.#removeSubscriptions();
     this.#options.onFrame?.(frame);
     this.#installSubscriptions(frame.subscriptions);

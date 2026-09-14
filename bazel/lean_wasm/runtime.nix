@@ -19,8 +19,7 @@ let
     url = "https://github.com/libuv/libuv/archive/refs/tags/v1.48.0.tar.gz";
     sha256 = "0cwgqmymp7ignx4i12agdaw8xg70p9m5ginirfk2c2c01zdkl9cc";
   };
-  # Generated Lean libraries are independent of the C++ runtime fixes. Keep
-  # that expensive build reusable when only the runtime implementation changes.
+  # Reuse generated Lean archives across C++ runtime-only patches.
   buildRuntime = { compiler, patchedRuntime }:
   let
     applicationRuntime = if compiler || patchedRuntime then buildRuntime {

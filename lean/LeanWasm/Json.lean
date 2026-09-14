@@ -2,12 +2,8 @@ import LeanWasm.Protocol
 import Std.Internal.Parsec
 
 /-!
-A small runtime JSON representation and parser.
-
-Lean's existing `Lean.Data.Json` object representation is a map, which necessarily overwrites
-duplicate names. The browser host protocol needs to reject duplicates, so this isolated parser
-retains every object member in source order and keeps wire validation independent of the
-compiler-oriented JSON representation.
+This parser retains object members in source order because `Lean.Json` maps overwrite duplicate
+names that the host protocol must reject.
 -/
 
 namespace LeanWasm.Json

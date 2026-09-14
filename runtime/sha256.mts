@@ -134,7 +134,7 @@ function completeLength(bytes: Uint8Array): number {
   return bytes.byteLength - (bytes.byteLength % blockBytes);
 }
 
-/** Computes a lowercase SHA-256 digest without depending on host cryptography APIs. */
+/** Compute lowercase SHA-256 without host cryptography. */
 export function sha256Hex(bytes: Uint8Array): string {
   requireBytes(bytes);
   const state = new Sha256State();
@@ -144,11 +144,8 @@ export function sha256Hex(bytes: Uint8Array): string {
 }
 
 /**
- * Computes SHA-256 cooperatively when host cryptography is unavailable.
- *
- * Large inputs are divided into bounded batches so rendering, input, and abort delivery can run
- * between them. The bytes remain borrowed until the returned promise settles and must not be
- * mutated by the caller in the meantime.
+ * Computes SHA-256 in bounded batches so rendering and cancellation can run between them. The
+ * input remains borrowed until the promise settles.
  */
 export async function sha256HexAsync(bytes: Uint8Array, signal?: AbortSignal): Promise<string> {
   requireBytes(bytes);

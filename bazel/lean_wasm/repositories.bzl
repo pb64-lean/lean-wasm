@@ -1,4 +1,4 @@
-"""Repository rule for the pinned Lean/Emscripten runtime profiles."""
+"""Nix-backed Lean/Wasm toolchain and module-data repositories."""
 
 def _lean_wasm_nix_runtime_repository_impl(repository_ctx):
     nix_build = repository_ctx.which("nix-build")

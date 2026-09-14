@@ -217,9 +217,7 @@ async function readBoundedResponseBody(
   } catch (error) {
     if (aborted || signal?.aborted) throw abortReason(signal!);
     if (error instanceof CapabilityError) throw error;
-    // A rejected reader is a transport failure just like a rejected `fetch` call.  Keep
-    // representation and size failures above non-retryable, while allowing an explicitly safe
-    // retry policy to restart a response whose connection failed mid-body.
+    // A rejected reader is a retryable transport failure; size and representation failures are not.
     throw new CapabilityError("fetch", "network", "could not read the fetch response body", error);
   } finally {
     signal?.removeEventListener("abort", abort);

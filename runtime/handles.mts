@@ -29,10 +29,7 @@ function nextGeneration(value: number): number | undefined {
   return value === 0xffffffff ? undefined : value + 1;
 }
 
-/**
- * Owns JavaScript values referenced by Lean. Generations make every handle
- * fail closed after release even when its slot is reused.
- */
+/** Owns JavaScript values referenced by generation-tagged Lean handles. */
 export class OpaqueHandleTable implements ScopedResource {
   readonly #slots: HandleSlot[] = [];
   readonly #free: number[] = [];
@@ -141,8 +138,7 @@ export class OpaqueHandleTable implements ScopedResource {
     slot.unregister = undefined;
     const generation = nextGeneration(slot.generation);
     if (generation === undefined) {
-      // Retire an exhausted slot permanently so a 32-bit generation can never
-      // wrap around and make an ancient handle valid again.
+      // Never reuse a slot whose generation would wrap and revive a stale handle.
       slot.generation = 0;
     } else {
       slot.generation = generation;

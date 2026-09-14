@@ -1,4 +1,4 @@
-"""Provider used internally by the Lean/Wasm dynamic-module rule."""
+"""Internal side-module providers."""
 
 LeanWasmSideLibraryInfo = provider(
     doc = "A linked Emscripten side library and the main-module symbols it requires.",

@@ -1,4 +1,4 @@
-"""Packages matching wasm32 Lean environment and interpreter artifacts."""
+"""Packages wasm32 Lean environment and interpreter artifacts."""
 
 load("@aspect_rules_js//js:libs.bzl", "js_binary_lib")
 

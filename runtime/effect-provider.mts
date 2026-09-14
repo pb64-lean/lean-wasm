@@ -34,7 +34,6 @@ export interface BrowserEffectProviderOptions extends HostProtocolLimits {
   readonly parentScope?: ResourceScope;
   /** A caller-owned table shared with worker handles or a custom DOM capability. */
   readonly handles?: OpaqueHandleTable;
-  /** Injectable browser timers used for total Fetch deadlines. */
   readonly setTimeout?: (callback: () => void, milliseconds: number) => ReturnType<typeof globalThis.setTimeout>;
   readonly clearTimeout?: (timer: ReturnType<typeof globalThis.setTimeout>) => void;
 }
@@ -125,11 +124,7 @@ export class BrowserEffectProvider implements ScopedResource {
   get closed(): boolean { return this.#closed; }
   get pending(): number { return this.#pending.size; }
 
-  /**
-   * Opens a request scope. With no parent this creates a child of the provider's
-   * private root and returns the exact `{slot, generation}` shape used by
-   * `LeanWasm.Browser.Scope`. Pass that value in every request issued in it.
-   */
+  /** Opens a request scope and returns its generation-tagged wire handle. */
   openScope(parent?: OpaqueHandle): OpaqueHandle {
     this.#assertOpen();
     const owner = parent === undefined ? this.#root : this.#scopeHandles.get<ResourceScope>(parent, "host-object");
@@ -143,7 +138,7 @@ export class BrowserEffectProvider implements ScopedResource {
     try {
       await resource.dispose(reason);
     } finally {
-      // release invalidates the wire handle before it awaits the (idempotent) scope cleanup
+      // Invalidate the wire handle before awaiting idempotent scope cleanup.
       await this.#scopeHandles.release(scope);
     }
   }
@@ -165,7 +160,7 @@ export class BrowserEffectProvider implements ScopedResource {
     return this.#handles.retain(resourceScope, "worker", worker, cleanup);
   }
 
-  /** Cooperatively aborts one pending request identified by its exact decimal UInt64 ID. */
+  /** Cooperatively abort one pending request. */
   cancel(requestId: string, reason: unknown = abortError("host request was cancelled")): boolean {
     parseUInt64(requestId, "requestId");
     const pending = this.#pending.get(requestId);
@@ -356,8 +351,7 @@ export class BrowserEffectProvider implements ScopedResource {
       try {
         return await capability.request(request, context);
       } catch (error) {
-        // Preserve the original no-policy completion contract. The more precise network code is
-        // part of the opt-in policy extension and is needed to decide which failures may retry.
+        // The precise network code belongs to the opt-in retry policy.
         if (error instanceof CapabilityError && error.code === "network") {
           throw new CapabilityError("fetch", "failed", error.message, error);
         }

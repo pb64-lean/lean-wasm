@@ -1,4 +1,3 @@
-/** Errors for JSON constraints that `JSON.parse` does not enforce. */
 export class StrictJsonError extends SyntaxError {
   readonly code: "duplicate-key" | "nesting-limit" | "unicode";
 
@@ -24,9 +23,8 @@ export function hasUnpairedUtf16Surrogate(value: string): boolean {
 }
 
 /**
- * Parses JSON while rejecting duplicate object keys, excessive nesting, and
- * strings that decode to ill-formed UTF-16. Escaped and literal object keys
- * are compared after JSON string decoding.
+ * Rejects duplicate keys, excessive nesting, and ill-formed UTF-16. Object keys are compared
+ * after escape decoding.
  */
 export function parseStrictJson(source: string): unknown {
   if (typeof source !== "string") throw new TypeError("JSON source must be a string");

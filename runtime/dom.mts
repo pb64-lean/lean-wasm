@@ -104,8 +104,7 @@ export function createDomCapability(document: Document, handles = new OpaqueHand
         wrap(() => targetElement.addEventListener(eventType, listener, normalized.add));
         return handle;
       } catch (error) {
-        // The cleanup is synchronous for this handle and also invalidates it before
-        // the rejected promise becomes observable.
+        // Invalidate the handle before propagating the registration failure.
         void handles.release(handle).catch(() => undefined);
         throw error;
       }

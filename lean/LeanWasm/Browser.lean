@@ -79,9 +79,8 @@ inductive FetchRetryMode where
   deriving BEq, DecidableEq, Repr
 
 /--
-A bounded browser-side transport policy. Its deadline covers all attempts together. Retrying is
-restricted to transport failures: `.read` requires GET, HEAD, or OPTIONS; `.keyed` requires a
-non-read method and exactly one valid `Idempotency-Key` header. Responses are never retried.
+The deadline covers all attempts. `.read` requires GET, HEAD, or OPTIONS; `.keyed` requires a
+non-read method and one valid `Idempotency-Key`. Only transport failures are retried.
 -/
 structure FetchPolicy where
   timeoutMs : UInt64
@@ -91,12 +90,9 @@ structure FetchPolicy where
   deriving BEq, Repr
 
 /--
-The URL is separate because browser Fetch accepts absolute URL forms and schemes beyond the HTTP
-request-target grammar. Method, headers, and body retain their `Std.Http` representations. The
-separate URL is authoritative over the request head's URI, and process-local `extensions` metadata
-is not serialized. The request-line version must be `.v11`, used only as a compatibility sentinel:
-Fetch chooses the transport protocol and does not expose a version selector. An absent policy
-preserves the original single-attempt request with no provider-owned deadline.
+`url` is authoritative over the request target, and process-local `extensions` are omitted. `.v11`
+is a compatibility sentinel because Fetch selects the transport protocol. With no policy, the host
+uses one attempt and no provider deadline.
 -/
 structure FetchRequest where
   url : String
@@ -113,7 +109,6 @@ structure FetchResponse where
   headers : Std.Http.Headers := .empty
   body : ByteArray
 
-/-- Build a standard response only when the caller can supply an appropriate protocol version. -/
 def FetchResponse.toHttpResponse (response : FetchResponse) (version : Std.Http.Version) :
     Std.Http.Response ByteArray := {
   line := { status := response.status, version, headers := response.headers }
@@ -125,7 +120,6 @@ inductive StorageArea where
   | local
   deriving BEq, DecidableEq, Repr
 
-/-- DOM mutations applied to an existing generation-tagged node handle. -/
 inductive DomOperation where
   | setText (value : String)
   | setAttribute (name value : String)
@@ -385,7 +379,6 @@ private def operationJson : HostCall → String
       ",\"operation\":" ++ LeanWasm.Wire.jsonString operation ++
       ",\"payload\":" ++ payload ++ "}"
 
-/-- Encode a typed host request for the asynchronous TypeScript effect provider. -/
 def HostRequest.encode (request : HostRequest) : Except String String := do
   match request.call with
   | .fetch fetchRequest =>
@@ -621,7 +614,6 @@ private def hostValueJson : HostValue → String
   | .handle value =>
     "{\"kind\":\"handle\",\"value\":" ++ handleJson value ++ "}"
 
-/-- Encode a typed completion in the same canonical shape emitted by the TypeScript provider. -/
 def HostCompletion.encode : HostCompletion → String
   | .success requestId value =>
     "{\"version\":" ++ toString version ++

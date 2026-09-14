@@ -3,18 +3,14 @@ import Lean.Data.Json.Parser
 import LeanWasm.Browser
 
 /-!
-A resident, typed application runtime for browser-hosted Lean programs.
-
-The JavaScript boundary remains one `String -> IO String` export.  Application values are encoded
-through explicit codecs, while models, update functions, effect continuations, and event decoders
-remain resident in Lean.  The browser only receives versioned frames and opaque binding IDs.
+Models, continuations, and event decoders remain in Lean behind a versioned `String → IO String`
+boundary.
 -/
 
 namespace LeanWasm.Application
 
 def protocolVersion : UInt32 := 1
 
-/-- A bidirectional JSON codec. `json` supplies generated codecs from Lean's JSON typeclasses. -/
 structure Codec (α : Type) where
   encode : α → String
   decode : String → Except String α
@@ -56,14 +52,12 @@ structure Subscription (Msg : Type) where
   options : EventOptions := {}
   decode : String → Except String Msg
 
-/-- A host operation and the Lean continuation that consumes its typed completion. -/
 structure Effect (Msg : Type) where
   /-- Stable application identity used for replacement and cancellation. -/
   key : String
   call : LeanWasm.Browser.HostCall
   resume : LeanWasm.Browser.HostCompletion → Except String Msg
 
-/-- The complete result of one initialization or message transition. -/
 structure Transition (Model Msg Output : Type) where
   model : Model
   effects : Array (Effect Msg) := #[]
@@ -73,7 +67,7 @@ structure Transition (Model Msg Output : Type) where
 
 def Transition.pure (model : Model) : Transition Model Msg Output := { model }
 
-/-- A typed Lean application. Only codec results cross the Wasm boundary. -/
+/-- A typed application whose model and functions remain resident in Lean. -/
 structure Description (Model Init Msg View Output : Type) where
   initCodec : Codec Init
   messageCodec : Codec Msg
@@ -233,7 +227,7 @@ private inductive Session (Model Msg : Type) where
   | empty (nextRequestId nextBindingId : UInt64)
   | live (value : Live Model Msg)
 
-/-- Resident storage for a compiled application. Construct one in a module initializer. -/
+/-- Resident application storage, intended to be constructed in a module initializer. -/
 structure Runtime (Model Init Msg View Output : Type) where
   description : Description Model Init Msg View Output
   private state : IO.Ref (Session Model Msg)
@@ -472,10 +466,7 @@ private def Runtime.process (runtime : Runtime Model Init Msg View Output)
   | .dispatch _ _, .empty _ _ | .event _ _ _ _, .empty _ _ | .complete _ _, .empty _ _ |
       .dispose _, .empty _ _ => pure (.error "application is not initialized")
 
-/--
-Process one versioned browser command. Calls are additionally serialized by `LeanApplicationClient`;
-the `IO.Ref` keeps the model, continuations, and binding decoders resident across Wasm calls.
--/
+/-- Process one command. Callers must serialize access to the resident `IO.Ref` state. -/
 def Runtime.dispatch (runtime : Runtime Model Init Msg View Output) (input : String) : IO String := do
   if input.length > runtime.description.maxInputChars then
     pure (Wire.error "limit" s!"application command exceeds {runtime.description.maxInputChars} characters")
