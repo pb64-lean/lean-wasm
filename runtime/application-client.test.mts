@@ -1,7 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { BrowserCapabilities, TimerCapability } from "./capabilities.mjs";
-import { ApplicationQueueError, LeanApplicationClient } from "./application-client.mjs";
+import {
+  APPLICATION_DOCUMENT_SELECTOR,
+  APPLICATION_WINDOW_SELECTOR,
+  ApplicationQueueError,
+  LeanApplicationClient,
+} from "./application-client.mjs";
 import { BrowserEffectProvider } from "./effect-provider.mjs";
 
 class FakeElement extends EventTarget { value = "5"; }
@@ -88,6 +93,57 @@ test("the application client binds events and cancels scoped effects through gen
   await new Promise(resolve => setTimeout(resolve, 0));
   assert.deepEqual(commands, ["initialize", "event"]);
   assert.deepEqual(errors, []);
+  await client.dispose();
+  await provider.dispose();
+});
+
+test("application subscriptions can target the owning document and window", async () => {
+  const provider = new BrowserEffectProvider({}, { allowedCapabilities: [] });
+  const window = new EventTarget();
+  const document = Object.assign(new EventTarget(), { nodeType: 9, defaultView: window });
+  const root = {
+    ownerDocument: document,
+    querySelector(): Element | null { return null; },
+  } as unknown as ParentNode;
+  let revision = 0;
+  const events: Record<string, unknown>[] = [];
+  const applicationFrame = (session: string, scope: unknown): string => JSON.stringify({
+    version: 1,
+    kind: "frame",
+    session,
+    revision: String(++revision),
+    generation: String(revision),
+    view: null,
+    effects: [],
+    cancellations: [],
+    subscriptions: [APPLICATION_DOCUMENT_SELECTOR, APPLICATION_WINDOW_SELECTOR].map((selector, index) => ({
+      bindingId: String(revision * 2 + index),
+      generation: String(revision),
+      key: selector,
+      selector,
+      eventType: selector === APPLICATION_DOCUMENT_SELECTOR ? "visibilitychange" : "resize",
+      options: { capture: false, passive: true, once: false, preventDefault: false, stopPropagation: false },
+    })),
+    outputs: [],
+  });
+  let scope: unknown;
+  const client = new LeanApplicationClient(async source => {
+    const command = JSON.parse(source) as Record<string, unknown>;
+    if (command.kind === "initialize") scope = command.scope;
+    if (command.kind === "event") events.push(command.payload as Record<string, unknown>);
+    if (command.kind === "dispose") {
+      return JSON.stringify({ version: 1, kind: "disposed", session: "global-events", cancellations: [] });
+    }
+    return applicationFrame("global-events", scope);
+  }, provider, { root, session: "global-events" });
+
+  await client.initialize(null);
+  document.dispatchEvent(new Event("visibilitychange"));
+  await eventually(() => events.length === 1);
+  window.dispatchEvent(new Event("resize"));
+  await eventually(() => events.length === 2);
+  assert.deepEqual(events.map(event => event.type), ["visibilitychange", "resize"]);
+  assert.ok(events.every(event => !("target" in event)));
   await client.dispose();
   await provider.dispose();
 });

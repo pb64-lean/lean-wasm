@@ -115,6 +115,12 @@ def testMain : IO Unit := do
   check (contains reinitialized "\"bindingId\":\"6\"")
     "binding IDs were reused across application sessions"
 
+  let dispatcher ← Application.Runtime.createDispatcher description
+  let erased ← dispatcher.dispatch (
+    "{\"version\":1,\"kind\":\"initialize\",\"session\":\"erased\"," ++
+    "\"scope\":{\"slot\":1,\"generation\":1},\"payload\":\"4\"}")
+  check (contains erased "\"count\":\"4\"") "type-erased dispatcher did not retain its runtime"
+
 end LeanWasm.Application.Test
 
 def main : IO Unit := LeanWasm.Application.Test.testMain

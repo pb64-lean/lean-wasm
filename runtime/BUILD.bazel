@@ -6,6 +6,7 @@ package(default_visibility = ["//visibility:public"])
 RUNTIME_SRCS = [
     "application-client.mts",
     "application-protocol.mts",
+    "application-worker.mts",
     "capabilities.mts",
     "development.mts",
     "dom.mts",
@@ -48,6 +49,7 @@ ts_project(
     srcs = [
         "application-client.test.mts",
         "application-protocol.test.mts",
+        "application-worker.test.mts",
         "capabilities.test.mts",
         "development.test.mts",
         "dynamic.test.mts",

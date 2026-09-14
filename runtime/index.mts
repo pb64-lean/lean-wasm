@@ -1,6 +1,7 @@
 export * from "./errors.mjs";
 export * from "./application-protocol.mjs";
 export * from "./application-client.mjs";
+export * from "./application-worker.mjs";
 export * from "./manifest.mjs";
 export * from "./loader.mjs";
 export * from "./scope.mjs";

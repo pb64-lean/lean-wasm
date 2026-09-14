@@ -49,9 +49,12 @@ interface QueueJob {
 
 interface InstalledSubscription {
   readonly source: ApplicationSubscriptionWire;
-  readonly target: Element;
+  readonly target: EventTarget;
   readonly listener: EventListener;
 }
+
+export const APPLICATION_WINDOW_SELECTOR = ":window";
+export const APPLICATION_DOCUMENT_SELECTOR = ":document";
 
 let sessionCounter = 0;
 
@@ -83,7 +86,7 @@ function eventString(event: Event, name: string): string | undefined {
 }
 
 /** Create the bounded event value sent to a Lean subscription decoder. */
-export function snapshotApplicationEvent(event: Event, target: Element): Readonly<Record<string, unknown>> {
+export function snapshotApplicationEvent(event: Event, target?: Element): Readonly<Record<string, unknown>> {
   const snapshot: Record<string, unknown> = {
     type: event.type,
     bubbles: event.bubbles,
@@ -91,12 +94,14 @@ export function snapshotApplicationEvent(event: Event, target: Element): Readonl
     defaultPrevented: event.defaultPrevented,
     timeStamp: Number.isFinite(event.timeStamp) ? event.timeStamp : 0,
   };
-  const targetRecord = target as unknown as Record<string, unknown>;
   const targetSnapshot: Record<string, unknown> = {};
-  if (typeof targetRecord.value === "string") targetSnapshot.value = targetRecord.value;
-  if (typeof targetRecord.checked === "boolean") targetSnapshot.checked = targetRecord.checked;
-  if (typeof targetRecord.selectedIndex === "number" && Number.isInteger(targetRecord.selectedIndex)) {
-    targetSnapshot.selectedIndex = targetRecord.selectedIndex;
+  if (target !== undefined) {
+    const targetRecord = target as unknown as Record<string, unknown>;
+    if (typeof targetRecord.value === "string") targetSnapshot.value = targetRecord.value;
+    if (typeof targetRecord.checked === "boolean") targetSnapshot.checked = targetRecord.checked;
+    if (typeof targetRecord.selectedIndex === "number" && Number.isInteger(targetRecord.selectedIndex)) {
+      targetSnapshot.selectedIndex = targetRecord.selectedIndex;
+    }
   }
   if (Object.keys(targetSnapshot).length > 0) snapshot.target = targetSnapshot;
   for (const name of ["key", "code", "inputType", "data", "pointerType"] as const) {
@@ -331,17 +336,32 @@ export class LeanApplicationClient<View = unknown, Output = unknown> {
       return;
     }
     const resolved = sources.map(source => {
+      const candidate = root as ParentNode & { readonly nodeType?: number; readonly ownerDocument?: Document | null };
+      const document = candidate.nodeType === 9 ? root as Document : candidate.ownerDocument ?? globalThis.document;
+      if (source.selector === APPLICATION_DOCUMENT_SELECTOR) {
+        if (document === undefined) {
+          throw new ApplicationProtocolError("malformed", `subscription ${source.key} has no document`);
+        }
+        return { source, target: document as EventTarget, element: undefined };
+      }
+      if (source.selector === APPLICATION_WINDOW_SELECTOR) {
+        const window = document?.defaultView ?? globalThis.window;
+        if (window === undefined) {
+          throw new ApplicationProtocolError("malformed", `subscription ${source.key} has no window`);
+        }
+        return { source, target: window as EventTarget, element: undefined };
+      }
       let target: Element | null;
       try { target = root.querySelector(source.selector); }
       catch (cause) { throw new ApplicationProtocolError("malformed", `invalid selector for subscription ${source.key}`, { cause }); }
       if (target === null) throw new ApplicationProtocolError("malformed", `subscription ${source.key} matched no element`);
-      return { source, target };
+      return { source, target: target as EventTarget, element: target };
     });
-    for (const { source, target } of resolved) {
+    for (const { source, target, element } of resolved) {
       const listener: EventListener = event => {
         if (source.options.preventDefault) event.preventDefault();
         if (source.options.stopPropagation) event.stopPropagation();
-        const snapshot = snapshotApplicationEvent(event, target);
+        const snapshot = snapshotApplicationEvent(event, element);
         void this.#enqueue(async () => {
           const response = await this.#call(encodeEventCommand(
             this.#session, source.bindingId, source.generation, snapshot,

@@ -52,6 +52,13 @@ structure Subscription (Msg : Type) where
   options : EventOptions := {}
   decode : String → Except String Msg
 
+namespace Subscription
+
+def windowSelector : String := ":window"
+def documentSelector : String := ":document"
+
+end Subscription
+
 structure Effect (Msg : Type) where
   /-- Stable application identity used for replacement and cancellation. -/
   key : String
@@ -477,5 +484,13 @@ def Runtime.dispatch (runtime : Runtime Model Init Msg View Output) (input : Str
       match ← runtime.process command with
       | .ok response => pure response
       | .error message => pure (Wire.error "application" message)
+
+/-- A type-erased entry point suitable for a generated Wasm export. -/
+structure Dispatcher where
+  dispatch : String → IO String
+
+def Runtime.createDispatcher (description : Description Model Init Msg View Output) : IO Dispatcher := do
+  let runtime ← Runtime.create description
+  pure { dispatch := runtime.dispatch }
 
 end LeanWasm.Application

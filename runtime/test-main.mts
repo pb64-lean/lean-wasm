@@ -1,5 +1,6 @@
 import "./application-client.test.mjs";
 import "./application-protocol.test.mjs";
+import "./application-worker.test.mjs";
 import "./capabilities.test.mjs";
 import "./development.test.mjs";
 import "./dynamic.test.mjs";
