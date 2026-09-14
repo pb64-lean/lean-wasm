@@ -373,7 +373,7 @@ export async function loadDevelopmentModulePack(
 ): Promise<DevelopmentModulePack> {
   const resolved = packLimits(options);
   if (options.signal?.aborted) throw abortReason(options.signal);
-  const base = sourceBase(source, options.baseUrl);
+  let base = sourceBase(source, options.baseUrl);
   let manifestValue: unknown;
   if (source instanceof Response) {
     manifestValue = parseManifestBytes(
@@ -384,6 +384,10 @@ export async function loadDevelopmentModulePack(
     const fetchImpl = options.fetch ?? globalThis.fetch;
     if (typeof fetchImpl !== "function") throw new DevelopmentRuntimeError("pack", "fetch is unavailable for module pack loading");
     const response = await fetchImpl(source, { signal: options.signal });
+    // Fetch exposes the final URL after redirects. Unless the caller supplied
+    // an explicit override, resolve the authenticated pack beside that final
+    // manifest rather than beside the originally requested URL.
+    base = sourceBase(response, options.baseUrl) ?? base;
     manifestValue = parseManifestBytes(
       await boundedResponse(response, resolved.maxManifestBytes, "module pack manifest", options.signal),
       resolved.maxManifestBytes,

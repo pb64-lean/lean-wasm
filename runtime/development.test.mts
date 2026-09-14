@@ -134,6 +134,30 @@ test("development module loader resolves the authenticated pack beside its manif
   ]);
 });
 
+test("development module loader resolves packs beside the final redirected manifest URL", async () => {
+  const built = buildPack(validFiles);
+  const redirectedManifest = new Response(JSON.stringify(built.manifest), { status: 200 });
+  Object.defineProperty(redirectedManifest, "url", {
+    value: "https://cdn.example.test/releases/v1/modules.json",
+  });
+  const requested: string[] = [];
+  const fetch = async (input: string | URL | Request): Promise<Response> => {
+    const url = String(input);
+    requested.push(url);
+    if (url === "https://app.example.test/latest/modules.json") return redirectedManifest;
+    if (url === "https://cdn.example.test/releases/v1/init-modules.pack.gz") {
+      return new Response(built.compressed, { status: 200 });
+    }
+    return new Response("missing", { status: 404 });
+  };
+  const pack = await loadDevelopmentModulePack("https://app.example.test/latest/modules.json", { fetch });
+  assert.equal(pack.manifest.revision, revision);
+  assert.deepEqual(requested, [
+    "https://app.example.test/latest/modules.json",
+    "https://cdn.example.test/releases/v1/init-modules.pack.gz",
+  ]);
+});
+
 type Listener = (event: MessageEvent<unknown>) => void;
 
 class FakeCompilerWorker {
