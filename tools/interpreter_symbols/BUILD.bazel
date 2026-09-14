@@ -1,0 +1,9 @@
+load("@rules_lean//lean:defs.bzl", "lean_binary")
+
+package(default_visibility = ["//bazel/lean_wasm:__subpackages__"])
+
+lean_binary(
+    name = "interpreter_symbols",
+    srcs = ["Main.lean"],
+    strip_module_prefix = "tools/interpreter_symbols",
+)
