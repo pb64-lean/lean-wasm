@@ -196,7 +196,7 @@
     "//bazel/lean_wasm:extensions.bzl%lean_wasm": {
       "general": {
         "bzlTransitiveDigest": "nqLQU+ufZravKB8n/lYrd9LkCArXzOAczAD9ofJ110M=",
-        "usagesDigest": "ZGSxD0FpD70hgS42eqrk/ugqedQwOgi+38BOmBerA8k=",
+        "usagesDigest": "bECwb/Wuxl6HWdFYi1XYaHSLZ9Ch+P5J7+UP2ym9VPM=",
         "recordedFileInputs": {},
         "recordedDirentsInputs": {},
         "envVariables": {},
@@ -214,7 +214,8 @@
                 "@@//bazel/lean_wasm:patches/0006-32bit-boxed-values.patch",
                 "@@//bazel/lean_wasm:patches/0007-emscripten-async-timers.patch",
                 "@@//bazel/lean_wasm:patches/0008-byte-array-copy-bool-abi.patch",
-                "@@//bazel/lean_wasm:patches/0009-emscripten-native-io-errors.patch"
+                "@@//bazel/lean_wasm:patches/0009-emscripten-native-io-errors.patch",
+                "@@//bazel/lean_wasm:patches/0010-http-duplex.patch"
               ],
               "host_lean": "@@rules_lean++lean+lean4_toolchain//:bin/lean",
               "profile": "single_threaded"
@@ -233,7 +234,8 @@
                 "@@//bazel/lean_wasm:patches/0006-32bit-boxed-values.patch",
                 "@@//bazel/lean_wasm:patches/0007-emscripten-async-timers.patch",
                 "@@//bazel/lean_wasm:patches/0008-byte-array-copy-bool-abi.patch",
-                "@@//bazel/lean_wasm:patches/0009-emscripten-native-io-errors.patch"
+                "@@//bazel/lean_wasm:patches/0009-emscripten-native-io-errors.patch",
+                "@@//bazel/lean_wasm:patches/0010-http-duplex.patch"
               ],
               "host_lean": "@@rules_lean++lean+lean4_toolchain//:bin/lean",
               "profile": "threaded"
@@ -252,7 +254,8 @@
                 "@@//bazel/lean_wasm:patches/0006-32bit-boxed-values.patch",
                 "@@//bazel/lean_wasm:patches/0007-emscripten-async-timers.patch",
                 "@@//bazel/lean_wasm:patches/0008-byte-array-copy-bool-abi.patch",
-                "@@//bazel/lean_wasm:patches/0009-emscripten-native-io-errors.patch"
+                "@@//bazel/lean_wasm:patches/0009-emscripten-native-io-errors.patch",
+                "@@//bazel/lean_wasm:patches/0010-http-duplex.patch"
               ],
               "host_lean": "@@rules_lean++lean+lean4_toolchain//:bin/lean",
               "profile": "compiler"
@@ -264,7 +267,8 @@
               "host_lean": "@@rules_lean++lean+lean4_toolchain//:bin/lean",
               "nix_file": "@@//bazel/lean_wasm:native32.nix",
               "nix_file_deps": [
-                "@@//bazel/lean_wasm:patches/0006-32bit-boxed-values.patch"
+                "@@//bazel/lean_wasm:patches/0006-32bit-boxed-values.patch",
+                "@@//bazel/lean_wasm:patches/0010-http-duplex.patch"
               ]
             }
           }
@@ -502,7 +506,7 @@
     "@@rules_lean+//lean:extensions.bzl%lean": {
       "general": {
         "bzlTransitiveDigest": "7UKvpXNwEkQm7rCDj+dn1qidNnYKF4A5ONZ2CfbrHWM=",
-        "usagesDigest": "zUeDO0ICOcGT3dXxwBGsRQ5jPnxEanYml9dAOUMouBc=",
+        "usagesDigest": "uRxaYXE4UyetdqQeePvAMWAt/H/wXuyRqJHp4dsfCbs=",
         "recordedFileInputs": {},
         "recordedDirentsInputs": {},
         "envVariables": {},
@@ -512,7 +516,8 @@
             "attributes": {
               "nix_file": "@@rules_lean+//:nixpkgs.nix",
               "nix_file_deps": [
-                "@@rules_lean+//:nixpkgs.json"
+                "@@rules_lean+//:nixpkgs.json",
+                "@@rules_lean+//:patches/0001-http-duplex.patch"
               ],
               "attr": "lean4_upstream_std"
             }
