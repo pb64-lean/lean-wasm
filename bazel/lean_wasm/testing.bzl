@@ -47,11 +47,11 @@ _browser_repository = repository_rule(
     implementation = _browser_repository_impl,
     attrs = {
         "nix_file": attr.label(
-            default = Label("@rules_lean//:nixpkgs.nix"),
+            default = Label("//bazel/lean_wasm:browsers.nix"),
             allow_single_file = True,
         ),
         "nix_file_deps": attr.label_list(
-            default = [Label("@rules_lean//:nixpkgs.json")],
+            default = [],
             allow_files = True,
         ),
     },

@@ -12,8 +12,8 @@ importers:
         specifier: 22.19.15
         version: 22.19.15
       playwright-core:
-        specifier: 1.50.1
-        version: 1.50.1
+        specifier: 1.61.1
+        version: 1.61.1
       typescript:
         specifier: 5.9.3
         version: 5.9.3
@@ -23,8 +23,8 @@ packages:
   '@types/node@22.19.15':
     resolution: {integrity: sha512-F0R/h2+dsy5wJAUe3tAU6oqa2qbWY5TpNfL/RGmo1y38hiyO1w3x2jPtt76wmuaJI4DQnOBu21cNXQ2STIUUWg==}
 
-  playwright-core@1.50.1:
-    resolution: {integrity: sha512-ra9fsNWayuYumt+NiM069M6OkcRb1FZSK8bgi66AtpFoWkg2+y0bJSNmkFrWhMbEBbVKC/EruAHH3g0zmtwGmQ==}
+  playwright-core@1.61.1:
+    resolution: {integrity: sha512-h7Qlt6m4REp25qvIdvbDtVmD4LqVXfpRxhORv9L0jzETM05p4fuPJ3dKyuSXQxDSbXnmS79HAgi9589lGSpLkg==}
     engines: {node: '>=18'}
     hasBin: true
 
@@ -42,7 +42,7 @@ snapshots:
     dependencies:
       undici-types: 6.21.0
 
-  playwright-core@1.50.1: {}
+  playwright-core@1.61.1: {}
 
   typescript@5.9.3: {}
 

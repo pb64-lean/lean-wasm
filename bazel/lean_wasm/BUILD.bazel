@@ -11,6 +11,7 @@ exports_files([
     "providers.bzl",
     "repositories.bzl",
     "runtime.nix",
+    "browsers.nix",
     "native32.nix",
     "toolchain.bzl",
     "patches/0001-emscripten-pthreads-follow-multi-thread.patch",
