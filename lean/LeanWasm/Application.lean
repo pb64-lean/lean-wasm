@@ -74,6 +74,24 @@ structure Transition (Model Msg Output : Type) where
 
 def Transition.pure (model : Model) : Transition Model Msg Output := { model }
 
+/-- Combine sequential updates before issuing their effects to the host. -/
+def Transition.append (left right : Transition Model Msg Output) :
+    Transition Model Msg Output := Id.run do
+  let mut effects := left.effects
+  let mut cancellations := left.cancelEffects
+  for key in right.cancelEffects do
+    effects := effects.filter (·.key != key)
+    if !cancellations.contains key then
+      cancellations := cancellations.push key
+  for effect in right.effects do
+    effects := effects.filter (·.key != effect.key)
+    effects := effects.push effect
+  return { right with
+    effects
+    cancelEffects := cancellations
+    outputs := left.outputs ++ right.outputs
+  }
+
 /-- A typed application whose model and functions remain resident in Lean. -/
 structure Description (Model Init Msg View Output : Type) where
   initCodec : Codec Init

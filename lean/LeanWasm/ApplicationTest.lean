@@ -61,7 +61,34 @@ private def check (condition : Bool) (message : String) : IO Unit :=
 
 private def contains (value needle : String) : Bool := (value.splitOn needle).length > 1
 
+private def transitionChecks : IO Unit := do
+  let first : Transition UInt64 Msg String := {
+    model := 1, effects := #[clockEffect], outputs := #["first"]
+  }
+  let second : Transition UInt64 Msg String := {
+    model := 2
+    effects := #[{ clockEffect with resume := fun _ => pure (.clock 42) }]
+    outputs := #["second"]
+  }
+  let combined := first.append second
+  check (combined.model == 2 && combined.outputs == #["first", "second"])
+    "Sequential transitions lost state or reordered outputs"
+  check (combined.effects.size == 1) "Same-key replacement issued both effects"
+  let some effect := combined.effects[0]? | throw (IO.userError "Combined effect is missing")
+  let completion ← IO.ofExcept (effect.resume (.success 1 (.timestamp 0)))
+  check (messageCodec.encode completion == "{\"clock\":\"42\"}")
+    "Replacement retained the superseded continuation"
+  let cancelled := first.append { model := 3, cancelEffects := #["clock"] }
+  check (cancelled.effects.isEmpty && cancelled.cancelEffects == #["clock"])
+    "Cancellation lost previously issued work or kept newly queued work"
+  let cancelledTwice := cancelled.append { model := 4, cancelEffects := #["clock"] }
+  check (cancelledTwice.cancelEffects == #["clock"]) "Batched cancellation keys were duplicated"
+  let restarted := cancelled.append second
+  check (restarted.effects.size == 1 && restarted.cancelEffects == #["clock"])
+    "Restart lost the cancellation of work from an earlier frame"
+
 def testMain : IO Unit := do
+  transitionChecks
   let runtime ← Application.Runtime.create description
   let initialized ← runtime.dispatch (
     "{\"version\":1,\"kind\":\"initialize\",\"session\":\"test\"," ++
