@@ -1,0 +1,535 @@
+diff --git a/src/runtime/libuv.cpp b/src/runtime/libuv.cpp
+index 656e53d..feb3b91 100644
+--- a/src/runtime/libuv.cpp
++++ b/src/runtime/libuv.cpp
+@@ -40 +40,3 @@ extern "C" LEAN_EXPORT lean_obj_res lean_libuv_version(lean_obj_arg o) {
+-extern "C" void initialize_libuv() {}
++extern "C" void initialize_libuv() {
++    initialize_libuv_timer();
++}
+diff --git a/src/runtime/object.cpp b/src/runtime/object.cpp
+index 3daddb1..4c47eec 100644
+--- a/src/runtime/object.cpp
++++ b/src/runtime/object.cpp
+@@ -74,0 +75,4 @@ namespace lean {
++#ifdef LEAN_EMSCRIPTEN
++void finalize_emscripten_timers();
++#endif
++
+@@ -738,0 +743,7 @@ class task_manager {
++#if defined(LEAN_EMSCRIPTEN) && !defined(LEAN_MULTI_THREAD)
++        // Browser callbacks resolve promises on a later event-loop turn. Run
++        // their dependent tasks cooperatively on that turn when no pthread
++        // task pool exists.
++        run_task(lock, t);
++        return;
++#endif
+@@ -1049,0 +1061,3 @@ extern "C" LEAN_EXPORT void lean_init_task_manager_using(unsigned num_workers) {
++#elif defined(LEAN_EMSCRIPTEN)
++    (void)num_workers;
++    g_task_manager = new task_manager(0);
+@@ -1071,0 +1086,3 @@ extern "C" LEAN_EXPORT void lean_finalize_task_manager() {
++#if defined(LEAN_EMSCRIPTEN)
++    finalize_emscripten_timers();
++#endif
+@@ -1083,0 +1101,3 @@ scoped_task_manager::scoped_task_manager(unsigned num_workers) {
++#elif defined(LEAN_EMSCRIPTEN)
++    (void)num_workers;
++    g_task_manager = new task_manager(0);
+diff --git a/src/runtime/uv/timer.cpp b/src/runtime/uv/timer.cpp
+index c935acb..3e75b4f 100644
+--- a/src/runtime/uv/timer.cpp
++++ b/src/runtime/uv/timer.cpp
+@@ -6,0 +7,7 @@ Author: Sofia Rodrigues, Henrik Böving
++#ifdef LEAN_EMSCRIPTEN
++#if defined(LEAN_MULTI_THREAD)
++#include <emscripten/threading.h>
++#else
++#include <emscripten/html5.h>
++#endif
++#endif
+@@ -7,0 +15,3 @@ Author: Sofia Rodrigues, Henrik Böving
++#include "runtime/thread.h"
++#include <algorithm>
++#include <vector>
+@@ -287 +297,37 @@ extern "C" LEAN_EXPORT lean_obj_res lean_uv_timer_cancel(b_obj_arg obj) {
+-void lean_uv_timer_finalizer(void* ptr);
++enum emscripten_timer_state {
++    EMSCRIPTEN_TIMER_INITIAL,
++    EMSCRIPTEN_TIMER_RUNNING,
++    EMSCRIPTEN_TIMER_FINISHED,
++};
++
++struct emscripten_timer_command;
++
++struct lean_emscripten_timer_object {
++    mutex m_mutex;
++    lean_object * m_promise{nullptr};
++    uint64_t m_timeout;
++    bool m_repeating;
++    emscripten_timer_state m_state{EMSCRIPTEN_TIMER_INITIAL};
++    uint64_t m_generation{0};
++    emscripten_timer_command * m_pending{nullptr};
++};
++
++struct emscripten_timer_command {
++    lean_object * m_timer_obj;
++    uint64_t m_generation;
++    uint64_t m_remaining;
++    int m_timeout_id{0};
++};
++
++static mutex g_emscripten_timers_mutex;
++static std::vector<lean_object *> g_running_emscripten_timers;
++static bool g_accepting_emscripten_timers{false};
++
++static bool register_running_emscripten_timer(lean_object * obj) {
++    lock_guard<mutex> lock(g_emscripten_timers_mutex);
++    if (!g_accepting_emscripten_timers) {
++        return false;
++    }
++    g_running_emscripten_timers.push_back(obj);
++    return true;
++}
+@@ -289,3 +335,6 @@ void lean_uv_timer_finalizer(void* ptr);
+-extern "C" LEAN_EXPORT lean_obj_res lean_uv_timer_mk(uint64_t timeout, uint8_t repeating) {
+-    lean_always_assert(
+-        false && ("Please build a version of Lean4 with libuv to invoke this.")
++static bool unregister_running_emscripten_timer(lean_object * obj) {
++    lock_guard<mutex> lock(g_emscripten_timers_mutex);
++    auto it = std::find(
++        g_running_emscripten_timers.begin(),
++        g_running_emscripten_timers.end(),
++        obj
+@@ -292,0 +342,5 @@ extern "C" LEAN_EXPORT lean_obj_res lean_uv_timer_mk(uint64_t timeout, uint8_t r
++    if (it == g_running_emscripten_timers.end()) {
++        return false;
++    }
++    g_running_emscripten_timers.erase(it);
++    return true;
+@@ -295,4 +349,2 @@ extern "C" LEAN_EXPORT lean_obj_res lean_uv_timer_mk(uint64_t timeout, uint8_t r
+-extern "C" LEAN_EXPORT lean_obj_res lean_uv_timer_next(b_obj_arg timer) {
+-    lean_always_assert(
+-        false && ("Please build a version of Lean4 with libuv to invoke this.")
+-    );
++static lean_emscripten_timer_object * lean_to_emscripten_timer(lean_object * obj) {
++    return static_cast<lean_emscripten_timer_object *>(lean_get_external_data(obj));
+@@ -301,4 +353,100 @@ extern "C" LEAN_EXPORT lean_obj_res lean_uv_timer_next(b_obj_arg timer) {
+-extern "C" LEAN_EXPORT lean_obj_res lean_uv_timer_reset(b_obj_arg timer) {
+-    lean_always_assert(
+-        false && ("Please build a version of Lean4 with libuv to invoke this.")
+-    );
++static void release_timer_command(emscripten_timer_command * command) {
++    lean_dec(command->m_timer_obj);
++    delete command;
++}
++
++static bool emscripten_timer_promise_is_finished(lean_object * promise) {
++    return lean_io_get_task_state_core(
++        reinterpret_cast<lean_object *>(lean_to_promise(promise)->m_result)
++    ) == 2;
++}
++
++static void handle_emscripten_timer_event(void * data);
++
++static void schedule_emscripten_timer_command(void * data) {
++    auto * command = static_cast<emscripten_timer_command *>(data);
++    auto * timer = lean_to_emscripten_timer(command->m_timer_obj);
++    emscripten_timer_command * replaced = nullptr;
++    bool stale = false;
++
++    {
++        lock_guard<mutex> lock(timer->m_mutex);
++        stale = timer->m_state != EMSCRIPTEN_TIMER_RUNNING ||
++            timer->m_generation != command->m_generation;
++        if (!stale) {
++            replaced = timer->m_pending;
++            if (replaced != nullptr) {
++                emscripten_clear_timeout(replaced->m_timeout_id);
++            }
++            constexpr uint64_t maximum_delay = 0x7fffffffULL;
++            uint64_t delay = command->m_remaining > maximum_delay
++                ? maximum_delay
++                : command->m_remaining;
++            command->m_remaining -= delay;
++            timer->m_pending = command;
++            command->m_timeout_id = emscripten_set_timeout(
++                handle_emscripten_timer_event,
++                static_cast<double>(delay),
++                command
++            );
++        }
++    }
++
++    if (replaced != nullptr) {
++        release_timer_command(replaced);
++    }
++    if (stale) {
++        release_timer_command(command);
++    }
++}
++
++static void run_on_emscripten_runtime_thread(void (*function)(void *), void * data) {
++#if defined(LEAN_MULTI_THREAD)
++    if (emscripten_is_main_runtime_thread()) {
++        function(data);
++    } else {
++        emscripten_async_run_in_main_runtime_thread(EM_FUNC_SIG_VI, function, data);
++    }
++#else
++    function(data);
++#endif
++}
++
++static void queue_emscripten_timer(
++    lean_object * timer_obj,
++    uint64_t generation,
++    uint64_t delay
++) {
++    lean_inc(timer_obj);
++    auto * command = new emscripten_timer_command{timer_obj, generation, delay};
++    run_on_emscripten_runtime_thread(schedule_emscripten_timer_command, command);
++}
++
++struct emscripten_timer_cancel_command {
++    lean_object * m_timer_obj;
++    uint64_t m_generation;
++};
++
++static void cancel_emscripten_timer_command(void * data) {
++    auto * command = static_cast<emscripten_timer_cancel_command *>(data);
++    auto * timer = lean_to_emscripten_timer(command->m_timer_obj);
++    emscripten_timer_command * pending = nullptr;
++
++    {
++        lock_guard<mutex> lock(timer->m_mutex);
++        if (timer->m_pending != nullptr &&
++            timer->m_pending->m_generation == command->m_generation) {
++            pending = timer->m_pending;
++            timer->m_pending = nullptr;
++            emscripten_clear_timeout(pending->m_timeout_id);
++        }
++    }
++
++    if (pending != nullptr) {
++        release_timer_command(pending);
++    }
++    if (unregister_running_emscripten_timer(command->m_timer_obj)) {
++        lean_dec(command->m_timer_obj);
++    }
++    lean_dec(command->m_timer_obj);
++    delete command;
+@@ -307,3 +455,113 @@ extern "C" LEAN_EXPORT lean_obj_res lean_uv_timer_reset(b_obj_arg timer) {
+-extern "C" LEAN_EXPORT lean_obj_res lean_uv_timer_stop(b_obj_arg timer) {
+-    lean_always_assert(
+-        false && ("Please build a version of Lean4 with libuv to invoke this.")
++static void queue_emscripten_timer_cancel(
++    lean_object * timer_obj,
++    uint64_t generation
++) {
++    lean_inc(timer_obj);
++    auto * command = new emscripten_timer_cancel_command{
++        timer_obj,
++        generation,
++    };
++    run_on_emscripten_runtime_thread(cancel_emscripten_timer_command, command);
++}
++
++static void resolve_emscripten_timer_promise(lean_object * promise) {
++    lean_object * result = lean_io_promise_resolve(lean_box(0), promise);
++    lean_dec(result);
++    lean_dec(promise);
++}
++
++static void handle_emscripten_timer_event(void * data) {
++    auto * command = static_cast<emscripten_timer_command *>(data);
++    auto * timer = lean_to_emscripten_timer(command->m_timer_obj);
++    lean_object * promise = nullptr;
++    bool release_running_reference = false;
++    bool release_command = false;
++
++    {
++        lock_guard<mutex> lock(timer->m_mutex);
++        if (timer->m_pending != command ||
++            timer->m_state != EMSCRIPTEN_TIMER_RUNNING ||
++            timer->m_generation != command->m_generation) {
++            if (timer->m_pending == command) {
++                timer->m_pending = nullptr;
++            }
++            release_command = true;
++        } else if (command->m_remaining != 0) {
++            constexpr uint64_t maximum_delay = 0x7fffffffULL;
++            uint64_t delay = command->m_remaining > maximum_delay
++                ? maximum_delay
++                : command->m_remaining;
++            command->m_remaining -= delay;
++            command->m_timeout_id = emscripten_set_timeout(
++                handle_emscripten_timer_event,
++                static_cast<double>(delay),
++                command
++            );
++        } else if (timer->m_repeating) {
++            if (timer->m_promise != nullptr &&
++                !emscripten_timer_promise_is_finished(timer->m_promise)) {
++                promise = timer->m_promise;
++                lean_inc(promise);
++            }
++            command->m_remaining = timer->m_timeout;
++            constexpr uint64_t maximum_delay = 0x7fffffffULL;
++            uint64_t delay = command->m_remaining > maximum_delay
++                ? maximum_delay
++                : command->m_remaining;
++            command->m_remaining -= delay;
++            command->m_timeout_id = emscripten_set_timeout(
++                handle_emscripten_timer_event,
++                static_cast<double>(delay),
++                command
++            );
++        } else {
++            timer->m_pending = nullptr;
++            timer->m_state = EMSCRIPTEN_TIMER_FINISHED;
++            if (timer->m_promise != nullptr) {
++                promise = timer->m_promise;
++                lean_inc(promise);
++            }
++            release_running_reference = true;
++            release_command = true;
++        }
++    }
++
++    if (promise != nullptr) {
++        resolve_emscripten_timer_promise(promise);
++    }
++    if (release_running_reference) {
++        if (unregister_running_emscripten_timer(command->m_timer_obj)) {
++            lean_dec(command->m_timer_obj);
++        }
++    }
++    if (release_command) {
++        release_timer_command(command);
++    }
++}
++
++static void lean_emscripten_timer_finalizer(void * ptr) {
++    auto * timer = static_cast<lean_emscripten_timer_object *>(ptr);
++    lean_assert(timer->m_state != EMSCRIPTEN_TIMER_RUNNING);
++    lean_assert(timer->m_pending == nullptr);
++    if (timer->m_promise != nullptr) {
++        lean_dec(timer->m_promise);
++    }
++    delete timer;
++}
++
++void initialize_libuv_timer() {
++    {
++        lock_guard<mutex> lock(g_emscripten_timers_mutex);
++        lean_assert(g_running_emscripten_timers.empty());
++        g_accepting_emscripten_timers = true;
++    }
++    g_uv_timer_external_class = lean_register_external_class(
++        lean_emscripten_timer_finalizer,
++        [](void * ptr, lean_object * visitor) {
++            auto * timer = static_cast<lean_emscripten_timer_object *>(ptr);
++            lock_guard<mutex> lock(timer->m_mutex);
++            if (timer->m_promise != nullptr) {
++                lean_inc(visitor);
++                lean_apply_1(visitor, timer->m_promise);
++            }
++        }
+@@ -312,0 +571,166 @@ extern "C" LEAN_EXPORT lean_obj_res lean_uv_timer_stop(b_obj_arg timer) {
++static void finalize_emscripten_timers_core() {
++    std::vector<lean_object *> running;
++    {
++        lock_guard<mutex> lock(g_emscripten_timers_mutex);
++        g_accepting_emscripten_timers = false;
++        running.swap(g_running_emscripten_timers);
++    }
++
++    for (lean_object * obj : running) {
++        auto * timer = lean_to_emscripten_timer(obj);
++        lean_object * promise = nullptr;
++        emscripten_timer_command * pending = nullptr;
++        {
++            lock_guard<mutex> lock(timer->m_mutex);
++            if (timer->m_state == EMSCRIPTEN_TIMER_RUNNING) {
++                ++timer->m_generation;
++                timer->m_state = EMSCRIPTEN_TIMER_FINISHED;
++                promise = timer->m_promise;
++                timer->m_promise = nullptr;
++                pending = timer->m_pending;
++                timer->m_pending = nullptr;
++            }
++        }
++        if (pending != nullptr) {
++            emscripten_clear_timeout(pending->m_timeout_id);
++            release_timer_command(pending);
++        }
++        if (promise != nullptr) {
++            lean_dec(promise);
++        }
++        lean_dec(obj);
++    }
++}
++
++void finalize_emscripten_timers() {
++#if defined(LEAN_MULTI_THREAD)
++    if (emscripten_is_main_runtime_thread()) {
++        finalize_emscripten_timers_core();
++    } else {
++        emscripten_sync_run_in_main_runtime_thread(
++            EM_FUNC_SIG_V,
++            finalize_emscripten_timers_core
++        );
++    }
++#else
++    finalize_emscripten_timers_core();
++#endif
++}
++
++extern "C" LEAN_EXPORT lean_obj_res lean_uv_timer_mk(uint64_t timeout, uint8_t repeating) {
++    auto * timer = new lean_emscripten_timer_object();
++    timer->m_timeout = timeout;
++    timer->m_repeating = repeating != 0;
++    lean_object * obj = lean_alloc_external(g_uv_timer_external_class, timer);
++    lean_mark_mt(obj);
++    return lean_io_result_mk_ok(obj);
++}
++
++extern "C" LEAN_EXPORT lean_obj_res lean_uv_timer_next(b_obj_arg obj) {
++    auto * timer = lean_to_emscripten_timer(obj);
++    lean_object * promise;
++    bool should_start = false;
++    uint64_t generation = 0;
++    uint64_t delay = 0;
++
++    {
++        lock_guard<mutex> lock(timer->m_mutex);
++        if (timer->m_repeating) {
++            if (timer->m_state == EMSCRIPTEN_TIMER_INITIAL) {
++                if (!register_running_emscripten_timer(obj)) {
++                    return lean_io_result_mk_error(lean_mk_io_user_error(
++                        lean_mk_string("timer runtime has been finalized")
++                    ));
++                }
++                timer->m_promise = lean_io_promise_new();
++                timer->m_state = EMSCRIPTEN_TIMER_RUNNING;
++                generation = ++timer->m_generation;
++                should_start = true;
++                delay = 0;
++                lean_inc(obj);
++            } else if (timer->m_state == EMSCRIPTEN_TIMER_RUNNING &&
++                (timer->m_promise == nullptr ||
++                    emscripten_timer_promise_is_finished(timer->m_promise))) {
++                if (timer->m_promise != nullptr) {
++                    lean_dec(timer->m_promise);
++                }
++                timer->m_promise = lean_io_promise_new();
++            }
++        } else if (timer->m_state == EMSCRIPTEN_TIMER_INITIAL) {
++            if (!register_running_emscripten_timer(obj)) {
++                return lean_io_result_mk_error(lean_mk_io_user_error(
++                    lean_mk_string("timer runtime has been finalized")
++                ));
++            }
++            timer->m_promise = lean_io_promise_new();
++            timer->m_state = EMSCRIPTEN_TIMER_RUNNING;
++            generation = ++timer->m_generation;
++            should_start = true;
++            delay = timer->m_timeout;
++            lean_inc(obj);
++        }
++
++        if (timer->m_promise == nullptr) {
++            promise = lean_io_promise_new();
++        } else {
++            promise = timer->m_promise;
++            lean_inc(promise);
++        }
++    }
++
++    if (should_start) {
++        queue_emscripten_timer(obj, generation, delay);
++    }
++    return lean_io_result_mk_ok(promise);
++}
++
++extern "C" LEAN_EXPORT lean_obj_res lean_uv_timer_reset(b_obj_arg obj) {
++    auto * timer = lean_to_emscripten_timer(obj);
++    bool should_reset = false;
++    uint64_t generation = 0;
++    uint64_t delay = 0;
++
++    {
++        lock_guard<mutex> lock(timer->m_mutex);
++        if (timer->m_state == EMSCRIPTEN_TIMER_RUNNING) {
++            generation = ++timer->m_generation;
++            delay = timer->m_timeout;
++            should_reset = true;
++        }
++    }
++
++    if (should_reset) {
++        queue_emscripten_timer(obj, generation, delay);
++    }
++    return lean_io_result_mk_ok(lean_box(0));
++}
++
++extern "C" LEAN_EXPORT lean_obj_res lean_uv_timer_stop(b_obj_arg obj) {
++    auto * timer = lean_to_emscripten_timer(obj);
++    lean_object * promise = nullptr;
++    bool should_stop = false;
++    uint64_t generation = 0;
++
++    {
++        lock_guard<mutex> lock(timer->m_mutex);
++        if (timer->m_promise != nullptr) {
++            promise = timer->m_promise;
++            timer->m_promise = nullptr;
++        }
++        if (timer->m_state == EMSCRIPTEN_TIMER_RUNNING) {
++            generation = timer->m_generation;
++            ++timer->m_generation;
++            timer->m_state = EMSCRIPTEN_TIMER_FINISHED;
++            should_stop = true;
++        }
++    }
++
++    if (promise != nullptr) {
++        lean_dec(promise);
++    }
++    if (should_stop) {
++        queue_emscripten_timer_cancel(obj, generation);
++    }
++    return lean_io_result_mk_ok(lean_box(0));
++}
++
+@@ -314,3 +738,26 @@ extern "C" LEAN_EXPORT lean_obj_res lean_uv_timer_cancel(b_obj_arg obj) {
+-    lean_always_assert(
+-        false && ("Please build a version of Lean4 with libuv to invoke this.")
+-    );
++    auto * timer = lean_to_emscripten_timer(obj);
++    lean_object * promise = nullptr;
++    bool should_cancel_timeout = false;
++    uint64_t generation = 0;
++
++    {
++        lock_guard<mutex> lock(timer->m_mutex);
++        if (timer->m_state == EMSCRIPTEN_TIMER_RUNNING && timer->m_promise != nullptr) {
++            promise = timer->m_promise;
++            timer->m_promise = nullptr;
++            if (!timer->m_repeating) {
++                generation = timer->m_generation;
++                ++timer->m_generation;
++                timer->m_state = EMSCRIPTEN_TIMER_INITIAL;
++                should_cancel_timeout = true;
++            }
++        }
++    }
++
++    if (promise != nullptr) {
++        lean_dec(promise);
++    }
++    if (should_cancel_timeout) {
++        queue_emscripten_timer_cancel(obj, generation);
++    }
++    return lean_io_result_mk_ok(lean_box(0));

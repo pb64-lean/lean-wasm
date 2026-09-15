@@ -1,7 +1,8 @@
 load("@aspect_rules_js//js:defs.bzl", "js_test")
 load("@aspect_rules_ts//ts:defs.bzl", "ts_project")
-load("@rules_lean//lean:defs.bzl", "lean_binary", "lean_test")
-load("//bazel/lean_wasm:defs.bzl", "lean_wasm_binary")
+load("@rules_lean//lean:defs.bzl", "lean_binary", "lean_library", "lean_test")
+load("//bazel/lean_wasm:defs.bzl", "lean_wasm_binary", "lean_wasm_threaded_binary")
+load("//bazel/lean_wasm:testing.bzl", "browser_test")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -28,6 +29,31 @@ lean_wasm_binary(
     # All imported Lean modules are ahead-of-time compiled into this bundle. The conformance
     # program does not call the native kernel/compiler API, so core-runtime initialization is
     # sufficient and avoids linking the compiler initialization closure into an application.
+    uses_lean_api = False,
+)
+
+lean_library(
+    name = "async_timer",
+    srcs = ["AsyncTimer.lean"],
+    strip_module_prefix = "examples/conformance",
+)
+
+lean_wasm_threaded_binary(
+    name = "async_timer_threaded_wasm",
+    lean = ":async_timer",
+    entry_module = "AsyncTimer",
+    dispatch_function = "lean_wasm_async_timer_dispatch",
+    dispatch_mode = "io",
+    uses_lean_api = False,
+    worker_count = 2,
+)
+
+lean_wasm_binary(
+    name = "async_timer_wasm",
+    lean = ":async_timer",
+    entry_module = "AsyncTimer",
+    dispatch_function = "lean_wasm_async_timer_dispatch",
+    dispatch_mode = "io",
     uses_lean_api = False,
 )
 
@@ -59,4 +85,79 @@ js_test(
         ":wasm_test_ts",
     ],
     entry_point = "wasm.bazel.test.mjs",
+)
+
+filegroup(
+    name = "async_timer_types",
+    srcs = [":async_timer_wasm"],
+    output_group = "types",
+)
+
+ts_project(
+    name = "async_timer_test_ts",
+    testonly = True,
+    srcs = [
+        "async-timer.bazel.test.mts",
+        ":async_timer_types",
+    ],
+    declaration = True,
+    extends = "//:tsconfig",
+    transpiler = "tsc",
+    tsconfig = {},
+    deps = ["//:node_modules/@types/node"],
+)
+
+js_test(
+    name = "async_timer_test",
+    size = "small",
+    data = [
+        ":async_timer_test_ts",
+        ":async_timer_wasm",
+    ],
+    entry_point = "async-timer.bazel.test.mjs",
+)
+
+ts_project(
+    name = "async_timer_browser_test_ts",
+    testonly = True,
+    srcs = [
+        "async-timer.browser.test.mts",
+        ":async_timer_types",
+    ],
+    declaration = True,
+    extends = "//:tsconfig",
+    transpiler = "tsc",
+    tsconfig = {},
+    deps = [
+        "//:node_modules/@types/node",
+        "//:node_modules/playwright-core",
+        "//testing:browser",
+        "//testing:static_server",
+    ],
+)
+
+ts_project(
+    name = "async_timer_threaded_worker_ts",
+    srcs = ["async-timer-threaded-worker.mts"],
+    declaration = True,
+    extends = "//:tsconfig",
+    transpiler = "tsc",
+    tsconfig = {},
+    deps = ["//runtime:runtime_ts"],
+)
+
+browser_test(
+    name = "async_timer_browser_test",
+    size = "medium",
+    src = "async-timer.browser.test.mjs",
+    data = [
+        "async-timer.html",
+        ":async_timer_browser_test_ts",
+        ":async_timer_threaded_wasm",
+        ":async_timer_threaded_worker_ts",
+        ":async_timer_wasm",
+        "//runtime",
+        "//testing:browser",
+        "//testing:static_server",
+    ],
 )

@@ -196,7 +196,7 @@
     "//bazel/lean_wasm:extensions.bzl%lean_wasm": {
       "general": {
         "bzlTransitiveDigest": "nqLQU+ufZravKB8n/lYrd9LkCArXzOAczAD9ofJ110M=",
-        "usagesDigest": "2sYHnhAFPjqqP3TuUSPfm6uSUXny6i1t9bo7DvqIwYs=",
+        "usagesDigest": "6whfCOM5Lec4DWNWLnztWbdvEfWDkR5nO0Kq9E04Ch4=",
         "recordedFileInputs": {},
         "recordedDirentsInputs": {},
         "envVariables": {},
@@ -211,7 +211,8 @@
                 "@@//bazel/lean_wasm:patches/0003-emscripten-os-group-stub-abi.patch",
                 "@@//bazel/lean_wasm:patches/0004-emscripten-temp-path-stub-abi.patch",
                 "@@//bazel/lean_wasm:patches/0005-wasm-erased-argument-abi.patch",
-                "@@//bazel/lean_wasm:patches/0006-32bit-boxed-values.patch"
+                "@@//bazel/lean_wasm:patches/0006-32bit-boxed-values.patch",
+                "@@//bazel/lean_wasm:patches/0007-emscripten-async-timers.patch"
               ],
               "host_lean": "@@rules_lean++lean+lean4_toolchain//:bin/lean",
               "profile": "single_threaded"
@@ -227,7 +228,8 @@
                 "@@//bazel/lean_wasm:patches/0003-emscripten-os-group-stub-abi.patch",
                 "@@//bazel/lean_wasm:patches/0004-emscripten-temp-path-stub-abi.patch",
                 "@@//bazel/lean_wasm:patches/0005-wasm-erased-argument-abi.patch",
-                "@@//bazel/lean_wasm:patches/0006-32bit-boxed-values.patch"
+                "@@//bazel/lean_wasm:patches/0006-32bit-boxed-values.patch",
+                "@@//bazel/lean_wasm:patches/0007-emscripten-async-timers.patch"
               ],
               "host_lean": "@@rules_lean++lean+lean4_toolchain//:bin/lean",
               "profile": "threaded"
@@ -243,7 +245,8 @@
                 "@@//bazel/lean_wasm:patches/0003-emscripten-os-group-stub-abi.patch",
                 "@@//bazel/lean_wasm:patches/0004-emscripten-temp-path-stub-abi.patch",
                 "@@//bazel/lean_wasm:patches/0005-wasm-erased-argument-abi.patch",
-                "@@//bazel/lean_wasm:patches/0006-32bit-boxed-values.patch"
+                "@@//bazel/lean_wasm:patches/0006-32bit-boxed-values.patch",
+                "@@//bazel/lean_wasm:patches/0007-emscripten-async-timers.patch"
               ],
               "host_lean": "@@rules_lean++lean+lean4_toolchain//:bin/lean",
               "profile": "compiler"

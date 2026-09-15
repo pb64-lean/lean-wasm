@@ -53,7 +53,10 @@ let
     patch -d source -p1 < ${./patches/0004-emscripten-temp-path-stub-abi.patch}
     patch -d source -p1 < ${./patches/0005-wasm-erased-argument-abi.patch}
 
-    ${pkgs.lib.optionalString patchedRuntime "patch -d source -p1 < ${./patches/0006-32bit-boxed-values.patch}\n"}${pkgs.lib.optionalString compiler ''
+    ${pkgs.lib.optionalString patchedRuntime ''
+      patch -d source -p1 < ${./patches/0006-32bit-boxed-values.patch}
+      patch -d source -p1 < ${./patches/0007-emscripten-async-timers.patch}
+    ''}${pkgs.lib.optionalString compiler ''
       substituteInPlace source/src/CMakeLists.txt \
         --replace-fail 'set(GIT_SHA1 "")' 'set(GIT_SHA1 "${leanRevision}")'
     ''}# ExternalProject may not fetch during a Nix build. Keep upstream's own
