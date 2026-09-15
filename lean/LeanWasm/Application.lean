@@ -491,6 +491,11 @@ private def SubscriptionLifetime.matches (lifetime : SubscriptionLifetime)
   lifetime.key == source.key && lifetime.source == source.source &&
     lifetime.resourceScope == source.resourceScope
 
+private structure ResourceScopeSet where
+  scopes : Array ResourceScope := #[]
+  byKey : Std.HashMap String ResourceScope := {}
+  encoded : String := "[]"
+
 private structure Live (Model Msg : Type) where
   session : String
   scope : LeanWasm.Browser.Scope
@@ -498,7 +503,7 @@ private structure Live (Model Msg : Type) where
   revision : UInt64
   nextRequestId : UInt64
   nextBindingId : UInt64
-  resourceScopes : Array ResourceScope := #[]
+  resourceScopes : ResourceScopeSet := {}
   pending : Array (Pending Msg) := #[]
   bindings : Array (Binding Msg) := #[]
   currentBindingIds : Array UInt64 := #[]
@@ -544,16 +549,23 @@ private def validateJson (encoded label : String) : Except String Unit := do
   | .ok _ => pure ()
   | .error message => throw s!"{label} is not valid JSON: {message}"
 
-private def validateResourceScopes (scopes previous : Array ResourceScope) (maximum : Nat) :
-    Except String (Std.HashMap String ResourceScope) := do
+private def optionalKeyJson : Option String → String
+  | none => "null"
+  | some key => LeanWasm.Wire.jsonString key
+
+private def encodeResourceScope (scope : ResourceScope) : String :=
+  "{\"key\":" ++ LeanWasm.Wire.jsonString scope.key ++
+    ",\"parent\":" ++ optionalKeyJson scope.parent ++ "}"
+
+private def prepareResourceScopes (scopes : Array ResourceScope) (previous : ResourceScopeSet)
+    (maximum : Nat) : Except String ResourceScopeSet := do
   if scopes.size > maximum then throw s!"application exceeds {maximum} resource scopes"
-  let previousByKey := previous.foldl
-    (fun (index : Std.HashMap String ResourceScope) source => index.insert source.key source) {}
+  if scopes == previous.scopes then return previous
   let mut byKey : Std.HashMap String ResourceScope := {}
   for source in scopes do
     if source.key.isEmpty || source.key.length > 256 then throw "resource scope key has an invalid length"
     if byKey.contains source.key then throw s!"duplicate resource scope {source.key}"
-    if let some old := previousByKey[source.key]? then
+    if let some old := previous.byKey[source.key]? then
       unless old.parent == source.parent do throw s!"resource scope {source.key} changed parent"
     byKey := byKey.insert source.key source
   for source in scopes do
@@ -571,15 +583,8 @@ private def validateResourceScopes (scopes previous : Array ResourceScope) (maxi
       let some owner := byKey[key]? | throw s!"unknown resource scope {key}"
       current := owner.parent
     for key in path do completed := completed.insert key
-  return byKey
-
-private def optionalKeyJson : Option String → String
-  | none => "null"
-  | some key => LeanWasm.Wire.jsonString key
-
-private def encodeResourceScope (scope : ResourceScope) : String :=
-  "{\"key\":" ++ LeanWasm.Wire.jsonString scope.key ++
-    ",\"parent\":" ++ optionalKeyJson scope.parent ++ "}"
+  return { scopes, byKey, encoded :=
+    "[" ++ String.intercalate "," (scopes.toList.map encodeResourceScope) ++ "]" }
 
 private def prepare (description : Description Model Init Msg View Output)
     (previous : Live Model Msg) (transition : Transition Model Msg Output) (binary : Bool := false) : Except String
@@ -587,8 +592,9 @@ private def prepare (description : Description Model Init Msg View Output)
   if transition.outputs.size > description.maxOutputsPerFrame then
     throw s!"transition exceeds {description.maxOutputsPerFrame} outputs"
 
-  let resourceScopes := description.resourceScopes transition.model
-  let scopes ← validateResourceScopes resourceScopes previous.resourceScopes description.maxResourceScopes
+  let resourceScopes ← prepareResourceScopes (description.resourceScopes transition.model)
+    previous.resourceScopes description.maxResourceScopes
+  let scopes := resourceScopes.byKey
   let remainsLive := fun (effect : Pending Msg) => effect.resourceScope.all scopes.contains
   let mut pending := previous.pending.filter remainsLive
   let mut cancellations := (previous.pending.filter (fun effect => !remainsLive effect)).map (·.requestId)
@@ -684,7 +690,7 @@ private def prepare (description : Description Model Init Msg View Output)
       ",\"revision\":\"" ++ toString revision ++
       "\",\"generation\":\"" ++ toString generation ++
       "\",\"view\":" ++ view ++
-      ",\"resourceScopes\":[" ++ String.intercalate "," (resourceScopes.toList.map encodeResourceScope) ++ "]" ++
+      ",\"resourceScopes\":" ++ resourceScopes.encoded ++
       ",\"effects\":[" ++ String.intercalate "," requests.toList ++ "]" ++
       ",\"cancellations\":[" ++ String.intercalate ","
         (cancellations.toList.map (fun id => "\"" ++ toString id ++ "\"")) ++ "]" ++

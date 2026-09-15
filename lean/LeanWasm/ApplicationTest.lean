@@ -155,6 +155,18 @@ private def resourceScopeChecks : IO Unit := do
     if model == 0 then #[task, component] else #[{ task with parent := none }, component] }
   let _ ← changed.dispatch initializeCommand
   check (contains (← changed.dispatch increment) "changed parent") "A live scope changed parent"
+  let reordered ← Application.Runtime.create { scopedDescription with resourceScopes := fun model =>
+    if model == 0 then #[task, component] else #[component, task] }
+  let _ ← reordered.dispatch initializeCommand
+  for _ in [:2] do
+    let response ← reordered.dispatch increment
+    check (contains response "\"resourceScopes\":[{\"key\":\"component\",\"parent\":null},{\"key\":\"task\",\"parent\":\"component\"}]")
+      "Reordered or unchanged scopes lost their declared order"
+    check (contains response "\"cancellations\":[]") "Retained scopes cancelled their pending effects"
+  let completed ← reordered.dispatch ("{\"version\":2,\"kind\":\"complete\",\"session\":\"resources\",\"completion\":" ++
+    "{\"version\":2,\"requestId\":\"1\",\"kind\":\"success\",\"value\":{\"kind\":\"timestamp\",\"nanoseconds\":\"7\"}}}")
+  check (contains completed "\"outputs\":[\"clock completed\"]")
+    "Retained scopes lost their effect continuation"
 
 private def rejected {α : Type} : Except String α → Bool
   | .error _ => true
