@@ -14,7 +14,7 @@ test("application frames retain typed views, effects, subscriptions, and exact i
   const response = decodeApplicationResponse<{ count: string }, string>(JSON.stringify({
     version: 1, kind: "frame", session: "session-a",
     revision: "9007199254740993", generation: "9", view: { count: "4" },
-    effects: [{ version: 1, requestId: "18446744073709551615", scope, operation: { kind: "monotonicNanos" } }],
+    effects: [{ version: 2, requestId: "18446744073709551615", scope, operation: { kind: "monotonicNanos" } }],
     cancellations: ["8"],
     subscriptions: [{
       bindingId: "11", generation: "9", key: "increment", selector: "#increment", eventType: "click",

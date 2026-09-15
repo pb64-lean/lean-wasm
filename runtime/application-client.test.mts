@@ -27,7 +27,7 @@ function frame(
     version: 1, kind: "frame", session, revision: String(revision), generation: String(revision),
     view: { revision },
     effects: options.effect
-      ? [{ version: 1, requestId: "1", scope, operation: { kind: "sleep", milliseconds: "1000" } }]
+      ? [{ version: 2, requestId: "1", scope, operation: { kind: "sleep", milliseconds: "1000" } }]
       : [],
     cancellations: options.cancel ? ["1"] : [],
     subscriptions: options.subscription ? [{

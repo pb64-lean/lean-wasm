@@ -3,17 +3,36 @@ import type { OpaqueHandle } from "./handles.mjs";
 import { parseStrictJson, StrictJsonError } from "./strict-json.mjs";
 import { isHostExtensionName } from "./manifest.mjs";
 
-export const HOST_PROTOCOL_VERSION = 1 as const;
+export const HOST_PROTOCOL_VERSION = 2 as const;
 export const DEFAULT_HOST_JSON_LIMIT = 16 * 1024 * 1024;
 export const DEFAULT_HOST_BINARY_LIMIT = 8 * 1024 * 1024;
 
-export type HostErrorCode = "malformed" | "unavailable" | "invalidHandle" | "disposed" | "cancelled" | "timeout" | "network" | "hostException";
+export type HostErrorCode = "malformed" | "unavailable" | "invalidHandle" | "disposed" | "cancelled" | "timeout" | "network" | "limit" | "hostException";
 /** Fetch has no protocol-version selector; HTTP/1.1 is the wire-format sentinel for Std.Http. */
 export type HttpVersionWire = "HTTP/1.1";
 export type ConsoleLevelWire = "debug" | "info" | "warning" | "error";
 export type StorageAreaWire = "session" | "local";
 export type FetchCancellationWire = "abort";
 export type FetchRetryModeWire = "never" | "read" | "keyed";
+export type FetchCredentialsWire = "omit" | "same-origin" | "include";
+export type FetchRedirectWire = "follow" | "error" | "manual";
+export type FetchResponseTypeWire = "basic" | "cors" | "default" | "error" | "opaque" | "opaqueredirect";
+
+export type HostFetchAuthenticationWire =
+  | { readonly kind: "anonymous" }
+  | { readonly kind: "required"; readonly permission: string };
+export type HostFetchOriginPolicyWire =
+  | { readonly kind: "same-origin" }
+  | { readonly kind: "allowed"; readonly origins: readonly string[] }
+  | { readonly kind: "any" };
+export type HostFetchBodyWire =
+  | { readonly kind: "buffered"; readonly bytes: string }
+  | { readonly kind: "stream"; readonly expectedBytes: string | null };
+export interface HostFetchLimitsWire {
+  readonly requestBytes: string;
+  readonly responseBytes: string;
+  readonly headerBytes: string;
+}
 
 export interface HostHeaderWire { readonly name: string; readonly value: string; }
 export interface HostFetchPolicyWire {
@@ -28,7 +47,12 @@ export interface HostFetchRequestWire {
   readonly method: string;
   readonly version: HttpVersionWire;
   readonly headers: readonly HostHeaderWire[];
-  readonly body: string;
+  readonly body: HostFetchBodyWire;
+  readonly authentication: HostFetchAuthenticationWire;
+  readonly credentials: FetchCredentialsWire;
+  readonly redirect: FetchRedirectWire;
+  readonly originPolicy: HostFetchOriginPolicyWire;
+  readonly limits: HostFetchLimitsWire;
   readonly policy?: HostFetchPolicyWire;
 }
 
@@ -43,6 +67,11 @@ export type HostOperationWire =
   | { readonly kind: "monotonicNanos" }
   | { readonly kind: "sleep"; readonly milliseconds: string }
   | { readonly kind: "fetch"; readonly request: HostFetchRequestWire }
+  | { readonly kind: "fetchOpen"; readonly request: HostFetchRequestWire }
+  | { readonly kind: "fetchWrite"; readonly transaction: OpaqueHandle; readonly chunk: string }
+  | { readonly kind: "fetchFinish"; readonly transaction: OpaqueHandle }
+  | { readonly kind: "fetchRead"; readonly transaction: OpaqueHandle; readonly maximumBytes: string }
+  | { readonly kind: "fetchClose"; readonly transaction: OpaqueHandle }
   | { readonly kind: "storageGet"; readonly area: StorageAreaWire; readonly key: string }
   | { readonly kind: "storageSet"; readonly area: StorageAreaWire; readonly key: string; readonly value: string }
   | { readonly kind: "storageRemove"; readonly area: StorageAreaWire; readonly key: string }
@@ -67,9 +96,12 @@ export interface HostFetchResponseWire {
   readonly url: string;
   readonly status: number;
   readonly statusText: string;
+  readonly responseType: FetchResponseTypeWire;
   readonly headers: readonly HostHeaderWire[];
   readonly body: string;
 }
+
+export type HostFetchResponseHeadWire = Omit<HostFetchResponseWire, "body">;
 
 export type HostValueWire =
   | { readonly kind: "unit" }
@@ -77,6 +109,7 @@ export type HostValueWire =
   | { readonly kind: "bytes"; readonly value: string }
   | { readonly kind: "timestamp"; readonly nanoseconds: string }
   | { readonly kind: "fetchResponse"; readonly value: HostFetchResponseWire }
+  | { readonly kind: "fetchResponseHead"; readonly value: HostFetchResponseHeadWire }
   | { readonly kind: "handle"; readonly value: OpaqueHandle };
 
 export interface HostFailureWire { readonly code: HostErrorCode; readonly message: string; }
@@ -102,12 +135,15 @@ interface RequiredLimits {
 const u64Maximum = (1n << 64n) - 1n;
 const base64Alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 const base64Values = new Map([...base64Alphabet].map((character, index) => [character, index]));
-const hostErrorCodes = new Set<HostErrorCode>(["malformed", "unavailable", "invalidHandle", "disposed", "cancelled", "timeout", "network", "hostException"]);
+const hostErrorCodes = new Set<HostErrorCode>(["malformed", "unavailable", "invalidHandle", "disposed", "cancelled", "timeout", "network", "limit", "hostException"]);
 const httpVersions = new Set<HttpVersionWire>(["HTTP/1.1"]);
 const consoleLevels = new Set<ConsoleLevelWire>(["debug", "info", "warning", "error"]);
 const storageAreas = new Set<StorageAreaWire>(["session", "local"]);
 const fetchCancellations = new Set<FetchCancellationWire>(["abort"]);
 const fetchRetryModes = new Set<FetchRetryModeWire>(["never", "read", "keyed"]);
+const fetchCredentials = new Set<FetchCredentialsWire>(["omit", "same-origin", "include"]);
+const fetchRedirects = new Set<FetchRedirectWire>(["follow", "error", "manual"]);
+const fetchResponseTypes = new Set<FetchResponseTypeWire>(["basic", "cors", "default", "error", "opaque", "opaqueredirect"]);
 
 function positive(value: number | undefined, fallback: number, label: string): number {
   const result = value ?? fallback;
@@ -259,24 +295,115 @@ function fetchPolicy(value: unknown, method: string, headers: readonly HostHeade
   return Object.freeze({ timeoutMs: timeoutMs.toString(), cancellation, retry, attempts });
 }
 
+function positiveSafeDecimal(value: unknown, label: string): string {
+  const parsed = parseDecimal(value, label, BigInt(Number.MAX_SAFE_INTEGER));
+  if (parsed === 0n) throw new HostProtocolError(`${label} must be positive`);
+  return parsed.toString();
+}
+
+function fetchAuthentication(value: unknown): HostFetchAuthenticationWire {
+  const label = "host request operation.request.authentication";
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    throw new HostProtocolError(`${label} must be an object`);
+  }
+  const kind = (value as Record<string, unknown>).kind;
+  if (kind === "anonymous") {
+    record(value, label, ["kind"]);
+    return Object.freeze({ kind });
+  }
+  if (kind === "required") {
+    const input = record(value, label, ["kind", "permission"]);
+    return Object.freeze({ kind, permission: text(input.permission, `${label}.permission`, 1024, false) });
+  }
+  throw new HostProtocolError(`${label}.kind has unsupported value ${String(kind)}`);
+}
+
+function fetchOriginPolicy(value: unknown, options: RequiredLimits): HostFetchOriginPolicyWire {
+  const label = "host request operation.request.originPolicy";
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    throw new HostProtocolError(`${label} must be an object`);
+  }
+  const kind = (value as Record<string, unknown>).kind;
+  if (kind === "same-origin" || kind === "any") {
+    record(value, label, ["kind"]);
+    return Object.freeze({ kind });
+  }
+  if (kind === "allowed") {
+    const input = record(value, label, ["kind", "origins"]);
+    if (!Array.isArray(input.origins) || input.origins.length === 0 || input.origins.length > 64) {
+      throw new HostProtocolError(`${label}.origins must contain between 1 and 64 origins`);
+    }
+    const origins = input.origins.map((origin, index) =>
+      text(origin, `${label}.origins[${index}]`, options.maxTextScalars, false));
+    if (new Set(origins).size !== origins.length) throw new HostProtocolError(`${label}.origins contains a duplicate`);
+    return Object.freeze({ kind, origins: Object.freeze(origins) });
+  }
+  throw new HostProtocolError(`${label}.kind has unsupported value ${String(kind)}`);
+}
+
+function fetchBody(value: unknown, options: RequiredLimits): HostFetchBodyWire {
+  const label = "host request operation.request.body";
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    throw new HostProtocolError(`${label} must be an object`);
+  }
+  const kind = (value as Record<string, unknown>).kind;
+  if (kind === "buffered") {
+    const input = record(value, label, ["kind", "bytes"]);
+    const bytes = text(input.bytes, `${label}.bytes`, Math.ceil(options.maxBinaryBytes * 4 / 3));
+    decodeBase64Url(bytes, `${label}.bytes`, options.maxBinaryBytes);
+    return Object.freeze({ kind, bytes });
+  }
+  if (kind === "stream") {
+    const input = record(value, label, ["kind", "expectedBytes"]);
+    const expectedBytes = input.expectedBytes === null
+      ? null
+      : parseDecimal(input.expectedBytes, `${label}.expectedBytes`, BigInt(Number.MAX_SAFE_INTEGER)).toString();
+    return Object.freeze({ kind, expectedBytes });
+  }
+  throw new HostProtocolError(`${label}.kind has unsupported value ${String(kind)}`);
+}
+
 function fetchRequest(value: unknown, options: RequiredLimits): HostFetchRequestWire {
   const label = "host request operation.request";
   if (value === null || typeof value !== "object" || Array.isArray(value)) throw new HostProtocolError(`${label} must be an object`);
   const hasPolicy = Object.hasOwn(value, "policy");
-  const input = record(value, label, hasPolicy
-    ? ["url", "method", "version", "headers", "body", "policy"]
-    : ["url", "method", "version", "headers", "body"]);
-  const method = text(input.method, "host request operation.request.method", 32, false).toUpperCase();
-  if (!/^[!#$%&'*+.^_`|~0-9A-Z-]+$/.test(method)) throw new HostProtocolError("host request operation.request.method is not an HTTP token");
-  const body = text(input.body, "host request operation.request.body", Math.ceil(options.maxBinaryBytes * 4 / 3));
-  decodeBase64Url(body, "host request operation.request.body", options.maxBinaryBytes);
+  const fields = ["url", "method", "version", "headers", "body", "authentication", "credentials", "redirect", "originPolicy", "limits"];
+  const input = record(value, label, hasPolicy ? [...fields, "policy"] : fields);
+  const inputMethod = text(input.method, "host request operation.request.method", 32, false);
+  const method = ["DELETE", "GET", "HEAD", "OPTIONS", "POST", "PUT"].includes(inputMethod.toUpperCase())
+    ? inputMethod.toUpperCase() : inputMethod;
+  if (!/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(method)) throw new HostProtocolError("host request operation.request.method is not an HTTP token");
   const headers = decodeHeaderArray(input.headers, "host request operation.request.headers", options);
+  const limitsInput = record(input.limits, `${label}.limits`, ["requestBytes", "responseBytes", "headerBytes"]);
+  const limits = Object.freeze({
+    requestBytes: positiveSafeDecimal(limitsInput.requestBytes, `${label}.limits.requestBytes`),
+    responseBytes: positiveSafeDecimal(limitsInput.responseBytes, `${label}.limits.responseBytes`),
+    headerBytes: positiveSafeDecimal(limitsInput.headerBytes, `${label}.limits.headerBytes`),
+  });
+  const body = fetchBody(input.body, options);
+  if (body.kind === "buffered" && BigInt(decodeBase64Url(body.bytes).byteLength) > BigInt(limits.requestBytes)) {
+    throw new HostProtocolError(`${label}.body exceeds the request byte limit`);
+  }
+  if (body.kind === "stream" && body.expectedBytes !== null && BigInt(body.expectedBytes) > BigInt(limits.requestBytes)) {
+    throw new HostProtocolError(`${label}.body expected length exceeds the request byte limit`);
+  }
+  const credentials = choice(input.credentials, `${label}.credentials`, fetchCredentials);
+  const redirect = choice(input.redirect, `${label}.redirect`, fetchRedirects);
+  const originPolicy = fetchOriginPolicy(input.originPolicy, options);
+  if (originPolicy.kind !== "any" && redirect === "follow") {
+    throw new HostProtocolError(`${label}.redirect follow requires an unrestricted origin policy`);
+  }
   return Object.freeze({
     url: text(input.url, "host request operation.request.url", options.maxTextScalars, false),
     method,
     version: choice(input.version, "host request operation.request.version", httpVersions),
     headers,
     body,
+    authentication: fetchAuthentication(input.authentication),
+    credentials,
+    redirect,
+    originPolicy,
+    limits,
     ...(hasPolicy ? { policy: fetchPolicy(input.policy, method, headers) } : {}),
   });
 }
@@ -301,7 +428,38 @@ function decodeOperation(value: unknown, options: RequiredLimits): HostOperation
       parseUInt64(input.milliseconds, "host request operation.milliseconds");
       return Object.freeze({ kind, milliseconds: input.milliseconds as string });
     }
-    case "fetch": { const input = record(value, "host request operation", ["kind", "request"]); return Object.freeze({ kind, request: fetchRequest(input.request, options) }); }
+    case "fetch":
+    case "fetchOpen": {
+      const input = record(value, "host request operation", ["kind", "request"]);
+      const request = fetchRequest(input.request, options);
+      if (kind === "fetch" && request.body.kind !== "buffered") {
+        throw new HostProtocolError("buffered Fetch requires a buffered request body");
+      }
+      if (kind === "fetchOpen" && request.policy !== undefined &&
+          (request.policy.retry !== "never" || request.policy.attempts !== 1)) {
+        throw new HostProtocolError("Fetch transactions do not support replay retries");
+      }
+      return Object.freeze({ kind, request });
+    }
+    case "fetchWrite": {
+      const input = record(value, "host request operation", ["kind", "transaction", "chunk"]);
+      const chunk = text(input.chunk, "host request operation.chunk", Math.ceil(options.maxBinaryBytes * 4 / 3));
+      decodeBase64Url(chunk, "host request operation.chunk", options.maxBinaryBytes);
+      return Object.freeze({ kind, transaction: handle(input.transaction, "host request operation.transaction"), chunk });
+    }
+    case "fetchFinish":
+    case "fetchClose": {
+      const input = record(value, "host request operation", ["kind", "transaction"]);
+      return Object.freeze({ kind, transaction: handle(input.transaction, "host request operation.transaction") });
+    }
+    case "fetchRead": {
+      const input = record(value, "host request operation", ["kind", "transaction", "maximumBytes"]);
+      const maximumBytes = positiveSafeDecimal(input.maximumBytes, "host request operation.maximumBytes");
+      if (BigInt(maximumBytes) > BigInt(options.maxBinaryBytes)) {
+        throw new HostProtocolError(`host request operation.maximumBytes exceeds ${options.maxBinaryBytes}`);
+      }
+      return Object.freeze({ kind, transaction: handle(input.transaction, "host request operation.transaction"), maximumBytes });
+    }
     case "storageGet": {
       const input = record(value, "host request operation", ["kind", "area", "key"]);
       return Object.freeze({ kind, area: choice(input.area, "host request operation.area", storageAreas), key: text(input.key, "host request operation.key", options.maxTextScalars) });
@@ -392,26 +550,46 @@ export function decodeHostRequest(value: unknown, optionsInput: HostProtocolLimi
   return Object.freeze({ version: HOST_PROTOCOL_VERSION, requestId: input.requestId as string, scope: handle(input.scope, "host request.scope"), operation: decodeOperation(input.operation, options) });
 }
 
-function fetchResponse(value: unknown, options: RequiredLimits): HostFetchResponseWire {
-  const input = record(value, "host completion fetch response", ["url", "status", "statusText", "headers", "body"]);
-  if (!Number.isInteger(input.status) || (input.status as number) < 100 || (input.status as number) > 999) {
-    throw new HostProtocolError("host completion fetch response.status must be a three-digit HTTP status");
+function fetchResponseHead(value: unknown, options: RequiredLimits, body: boolean): HostFetchResponseHeadWire {
+  const label = body ? "host completion fetch response" : "host completion fetch response head";
+  const input = record(value, label, body
+    ? ["url", "status", "statusText", "responseType", "headers", "body"]
+    : ["url", "status", "statusText", "responseType", "headers"]);
+  const status = input.status;
+  if (!Number.isInteger(status) || (status as number) < 0 || (status as number) > 999) {
+    throw new HostProtocolError(`${label}.status must be zero or a three-digit HTTP status`);
   }
+  const responseType = choice(input.responseType, `${label}.responseType`, fetchResponseTypes);
+  const filtered = responseType === "error" || responseType === "opaque" || responseType === "opaqueredirect";
+  if (((status as number) === 0) !== filtered) {
+    throw new HostProtocolError(`${label}.status and responseType do not describe the same Fetch response visibility`);
+  }
+  const statusText = text(input.statusText, `${label}.statusText`, 1024);
+  if (!/^[\t\x20-\x7e]*$/.test(statusText)) {
+    throw new HostProtocolError(`${label}.statusText is not a valid HTTP reason phrase`);
+  }
+  const headers = decodeHeaderArray(input.headers, `${label}.headers`, options);
+  if (filtered && (statusText !== "" || headers.length !== 0)) {
+    throw new HostProtocolError(`${label} exposes metadata from a filtered Fetch response`);
+  }
+  return Object.freeze({
+    url: text(input.url, `${label}.url`, options.maxTextScalars),
+    status: status as number,
+    statusText,
+    responseType,
+    headers,
+  });
+}
+
+function fetchResponse(value: unknown, options: RequiredLimits): HostFetchResponseWire {
+  const head = fetchResponseHead(value, options, true);
+  const input = value as Record<string, unknown>;
   const body = text(input.body, "host completion fetch response.body", Math.ceil(options.maxBinaryBytes * 4 / 3));
   decodeBase64Url(body, "host completion fetch response.body", options.maxBinaryBytes);
-  return Object.freeze({
-    url: text(input.url, "host completion fetch response.url", options.maxTextScalars),
-    status: input.status as number,
-    statusText: (() => {
-      const value = text(input.statusText, "host completion fetch response.statusText", 1024);
-      if (!/^[\t\x20-\x7e]*$/.test(value)) {
-        throw new HostProtocolError("host completion fetch response.statusText is not a valid HTTP reason phrase");
-      }
-      return value;
-    })(),
-    headers: decodeHeaderArray(input.headers, "host completion fetch response.headers", options),
-    body,
-  });
+  if ((head.responseType === "error" || head.responseType === "opaque" || head.responseType === "opaqueredirect") && body !== "") {
+    throw new HostProtocolError("host completion filtered fetch response exposes a body");
+  }
+  return Object.freeze({ ...head, body });
 }
 
 function decodeHostValue(value: unknown, options: RequiredLimits): HostValueWire {
@@ -437,6 +615,10 @@ function decodeHostValue(value: unknown, options: RequiredLimits): HostValueWire
     case "fetchResponse": {
       const input = record(value, "host completion value", ["kind", "value"]);
       return Object.freeze({ kind, value: fetchResponse(input.value, options) });
+    }
+    case "fetchResponseHead": {
+      const input = record(value, "host completion value", ["kind", "value"]);
+      return Object.freeze({ kind, value: fetchResponseHead(input.value, options, false) });
     }
     case "handle": {
       const input = record(value, "host completion value", ["kind", "value"]);

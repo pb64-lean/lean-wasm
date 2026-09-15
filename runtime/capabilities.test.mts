@@ -8,11 +8,23 @@ import {
   createTimerCapability,
   dispatchBrowserOperation,
 } from "./capabilities.mjs";
+import type { FetchRequest } from "./capabilities.mjs";
 import { createDomCapability } from "./dom.mjs";
 import { CapabilityError, HandleError } from "./errors.mjs";
 import { OpaqueHandleTable } from "./handles.mjs";
 import { ResourceScope } from "./scope.mjs";
 import { createEmscriptenVirtualFileSystem } from "./vfs.mjs";
+
+const fetchRequest = (url: string, changes: Partial<FetchRequest> = {}): FetchRequest => ({
+  url,
+  credentials: "omit" as const,
+  redirect: "error" as const,
+  originPolicy: { kind: "any" as const },
+  requestByteLimit: 1024,
+  responseByteLimit: 1024,
+  headerByteLimit: 1024,
+  ...changes,
+});
 
 test("timer and fetch capabilities propagate cancellation", async () => {
   let cleared = false;
@@ -29,7 +41,7 @@ test("timer and fetch capabilities propagate cancellation", async () => {
   const fetchImpl = ((_: string | URL | Request, init?: RequestInit) => new Promise<Response>((_, reject) => {
     init?.signal?.addEventListener("abort", () => reject(init.signal?.reason), { once: true });
   })) as typeof globalThis.fetch;
-  const fetching = createFetchCapability(fetchImpl).request({ url: "https://example.test/slow" }, { signal: timerAbort.signal });
+  const fetching = createFetchCapability(fetchImpl).request(fetchRequest("https://example.test/slow"), { signal: timerAbort.signal });
   await assert.rejects(fetching, error => error === reason);
 });
 
@@ -45,7 +57,9 @@ test("fetch stops reading and cancels a streamed body at its byte limit", async 
   }, { highWaterMark: 0 });
   const fetchImpl = (async () => new Response(stream)) as typeof globalThis.fetch;
   await assert.rejects(
-    () => createFetchCapability(fetchImpl, 5).request({ url: "https://example.test/large" }),
+    () => createFetchCapability(fetchImpl, 5).request(fetchRequest("https://example.test/large", {
+      requestByteLimit: 5, responseByteLimit: 5, headerByteLimit: 5,
+    })),
     (error: unknown) => error instanceof CapabilityError && error.code === "limit",
   );
   assert.equal(cancelled, true);
@@ -64,7 +78,7 @@ test("fetch cancellation actively releases a stalled response-body reader", asyn
   const controller = new AbortController();
   const reason = new Error("response read cancelled");
   const request = createFetchCapability(fetchImpl).request(
-    { url: "https://example.test/stalled" },
+    fetchRequest("https://example.test/stalled"),
     { signal: controller.signal },
   );
   await reading;
@@ -80,7 +94,7 @@ test("fetch cancellation actively releases a stalled response-body reader", asyn
   }) as typeof globalThis.fetch;
   await assert.rejects(
     createFetchCapability(completedFetch).request(
-      { url: "https://example.test/empty" },
+      fetchRequest("https://example.test/empty"),
       { signal: completedController.signal },
     ),
     error => error === completedReason,
@@ -94,21 +108,141 @@ test("fetch omits empty GET and HEAD bodies and rejects nonempty ones", async ()
     return new Response(Uint8Array.of(1), { status: 200 });
   }) as typeof globalThis.fetch;
   const capability = createFetchCapability(fetchImpl);
-  await capability.request({ url: "https://example.test/get", method: "GET", body: new Uint8Array() });
-  await capability.request({ url: "https://example.test/head", method: "HEAD", body: new Uint8Array() });
+  await capability.request(fetchRequest("https://example.test/get", { method: "GET", body: new Uint8Array() }));
+  await capability.request(fetchRequest("https://example.test/head", { method: "HEAD", body: new Uint8Array() }));
   assert.equal(calls[0]?.body, undefined);
   assert.equal(calls[1]?.body, undefined);
   await assert.rejects(
-    () => capability.request({ url: "https://example.test/get", method: "GET", body: Uint8Array.of(1) }),
+    () => capability.request(fetchRequest("https://example.test/get", { method: "GET", body: Uint8Array.of(1) })),
     (error: unknown) => error instanceof CapabilityError && error.code === "invalid-input",
   );
   for (const method of ["CONNECT", "trace", "TrAcK", "bad method"]) {
     await assert.rejects(
-      () => capability.request({ url: "https://example.test/forbidden", method }),
+      () => capability.request(fetchRequest("https://example.test/forbidden", { method })),
       (error: unknown) => error instanceof CapabilityError && error.code === "invalid-input",
     );
   }
   assert.equal(calls.length, 2);
+});
+
+test("fetch applies authentication, credentials, redirect, origins, and byte policies", async () => {
+  let input: string | URL | Request | undefined;
+  let init: RequestInit | undefined;
+  const fetchImpl = (async (nextInput: string | URL | Request, nextInit?: RequestInit) => {
+    input = nextInput;
+    init = nextInit;
+    return new Response(Uint8Array.of(1, 2), {
+      status: 200,
+      headers: { "x-result": "ok" },
+    });
+  }) as typeof globalThis.fetch;
+  const capability = createFetchCapability(fetchImpl, {
+    baseUrl: "https://app.example.test/page",
+    allowedOrigins: ["https://api.example.test"],
+    authenticate(detail) {
+      assert.equal(detail.permission, "orders.read");
+      assert.equal(detail.credentials, "include");
+      return [["authorization", "Bearer token"]];
+    },
+  });
+  const reply = await capability.request(fetchRequest("https://api.example.test/orders", {
+    authentication: { kind: "required", permission: "orders.read" },
+    credentials: "include",
+    redirect: "manual",
+    originPolicy: { kind: "allowed", origins: ["https://api.example.test"] },
+    responseByteLimit: 2,
+  }));
+  assert.equal(input, "https://api.example.test/orders");
+  assert.equal(init?.credentials, "include");
+  assert.equal(init?.redirect, "manual");
+  assert.equal(init?.mode, "cors");
+  assert.equal(init?.referrerPolicy, "strict-origin-when-cross-origin");
+  assert.equal(new Headers(init?.headers).get("authorization"), "Bearer token");
+  assert.deepEqual(reply.body, Uint8Array.of(1, 2));
+
+  await assert.rejects(
+    capability.request(fetchRequest("https://api.example.test/orders", {
+      redirect: "follow",
+      originPolicy: { kind: "any" },
+    })),
+    (error: unknown) => error instanceof CapabilityError && error.code === "invalid-input",
+  );
+  await assert.rejects(
+    capability.request(fetchRequest("https://outside.example.test/orders", {
+      originPolicy: { kind: "any" },
+    })),
+    (error: unknown) => error instanceof CapabilityError && error.code === "unavailable",
+  );
+});
+
+test("fetch transactions stream request and response chunks with limits and disposal", async () => {
+  let upload = new Uint8Array();
+  let requestSignal: AbortSignal | null | undefined;
+  const fetchImpl = (async (_input: string | URL | Request, init?: RequestInit) => {
+    requestSignal = init?.signal;
+    const reader = (init?.body as ReadableStream<Uint8Array>).getReader();
+    const chunks: Uint8Array[] = [];
+    for (;;) {
+      const item = await reader.read();
+      if (item.done) break;
+      chunks.push(item.value);
+    }
+    upload = Uint8Array.from(chunks.flatMap(chunk => [...chunk]));
+    return new Response(new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(Uint8Array.of(10, 11, 12));
+        controller.enqueue(Uint8Array.of(13, 14));
+        controller.close();
+      },
+    }), { status: 201, statusText: "Created" });
+  }) as typeof globalThis.fetch;
+  const capability = createFetchCapability(fetchImpl, { requestStreams: true });
+  const transaction = await capability.open!(fetchRequest("https://example.test/upload", {
+    method: "POST",
+    body: { kind: "stream", expectedBytes: 4 },
+    requestByteLimit: 4,
+    responseByteLimit: 5,
+  }));
+  await transaction.write(Uint8Array.of(1, 2));
+  await transaction.write(Uint8Array.of(3, 4));
+  const head = await transaction.finish();
+  assert.equal(head.status, 201);
+  assert.deepEqual(upload, Uint8Array.of(1, 2, 3, 4));
+  assert.deepEqual(await transaction.read(2), Uint8Array.of(10, 11));
+  assert.deepEqual(await transaction.read(2), Uint8Array.of(12));
+  assert.deepEqual(await transaction.read(2), Uint8Array.of(13, 14));
+  assert.equal(await transaction.read(2), null);
+  await transaction.dispose();
+  assert.equal(requestSignal?.aborted, true);
+  await assert.rejects(() => transaction.read(2), /closed/);
+
+  const unsupported = createFetchCapability(fetchImpl, { requestStreams: false });
+  await assert.rejects(
+    unsupported.open!(fetchRequest("https://example.test/upload", {
+      method: "POST", body: { kind: "stream" },
+    })),
+    (error: unknown) => error instanceof CapabilityError && error.code === "unavailable",
+  );
+});
+
+test("fetch transactions preserve filtered manual redirects without inventing HTTP metadata", async () => {
+  const response = {
+    url: "",
+    status: 0,
+    statusText: "",
+    type: "opaqueredirect",
+    headers: new Headers(),
+    body: null,
+  } as unknown as Response;
+  const capability = createFetchCapability((async () => response) as typeof globalThis.fetch);
+  const transaction = await capability.open!(fetchRequest("https://example.test/redirect", {
+    redirect: "manual",
+  }));
+  assert.deepEqual(await transaction.finish(), {
+    url: "", status: 0, statusText: "", responseType: "opaqueredirect", headers: [],
+  });
+  assert.equal(await transaction.read(16), null);
+  await transaction.dispose();
 });
 
 test("monotonic clock and secure random adapters enforce their contracts", () => {
@@ -225,7 +359,71 @@ test("the capability dispatcher exposes every browser-adapted capability explici
   });
   assert.equal(await dispatchBrowserOperation(capabilities, { kind: "monotonic-clock" }), 4_000_000n);
   assert.deepEqual(await dispatchBrowserOperation(capabilities, { kind: "random", count: 2 }), Uint8Array.of(0, 0));
-  await assert.rejects(() => dispatchBrowserOperation(capabilities, { kind: "fetch", request: { url: "https://example.test" } }),
+  await assert.rejects(() => dispatchBrowserOperation(capabilities, { kind: "fetch", request: fetchRequest("https://example.test") }),
     (error: unknown) => error instanceof CapabilityError && error.code === "unavailable");
   await assert.rejects(() => dispatchBrowserOperation(capabilities, { kind: "dom.create", tagName: "div" }), /unavailable/);
+});
+
+test("concurrent upload writes cannot undercount bytes or race finish", async () => {
+  let reader!: ReadableStreamDefaultReader<Uint8Array>;
+  const capability = createFetchCapability((async (_url, init) => {
+    reader = (init!.body as ReadableStream<Uint8Array>).getReader();
+    return new Response("ok");
+  }) as typeof fetch, { requestStreams: true });
+  const transaction = await capability.open!(fetchRequest("https://example.test/upload", {
+    method: "POST", body: { kind: "stream", expectedBytes: 6 }, requestByteLimit: 6,
+  }));
+  const reading = reader.read();
+  await Promise.resolve();
+  const writing = transaction.write(new Uint8Array(6));
+  await assert.rejects(transaction.write(new Uint8Array(6)), /write is already pending/);
+  await writing;
+  assert.equal((await reading).value!.byteLength, 6);
+  assert.equal((await transaction.finish()).status, 200);
+  await assert.rejects(transaction.write(new Uint8Array(1)), /upload is finished/);
+  await transaction.dispose();
+});
+
+test("cancelling authentication releases the request even when the authenticator does not cooperate", async () => {
+  let started!: () => void;
+  const ready = new Promise<void>(resolve => { started = resolve; });
+  let fetched = false;
+  const capability = createFetchCapability((async () => { fetched = true; return new Response(); }) as typeof fetch, {
+    authenticate: () => { started(); return new Promise(() => {}); },
+  });
+  const controller = new AbortController();
+  const pending = capability.open!(fetchRequest("https://example.test/", {
+    authentication: { kind: "required", permission: "read" },
+  }), { signal: controller.signal });
+  await ready;
+  const reason = new Error("cancel authentication");
+  controller.abort(reason);
+  await assert.rejects(pending, error => error === reason);
+  assert.equal(fetched, false);
+});
+
+test("Fetch byte limits apply to decoded bodies, not compressed transfer metadata", async () => {
+  for (const response of [
+    new Response(new Uint8Array([65]), { headers: { "Content-Length": "100", "Content-Encoding": "gzip" } }),
+    Object.assign(new Response(new Uint8Array([65]), { headers: { "Content-Length": "100" } })),
+  ]) {
+    if (response.headers.get("Content-Encoding") === null) Object.defineProperty(response, "type", { value: "cors" });
+    const capability = createFetchCapability((async () => response) as typeof fetch);
+    const reply = await capability.request(fetchRequest("https://example.test/", { responseByteLimit: 1 }));
+    assert.deepEqual([...reply.body], [65]);
+  }
+});
+
+test("Fetch preserves extension methods and rejects browser-discarded headers", async () => {
+  let method: string | undefined;
+  const capability = createFetchCapability((async (_url, init) => {
+    method = init?.method;
+    return new Response();
+  }) as typeof fetch);
+  await capability.request(fetchRequest("https://example.test/", { method: "doThing" }));
+  assert.equal(method, "doThing");
+  for (const name of ["Cookie", "Host", "Content-Length", "Sec-Fetch-Site"]) {
+    await assert.rejects(capability.request(fetchRequest("https://example.test/", { headers: [[name, "value"]] })),
+      error => error instanceof CapabilityError && error.code === "invalid-input");
+  }
 });

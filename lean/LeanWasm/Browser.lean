@@ -86,6 +86,39 @@ inductive FetchRetryMode where
   | keyed
   deriving BEq, DecidableEq, Repr
 
+inductive FetchAuthentication where
+  | anonymous
+  | required (permission : String)
+  deriving BEq, Repr
+
+inductive FetchCredentials where
+  | omit
+  | sameOrigin
+  | include
+  deriving BEq, DecidableEq, Repr
+
+inductive FetchRedirect where
+  | follow
+  | error
+  | manual
+  deriving BEq, DecidableEq, Repr
+
+inductive FetchOriginPolicy where
+  | sameOrigin
+  | allowed (origins : Array String)
+  | any
+  deriving BEq, Repr
+
+inductive FetchBody where
+  | buffered (bytes : ByteArray)
+  | stream (expectedBytes : Option UInt64 := none)
+
+structure FetchLimits where
+  requestBytes : UInt64 := 8 * 1024 * 1024
+  responseBytes : UInt64 := 8 * 1024 * 1024
+  headerBytes : UInt64 := 65536
+  deriving BEq, Repr
+
 /--
 The deadline covers all attempts. `.read` requires GET, HEAD, or OPTIONS; `.keyed` requires a
 non-read method and one valid `Idempotency-Key`. Only transport failures are retried.
@@ -104,24 +137,50 @@ uses one attempt and no provider deadline.
 -/
 structure FetchRequest where
   url : String
-  request : Std.Http.Request ByteArray
+  request : Std.Http.Request FetchBody
+  method : Option String := none
+  authentication : FetchAuthentication := .anonymous
+  credentials : FetchCredentials := .omit
+  redirect : FetchRedirect := .error
+  originPolicy : FetchOriginPolicy := .sameOrigin
+  limits : FetchLimits := {}
   policy : Option FetchPolicy := none
 
-/--
-The final URL records redirects. Fetch does not expose the negotiated HTTP version, so this type
-retains the standard status and headers without inventing a response-line version.
--/
-structure FetchResponse where
+def FetchRequest.methodName (request : FetchRequest) : String :=
+  request.method.getD (toString request.request.line.method)
+
+inductive FetchResponseType where
+  | basic
+  | cors
+  | default
+  | error
+  | opaque
+  | opaqueRedirect
+  deriving BEq, DecidableEq, Repr
+
+inductive FetchStatus where
+  | filtered
+  | http (value : Std.Http.Status)
+  deriving BEq, Repr
+
+structure FetchResponseHead where
   url : String
-  status : Std.Http.Status
+  status : FetchStatus
+  statusText : String := ""
+  responseType : FetchResponseType
   headers : Std.Http.Headers := .empty
+
+structure FetchResponse extends FetchResponseHead where
   body : ByteArray
 
-def FetchResponse.toHttpResponse (response : FetchResponse) (version : Std.Http.Version) :
-    Std.Http.Response ByteArray := {
-  line := { status := response.status, version, headers := response.headers }
-  body := response.body
-}
+def FetchResponse.toHttpResponse? (response : FetchResponse) (version : Std.Http.Version) :
+    Option (Std.Http.Response ByteArray) :=
+  match response.status with
+  | .filtered => none
+  | .http status => some {
+      line := { status, version, headers := response.headers }
+      body := response.body
+    }
 
 inductive StorageArea where
   | session
@@ -141,6 +200,11 @@ inductive HostCall where
   | monotonicNanos
   | sleep (milliseconds : UInt64)
   | fetch (request : FetchRequest)
+  | fetchOpen (request : FetchRequest)
+  | fetchWrite (transaction : Handle) (chunk : ByteArray)
+  | fetchFinish (transaction : Handle)
+  | fetchRead (transaction : Handle) (maximumBytes : UInt64)
+  | fetchClose (transaction : Handle)
   | storageGet (area : StorageArea) (key : String)
   | storageSet (area : StorageArea) (key value : String)
   | storageRemove (area : StorageArea) (key : String)
@@ -160,7 +224,8 @@ def HostCall.capability : HostCall → Capability
   | .consoleWrite _ _ => .console
   | .monotonicNanos => .monotonicClock
   | .sleep _ => .timer
-  | .fetch _ => .fetch
+  | .fetch _ | .fetchOpen _ | .fetchWrite _ _ | .fetchFinish _ | .fetchRead _ _ |
+      .fetchClose _ => .fetch
   | .storageGet _ _ | .storageSet _ _ _ | .storageRemove _ _ => .storage
   | .randomBytes _ => .random
   | .workerCall _ _ => .worker
@@ -179,6 +244,7 @@ inductive HostValue where
   | bytes (value : ByteArray)
   | timestamp (nanoseconds : UInt64)
   | fetchResponse (value : FetchResponse)
+  | fetchResponseHead (value : FetchResponseHead)
   | handle (value : Handle)
 
 inductive HostErrorCode where
@@ -189,6 +255,7 @@ inductive HostErrorCode where
   | cancelled
   | timeout
   | network
+  | limit
   | hostException
   deriving BEq, DecidableEq, Repr
 
@@ -203,7 +270,7 @@ inductive HostCompletion where
 
 namespace Wire
 
-def version : UInt32 := 1
+def version : UInt32 := 2
 
 private def handleJson (handle : Handle) : String :=
   "{\"slot\":" ++ toString handle.slot ++
@@ -288,6 +355,41 @@ private def fetchRetryName : FetchRetryMode → String
   | .read => "read"
   | .keyed => "keyed"
 
+private def fetchCredentialsName : FetchCredentials → String
+  | .omit => "omit"
+  | .sameOrigin => "same-origin"
+  | .include => "include"
+
+private def fetchRedirectName : FetchRedirect → String
+  | .follow => "follow"
+  | .error => "error"
+  | .manual => "manual"
+
+private def fetchAuthenticationJson : FetchAuthentication → String
+  | .anonymous => "{\"kind\":\"anonymous\"}"
+  | .required permission =>
+      "{\"kind\":\"required\",\"permission\":" ++ LeanWasm.Wire.jsonString permission ++ "}"
+
+private def fetchOriginPolicyJson : FetchOriginPolicy → String
+  | .sameOrigin => "{\"kind\":\"same-origin\"}"
+  | .allowed origins =>
+      "{\"kind\":\"allowed\",\"origins\":[" ++
+        String.intercalate "," (origins.toList.map LeanWasm.Wire.jsonString) ++ "]}"
+  | .any => "{\"kind\":\"any\"}"
+
+private def fetchBodyJson : FetchBody → String
+  | .buffered bytes =>
+      "{\"kind\":\"buffered\",\"bytes\":" ++
+        LeanWasm.Wire.jsonString (base64Url bytes) ++ "}"
+  | .stream expectedBytes =>
+      "{\"kind\":\"stream\",\"expectedBytes\":" ++
+        (expectedBytes.map (fun value => "\"" ++ toString value ++ "\"")).getD "null" ++ "}"
+
+private def fetchLimitsJson (limits : FetchLimits) : String :=
+  "{\"requestBytes\":\"" ++ toString limits.requestBytes ++
+    "\",\"responseBytes\":\"" ++ toString limits.responseBytes ++
+    "\",\"headerBytes\":\"" ++ toString limits.headerBytes ++ "\"}"
+
 private def fetchPolicyJson (policy : FetchPolicy) : String :=
   "{\"timeoutMs\":\"" ++ toString policy.timeoutMs ++
   "\",\"cancellation\":\"" ++ fetchCancellationName policy.cancellation ++
@@ -297,10 +399,15 @@ private def fetchPolicyJson (policy : FetchPolicy) : String :=
 private def fetchRequestJson (request : FetchRequest) : String :=
   let headers := request.request.line.headers.toList.map headerJson
   "{\"url\":" ++ LeanWasm.Wire.jsonString request.url ++
-  ",\"method\":" ++ LeanWasm.Wire.jsonString (toString request.request.line.method) ++
+  ",\"method\":" ++ LeanWasm.Wire.jsonString request.methodName ++
   ",\"version\":" ++ LeanWasm.Wire.jsonString (toString request.request.line.version) ++
   ",\"headers\":[" ++ String.intercalate "," headers ++ "]" ++
-  ",\"body\":" ++ LeanWasm.Wire.jsonString (base64Url request.request.body) ++
+  ",\"body\":" ++ fetchBodyJson request.request.body ++
+  ",\"authentication\":" ++ fetchAuthenticationJson request.authentication ++
+  ",\"credentials\":\"" ++ fetchCredentialsName request.credentials ++ "\"" ++
+  ",\"redirect\":\"" ++ fetchRedirectName request.redirect ++ "\"" ++
+  ",\"originPolicy\":" ++ fetchOriginPolicyJson request.originPolicy ++
+  ",\"limits\":" ++ fetchLimitsJson request.limits ++
   (request.policy.map (fun policy => ",\"policy\":" ++ fetchPolicyJson policy)).getD "" ++ "}"
 
 private def validIdempotencyKey (value : String) : Bool :=
@@ -316,7 +423,7 @@ private def validateFetchPolicy (request : FetchRequest) : Except String Unit :=
   let attempts := policy.attempts.toNat
   unless attempts > 0 && attempts ≤ 5 do
     throw "browser Fetch attempts must be between one and five"
-  let method := (toString request.request.line.method).toUpper
+  let method := request.methodName.toUpper
   let readMethod := ["GET", "HEAD", "OPTIONS"].contains method
   let keys := request.request.line.headers.toList.filterMap fun (name, value) =>
     if (toString name).toLower == "idempotency-key" then some (toString value) else none
@@ -331,6 +438,50 @@ private def validateFetchPolicy (request : FetchRequest) : Except String Unit :=
     | [key] => unless validIdempotencyKey key do
         throw "browser Fetch keyed retry requires a valid Idempotency-Key"
     | _ => throw "browser Fetch keyed retry requires exactly one Idempotency-Key"
+
+private def validateFetchRequest (request : FetchRequest) (streaming : Bool) : Except String Unit := do
+  let method := request.methodName
+  unless !method.isEmpty && method.length ≤ 32 && method.toList.all (fun c =>
+      c.isAlphanum && c.toNat < 128 || "!#$%&'*+-.^_`|~".contains c) do
+    throw "browser Fetch method must be a bounded HTTP token"
+  match request.request.line.version with
+  | .v11 => pure ()
+  | _ => throw "browser Fetch requests require the HTTP/1.1 compatibility sentinel"
+  let safeMaximum : UInt64 := 9007199254740991
+  unless request.limits.requestBytes > 0 && request.limits.requestBytes ≤ safeMaximum &&
+      request.limits.responseBytes > 0 && request.limits.responseBytes ≤ safeMaximum &&
+      request.limits.headerBytes > 0 && request.limits.headerBytes ≤ safeMaximum do
+    throw "browser Fetch byte limits must be positive JavaScript safe integers"
+  let headerBytes := request.request.line.headers.toList.foldl (init := 0) fun total (name, value) =>
+    total + (toString name).utf8ByteSize + (toString value).utf8ByteSize + 4
+  if headerBytes > request.limits.headerBytes.toNat then
+    throw "browser Fetch request headers exceed the configured byte limit"
+  match request.authentication with
+  | .anonymous => pure ()
+  | .required permission =>
+      if permission.isEmpty || permission.length > 1024 then
+        throw "browser Fetch authentication permission has an invalid length"
+  match request.originPolicy with
+  | .allowed origins =>
+      if origins.isEmpty || origins.size > 256 || origins.any (·.isEmpty) then
+        throw "browser Fetch allowed origins must be a nonempty bounded list"
+  | .sameOrigin | .any => pure ()
+  if request.redirect == .follow && request.originPolicy != .any then
+    throw "browser Fetch redirect follow requires an unrestricted origin policy"
+  match request.request.body with
+  | .buffered bytes =>
+      if bytes.size > request.limits.requestBytes.toNat then
+        throw "browser Fetch request body exceeds the configured byte limit"
+  | .stream expectedBytes =>
+      unless streaming do throw "buffered Fetch requires a buffered request body"
+      if let some expectedBytes := expectedBytes then
+        if expectedBytes > request.limits.requestBytes then
+          throw "browser Fetch streaming body exceeds the configured byte limit"
+  validateFetchPolicy request
+  if streaming then
+    if let some policy := request.policy then
+      unless policy.retry == .never && policy.attempts == 1 do
+        throw "browser Fetch transactions do not support replay retries"
 
 private def domOperationJson : DomOperation → String × String
   | .setText value =>
@@ -356,6 +507,18 @@ private def operationJson : HostCall → String
   | .sleep milliseconds =>
     "{\"kind\":\"sleep\",\"milliseconds\":\"" ++ toString milliseconds ++ "\"}"
   | .fetch request => "{\"kind\":\"fetch\",\"request\":" ++ fetchRequestJson request ++ "}"
+  | .fetchOpen request =>
+      "{\"kind\":\"fetchOpen\",\"request\":" ++ fetchRequestJson request ++ "}"
+  | .fetchWrite transaction chunk =>
+      "{\"kind\":\"fetchWrite\",\"transaction\":" ++ handleJson transaction ++
+        ",\"chunk\":" ++ LeanWasm.Wire.jsonString (base64Url chunk) ++ "}"
+  | .fetchFinish transaction =>
+      "{\"kind\":\"fetchFinish\",\"transaction\":" ++ handleJson transaction ++ "}"
+  | .fetchRead transaction maximumBytes =>
+      "{\"kind\":\"fetchRead\",\"transaction\":" ++ handleJson transaction ++
+        ",\"maximumBytes\":\"" ++ toString maximumBytes ++ "\"}"
+  | .fetchClose transaction =>
+      "{\"kind\":\"fetchClose\",\"transaction\":" ++ handleJson transaction ++ "}"
   | .storageGet area key =>
     let area := match area with | .session => "session" | .local => "local"
     "{\"kind\":\"storageGet\",\"area\":\"" ++ area ++
@@ -399,10 +562,12 @@ def HostRequest.encode (request : HostRequest) : Except String String := do
   | .extension name _ =>
     unless validExtensionName name do throw "Invalid host extension name"
   | .fetch fetchRequest =>
-    match fetchRequest.request.line.version with
-    | .v11 => pure ()
-    | _ => throw "browser Fetch requests require the HTTP/1.1 compatibility sentinel"
-    validateFetchPolicy fetchRequest
+    validateFetchRequest fetchRequest false
+  | .fetchOpen fetchRequest =>
+    validateFetchRequest fetchRequest true
+  | .fetchRead _ maximumBytes =>
+    unless maximumBytes > 0 && maximumBytes ≤ 9007199254740991 do
+      throw "browser Fetch read limit must be a positive JavaScript safe integer"
   | _ => pure ()
   return "{\"version\":" ++ toString version ++
     ",\"requestId\":\"" ++ toString request.requestId ++ "\"" ++
@@ -519,34 +684,68 @@ private def headersValue (value : LeanWasm.Json.Value) (label : String)
     headers := headers.insert name fieldValue
   return headers
 
-private def fetchResponseValue (value : LeanWasm.Json.Value)
-    (limits : CompletionDecodeLimits) : Except String FetchResponse := do
-  let label := "host completion fetch response"
-  let members ← exactObject value label #["url", "status", "statusText", "headers", "body"]
+private def fetchResponseTypeValue (value : String) : Except String FetchResponseType :=
+  match value with
+  | "basic" => pure .basic
+  | "cors" => pure .cors
+  | "default" => pure .default
+  | "error" => pure .error
+  | "opaque" => pure .opaque
+  | "opaqueredirect" => pure .opaqueRedirect
+  | _ => throw s!"host completion fetch response has unsupported responseType {value}"
+
+private def isFilteredResponseType : FetchResponseType → Bool
+  | .error | .opaque | .opaqueRedirect => true
+  | .basic | .cors | .default => false
+
+private def fetchResponseHeadValue (value : LeanWasm.Json.Value) (label : String)
+    (limits : CompletionDecodeLimits) (withBody : Bool) : Except String FetchResponseHead := do
+  let fields := if withBody then
+    #["url", "status", "statusText", "responseType", "headers", "body"]
+  else
+    #["url", "status", "statusText", "responseType", "headers"]
+  let members ← exactObject value label fields
   let url ← jsonStringValue
     (← uniqueField members label "url") (label ++ ".url") limits.maxTextScalars
   let statusCode ← jsonNat (← uniqueField members label "status") (label ++ ".status") 3
-  if statusCode < 100 || statusCode > 999 then
-    throw s!"{label}.status must be a three-digit HTTP status"
   let statusText ← jsonStringValue
     (← uniqueField members label "statusText") (label ++ ".statusText") 1024
+  let responseTypeText ← jsonStringValue
+    (← uniqueField members label "responseType") (label ++ ".responseType") 32
+  let responseType ← fetchResponseTypeValue responseTypeText
   let headers ← headersValue (← uniqueField members label "headers") (label ++ ".headers") limits
-  let bodyText ← jsonStringValue (← uniqueField members label "body")
-    (label ++ ".body") ((limits.maxBinaryBytes * 4 + 2) / 3)
-  let body ← decodeBase64Url bodyText limits.maxBinaryBytes
-  let status ←
+  let status ← if isFilteredResponseType responseType then
+    unless statusCode == 0 && statusText.isEmpty && headers.isEmpty do
+      throw s!"{label} exposes metadata from a filtered Fetch response"
+    pure FetchStatus.filtered
+  else
+    if statusCode < 100 || statusCode > 999 then
+      throw s!"{label}.status must be zero or a three-digit HTTP status"
     if h : Std.Http.IsValidReasonPhrase statusText then
       match Std.Http.Status.ofCode (some ⟨statusText, h⟩) statusCode.toUInt16 with
-      | some result => pure result
+      | some result => pure (FetchStatus.http result)
       | none => throw s!"{label}.status is not representable by Std.Http.Status"
     else
       throw s!"{label}.statusText is not a valid HTTP reason phrase"
   return {
     url
     status
+    statusText
+    responseType
     headers
-    body
   }
+
+private def fetchResponseValue (value : LeanWasm.Json.Value)
+    (limits : CompletionDecodeLimits) : Except String FetchResponse := do
+  let label := "host completion fetch response"
+  let head ← fetchResponseHeadValue value label limits true
+  let members ← jsonMembers value label
+  let bodyText ← jsonStringValue (← uniqueField members label "body")
+    (label ++ ".body") ((limits.maxBinaryBytes * 4 + 2) / 3)
+  let body ← decodeBase64Url bodyText limits.maxBinaryBytes
+  if isFilteredResponseType head.responseType && !body.isEmpty then
+    throw s!"{label} exposes a body from a filtered Fetch response"
+  return { head with body }
 
 private def hostValue (value : LeanWasm.Json.Value) (limits : CompletionDecodeLimits) :
     Except String HostValue := do
@@ -573,6 +772,10 @@ private def hostValue (value : LeanWasm.Json.Value) (limits : CompletionDecodeLi
   | "fetchResponse" =>
     let members ← exactObject value label #["kind", "value"]
     return .fetchResponse (← fetchResponseValue (← uniqueField members label "value") limits)
+  | "fetchResponseHead" =>
+    let members ← exactObject value label #["kind", "value"]
+    return .fetchResponseHead (← fetchResponseHeadValue
+      (← uniqueField members label "value") "host completion fetch response head" limits false)
   | "handle" =>
     let members ← exactObject value label #["kind", "value"]
     return .handle (← handleValue (← uniqueField members label "value") (label ++ ".value"))
@@ -587,6 +790,7 @@ private def errorCode (value : String) : Except String HostErrorCode :=
   | "cancelled" => pure .cancelled
   | "timeout" => pure .timeout
   | "network" => pure .network
+  | "limit" => pure .limit
   | "hostException" => pure .hostException
   | _ => throw s!"host completion error.code has unsupported value {value}"
 
@@ -607,14 +811,30 @@ private def errorCodeName : HostErrorCode → String
   | .cancelled => "cancelled"
   | .timeout => "timeout"
   | .network => "network"
+  | .limit => "limit"
   | .hostException => "hostException"
 
-private def fetchResponseJson (value : FetchResponse) : String :=
+private def fetchResponseTypeName : FetchResponseType → String
+  | .basic => "basic"
+  | .cors => "cors"
+  | .default => "default"
+  | .error => "error"
+  | .opaque => "opaque"
+  | .opaqueRedirect => "opaqueredirect"
+
+private def fetchResponseHeadJson (value : FetchResponseHead) : String :=
   let headers := value.headers.toList.map headerJson
+  let (status, statusText) := match value.status with
+    | .filtered => ("0", "")
+    | .http status => (toString status.toCode, value.statusText)
   "{\"url\":" ++ LeanWasm.Wire.jsonString value.url ++
-    ",\"status\":" ++ toString value.status.toCode ++
-    ",\"statusText\":" ++ LeanWasm.Wire.jsonString value.status.reasonPhrase ++
-    ",\"headers\":[" ++ String.intercalate "," headers ++ "]" ++
+    ",\"status\":" ++ status ++
+    ",\"statusText\":" ++ LeanWasm.Wire.jsonString statusText ++
+    ",\"responseType\":\"" ++ fetchResponseTypeName value.responseType ++ "\"" ++
+    ",\"headers\":[" ++ String.intercalate "," headers ++ "]}"
+
+private def fetchResponseJson (value : FetchResponse) : String :=
+  ((fetchResponseHeadJson value.toFetchResponseHead).dropEnd 1).toString ++
     ",\"body\":" ++ LeanWasm.Wire.jsonString (base64Url value.body) ++ "}"
 
 private def hostValueJson : HostValue → String
@@ -628,6 +848,8 @@ private def hostValueJson : HostValue → String
     "{\"kind\":\"timestamp\",\"nanoseconds\":\"" ++ toString nanoseconds ++ "\"}"
   | .fetchResponse value =>
     "{\"kind\":\"fetchResponse\",\"value\":" ++ fetchResponseJson value ++ "}"
+  | .fetchResponseHead value =>
+    "{\"kind\":\"fetchResponseHead\",\"value\":" ++ fetchResponseHeadJson value ++ "}"
   | .handle value =>
     "{\"kind\":\"handle\",\"value\":" ++ handleJson value ++ "}"
 

@@ -1,4 +1,14 @@
-import type { BrowserCapabilities, CapabilityContext, ConsoleLevel, FetchReply, FetchRequest, WorkerCapability } from "./capabilities.mjs";
+import type {
+  BrowserCapabilities,
+  BrowserCapabilityOptions,
+  CapabilityContext,
+  ConsoleLevel,
+  FetchReply,
+  FetchReplyHead,
+  FetchRequest,
+  FetchTransaction,
+  WorkerCapability,
+} from "./capabilities.mjs";
 import { createBrowserCapabilities } from "./capabilities.mjs";
 import type { DomCapability } from "./dom.mjs";
 import { abortReason, CapabilityError, HandleError, HostProtocolError } from "./errors.mjs";
@@ -21,6 +31,7 @@ import type {
   HostDomCallWire,
   HostErrorCode,
   HostFetchPolicyWire,
+  HostFetchRequestWire,
   HostOperationWire,
   HostProtocolLimits,
   HostRequestWire,
@@ -50,6 +61,7 @@ export interface HostExtensionContext extends CapabilityContext {
 export type HostExtension = (payload: string, context: HostExtensionContext) => string | Promise<string>;
 
 export interface BrowserHostModule {
+  readonly browserOptions?: BrowserCapabilityOptions;
   readonly capabilities?: BrowserCapabilities;
   readonly extensions?: ReadonlyMap<string, HostExtension>;
 }
@@ -59,7 +71,16 @@ export function combineBrowserHostModules(modules: readonly BrowserHostModule[])
   extensions: ReadonlyMap<string, HostExtension>;
 } {
   const supplied = new Set<string>();
-  const capabilities = { ...createBrowserCapabilities() };
+  const browserOptions: BrowserCapabilityOptions = {};
+  const optionNames = new Set<string>();
+  for (const module of modules) {
+    for (const [name, value] of Object.entries(module.browserOptions ?? {})) {
+      if (optionNames.has(name)) throw new TypeError(`duplicate browser option ${name}`);
+      optionNames.add(name);
+      Object.assign(browserOptions, { [name]: value });
+    }
+  }
+  const capabilities = { ...createBrowserCapabilities(browserOptions) };
   const extensions = new Map<string, HostExtension>();
   for (const module of modules) {
     for (const [name, capability] of Object.entries(module.capabilities ?? {})) {
@@ -80,6 +101,12 @@ interface PendingEffect {
   readonly controller: AbortController;
   readonly scope: ResourceScope;
   readonly removeScopeAbort: () => void;
+}
+
+interface RetainedFetchTransaction {
+  readonly transaction: FetchTransaction;
+  readonly controller: AbortController;
+  dispose(reason?: unknown): Promise<void>;
 }
 
 const u64Maximum = (1n << 64n) - 1n;
@@ -287,24 +314,59 @@ export class BrowserEffectProvider implements ScopedResource {
       }
       case "fetch": {
         this.#requireAllowed("fetch");
-        const body = decodeBase64Url(operation.request.body, "fetch request body", this.#limits.maxBinaryBytes);
+        if (operation.request.body.kind !== "buffered") throw new HostProtocolError("buffered Fetch requires a buffered request body");
+        const body = decodeBase64Url(operation.request.body.bytes, "fetch request body", this.#limits.maxBinaryBytes);
         const bodyForbidden = operation.request.method === "GET" || operation.request.method === "HEAD";
         if (bodyForbidden && body.byteLength !== 0) {
           throw new HostProtocolError(`${operation.request.method} requests cannot contain a body`);
         }
-        const response = await this.#fetch({
-          url: operation.request.url,
-          method: operation.request.method,
-          headers: operation.request.headers.map(header => [header.name, header.value] as const),
-          ...(bodyForbidden ? {} : { body }),
-        }, operation.request.policy, context);
+        const response = await this.#fetch(this.#fetchRequest(operation.request, bodyForbidden ? undefined : body), operation.request.policy, context);
         return { kind: "fetchResponse", value: {
           url: response.url,
           status: response.status,
           statusText: response.statusText,
+          responseType: response.responseType,
           headers: response.headers.map(([name, value]) => ({ name, value })),
           body: this.#encodeBytes(response.body, "fetch response"),
         } };
+      }
+      case "fetchOpen": {
+        this.#requireAllowed("fetch");
+        const input = operation.request.body.kind === "buffered"
+          ? decodeBase64Url(operation.request.body.bytes, "fetch request body", this.#limits.maxBinaryBytes)
+          : { kind: "stream" as const, ...(operation.request.body.expectedBytes === null
+            ? {}
+            : { expectedBytes: Number(BigInt(operation.request.body.expectedBytes)) }) };
+        const retained = await this.#openFetchTransaction(this.#fetchRequest(operation.request, input), operation.request.policy, context);
+        return { kind: "handle", value: this.#handles.retain(context.scope, "fetch", retained, value => value.dispose()) };
+      }
+      case "fetchWrite": {
+        this.#requireAllowed("fetch");
+        const retained = this.#handles.get<RetainedFetchTransaction>(operation.transaction, "fetch");
+        const chunk = decodeBase64Url(operation.chunk, "fetch upload chunk", this.#limits.maxBinaryBytes);
+        await this.#fetchTransactionCall(retained, context, transactionContext =>
+          retained.transaction.write(chunk, transactionContext));
+        return { kind: "unit" };
+      }
+      case "fetchFinish": {
+        this.#requireAllowed("fetch");
+        const retained = this.#handles.get<RetainedFetchTransaction>(operation.transaction, "fetch");
+        const response = await this.#fetchTransactionCall(retained, context, transactionContext =>
+          retained.transaction.finish(transactionContext));
+        return { kind: "fetchResponseHead", value: this.#fetchHead(response) };
+      }
+      case "fetchRead": {
+        this.#requireAllowed("fetch");
+        const retained = this.#handles.get<RetainedFetchTransaction>(operation.transaction, "fetch");
+        const bytes = await this.#fetchTransactionCall(retained, context, transactionContext =>
+          retained.transaction.read(Number(BigInt(operation.maximumBytes)), transactionContext));
+        return bytes === null ? { kind: "unit" } : { kind: "bytes", value: this.#encodeBytes(bytes, "fetch response chunk") };
+      }
+      case "fetchClose": {
+        this.#requireAllowed("fetch");
+        this.#handles.get<RetainedFetchTransaction>(operation.transaction, "fetch");
+        await this.#handles.release(operation.transaction);
+        return { kind: "unit" };
       }
       case "storageGet": {
         this.#requireAllowed("storage");
@@ -391,6 +453,128 @@ export class BrowserEffectProvider implements ScopedResource {
     }
   }
 
+  #fetchRequest(
+    request: HostFetchRequestWire,
+    body: FetchRequest["body"],
+  ): FetchRequest {
+    const authentication = request.authentication.kind === "anonymous"
+      ? { kind: "anonymous" as const }
+      : { kind: "required" as const, permission: request.authentication.permission };
+    const originPolicy = request.originPolicy.kind === "allowed"
+      ? { kind: "allowed" as const, origins: request.originPolicy.origins }
+      : { kind: request.originPolicy.kind } as const;
+    return {
+      url: request.url,
+      method: request.method,
+      headers: request.headers.map(header => [header.name, header.value] as const),
+      ...(body === undefined ? {} : { body }),
+      authentication,
+      credentials: request.credentials,
+      redirect: request.redirect,
+      originPolicy,
+      requestByteLimit: Number(BigInt(request.limits.requestBytes)),
+      responseByteLimit: Number(BigInt(request.limits.responseBytes)),
+      headerByteLimit: Number(BigInt(request.limits.headerBytes)),
+    };
+  }
+
+  #fetchHead(response: FetchReplyHead) {
+    return {
+      url: response.url,
+      status: response.status,
+      statusText: response.statusText,
+      responseType: response.responseType,
+      headers: response.headers.map(([name, value]) => ({ name, value })),
+    } as const;
+  }
+
+  async #fetchTransactionCall<Value>(
+    retained: RetainedFetchTransaction,
+    context: CapabilityContext & { readonly scope: ResourceScope },
+    call: (context: CapabilityContext) => Promise<Value>,
+  ): Promise<Value> {
+    const controller = new AbortController();
+    const abort = (signal: AbortSignal) => {
+      const reason = abortReason(signal);
+      controller.abort(reason);
+      void retained.dispose(reason);
+    };
+    const transactionAborted = () => abort(retained.controller.signal);
+    const commandAborted = () => abort(context.signal!);
+    if (retained.controller.signal.aborted) transactionAborted();
+    else retained.controller.signal.addEventListener("abort", transactionAborted, { once: true });
+    if (context.signal?.aborted) commandAborted();
+    else context.signal?.addEventListener("abort", commandAborted, { once: true });
+    let rejectStopped!: (reason?: unknown) => void;
+    const stopped = new Promise<never>((_resolve, reject) => { rejectStopped = reject; });
+    const stoppedByAbort = () => rejectStopped(abortReason(controller.signal));
+    controller.signal.addEventListener("abort", stoppedByAbort, { once: true });
+    try {
+      if (controller.signal.aborted) throw abortReason(controller.signal);
+      return await Promise.race([call({ ...context, signal: controller.signal }), stopped]);
+    } finally {
+      retained.controller.signal.removeEventListener("abort", transactionAborted);
+      context.signal?.removeEventListener("abort", commandAborted);
+      controller.signal.removeEventListener("abort", stoppedByAbort);
+    }
+  }
+
+  async #openFetchTransaction(
+    request: FetchRequest,
+    policy: HostFetchPolicyWire | undefined,
+    context: CapabilityContext & { readonly scope: ResourceScope },
+  ): Promise<RetainedFetchTransaction> {
+    const capability = this.#required("fetch", this.#capabilities.fetch);
+    if (capability.open === undefined) {
+      throw new CapabilityError("fetch", "unavailable", "streaming fetch transactions are unavailable");
+    }
+    if (policy !== undefined && (policy.retry !== "never" || policy.attempts !== 1)) {
+      throw new HostProtocolError("streaming fetch transactions do not support replay retries");
+    }
+    const controller = new AbortController();
+    const propagate = () => controller.abort(abortReason(context.signal!));
+    if (context.signal?.aborted) propagate();
+    else context.signal?.addEventListener("abort", propagate, { once: true });
+    let timer: ReturnType<typeof globalThis.setTimeout> | undefined;
+    if (policy !== undefined) {
+      const timeout = new CapabilityError("fetch", "timeout", `fetch timed out after ${policy.timeoutMs} milliseconds`);
+      timer = this.#setTimeout(() => controller.abort(timeout), Number(BigInt(policy.timeoutMs)));
+    }
+    let transaction: FetchTransaction | undefined;
+    let disposed = false;
+    const dispose = async (reason: unknown = abortError("fetch transaction was closed")): Promise<void> => {
+      if (disposed) return;
+      disposed = true;
+      context.signal?.removeEventListener("abort", propagate);
+      if (timer !== undefined) this.#clearTimeout(timer);
+      controller.abort(reason);
+      await transaction?.dispose(reason);
+    };
+    try {
+      let rejectStopped!: (reason?: unknown) => void;
+      const stopped = new Promise<never>((_resolve, reject) => { rejectStopped = reject; });
+      const aborted = () => rejectStopped(abortReason(controller.signal));
+      controller.signal.addEventListener("abort", aborted, { once: true });
+      try {
+        if (controller.signal.aborted) throw abortReason(controller.signal);
+        const opening = Promise.resolve().then(() => capability.open!(request, { ...context, signal: controller.signal }));
+        void opening.then(value => {
+          if (disposed || controller.signal.aborted) void value.dispose(abortReason(controller.signal)).catch(() => undefined);
+        }, () => undefined);
+        transaction = await Promise.race([opening, stopped]);
+        if (controller.signal.aborted) throw abortReason(controller.signal);
+      } finally {
+        controller.signal.removeEventListener("abort", aborted);
+      }
+      return { transaction, controller, dispose };
+    } catch (error) {
+      await dispose(error);
+      throw error;
+    } finally {
+      context.signal?.removeEventListener("abort", propagate);
+    }
+  }
+
   async #fetch(
     request: FetchRequest,
     policy: HostFetchPolicyWire | undefined,
@@ -470,6 +654,7 @@ export class BrowserEffectProvider implements ScopedResource {
       if (error.code === "invalid-input") return failure(requestId, "malformed", this.#message(error));
       if (error.code === "timeout") return failure(requestId, "timeout", this.#message(error));
       if (error.code === "network") return failure(requestId, "network", this.#message(error));
+      if (error.code === "limit") return failure(requestId, "limit", this.#message(error));
     }
     return failure(requestId, "hostException", this.#message(error));
   }

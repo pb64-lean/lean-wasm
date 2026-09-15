@@ -7,14 +7,30 @@ import { BrowserEffectProvider, combineBrowserHostModules } from "./effect-provi
 import type { HostExtension } from "./effect-provider.mjs";
 import { CapabilityError } from "./errors.mjs";
 import { decodeBase64Url, decodeHostCompletion, encodeBase64Url } from "./host-protocol.mjs";
-import type { HostFetchPolicyWire, HostOperationWire, HostRequestWire } from "./host-protocol.mjs";
+import type { HostFetchPolicyWire, HostFetchRequestWire, HostOperationWire, HostRequestWire } from "./host-protocol.mjs";
 
 function request(scope: HostRequestWire["scope"], requestId: string, operation: HostOperationWire): HostRequestWire {
-  return { version: 1, requestId, scope, operation };
+  return { version: 2, requestId, scope, operation };
 }
 
 function fetchPolicy(changes: Partial<HostFetchPolicyWire> = {}): HostFetchPolicyWire {
   return { timeoutMs: "1000", cancellation: "abort", retry: "never", attempts: 1, ...changes };
+}
+
+function fetchRequest(changes: Partial<HostFetchRequestWire> = {}): HostFetchRequestWire {
+  return {
+    url: "https://example.test/",
+    method: "GET",
+    version: "HTTP/1.1",
+    headers: [],
+    body: { kind: "buffered", bytes: "" },
+    authentication: { kind: "anonymous" },
+    credentials: "omit",
+    redirect: "error",
+    originPolicy: { kind: "any" },
+    limits: { requestBytes: "8388608", responseBytes: "8388608", headerBytes: "65536" },
+    ...changes,
+  };
 }
 
 test("named host extensions preserve codecs, enforce declarations, and own scoped resources", async () => {
@@ -30,7 +46,7 @@ test("named host extensions preserve codecs, enforce declarations, and own scope
   const scope = provider.openScope();
   const payload = '{"integer":1208925819614629174718521,"text":"λ🙂"}';
   const completion = await provider.handle(request(scope, "1", { kind: "extension", name: "example.echo", payload }));
-  assert.deepEqual(completion, { version: 1, requestId: "1", kind: "success", value: { kind: "text", value: payload } });
+  assert.deepEqual(completion, { version: 2, requestId: "1", kind: "success", value: { kind: "text", value: payload } });
   await provider.closeScope(scope);
   assert.equal(cleaned, true);
   await provider.dispose();
@@ -92,11 +108,12 @@ test("the effect provider executes a binary fetch and returns a typed completion
       async request(input) {
         assert.equal(input.method, "POST");
         assert.deepEqual(input.headers, [["content-type", "application/octet-stream"]]);
-        receivedBody = input.body;
+        receivedBody = input.body instanceof Uint8Array ? input.body : undefined;
         return {
           url: "https://cdn.example.test/final",
           status: 201,
           statusText: "Created",
+          responseType: "basic",
           headers: [["x-result", "yes"]],
           body: Uint8Array.of(0, 1, 254, 255),
         };
@@ -107,13 +124,12 @@ test("the effect provider executes a binary fetch and returns a typed completion
   const scope = provider.openScope();
   const completion = await provider.handle(request(scope, "9007199254740993", {
     kind: "fetch",
-    request: {
+    request: fetchRequest({
       url: "https://example.test/start",
       method: "POST",
-      version: "HTTP/1.1",
       headers: [{ name: "content-type", value: "application/octet-stream" }],
-      body: encodeBase64Url(Uint8Array.of(72, 105)),
-    },
+      body: { kind: "buffered", bytes: encodeBase64Url(Uint8Array.of(72, 105)) },
+    }),
   }));
   assert.deepEqual(receivedBody, Uint8Array.of(72, 105));
   assert.equal(completion.kind, "success");
@@ -124,10 +140,116 @@ test("the effect provider executes a binary fetch and returns a typed completion
       assert.deepEqual(decodeBase64Url(completion.value.value.body), Uint8Array.of(0, 1, 254, 255));
     }
   }
-  const json = await provider.handleJson(JSON.stringify(request(scope, "2", { kind: "fetch", request: {
-    url: "https://example.test/again", method: "POST", version: "HTTP/1.1", headers: [], body: "",
-  } })));
+  const json = await provider.handleJson(JSON.stringify(request(scope, "2", { kind: "fetch", request: fetchRequest({
+    url: "https://example.test/again", method: "POST",
+  }) })));
   assert.equal(decodeHostCompletion(json).requestId, "2");
+  await provider.dispose();
+});
+
+test("Fetch transactions expose backpressured chunks and release scope-owned handles", async () => {
+  const writes: Uint8Array[] = [];
+  let disposed = 0;
+  let responseOffset = 0;
+  const response = Uint8Array.of(5, 6, 7);
+  const provider = new BrowserEffectProvider({
+    fetch: {
+      async request() { throw new Error("buffered path must not run"); },
+      async open(input) {
+        assert.equal(input.credentials, "include");
+        assert.equal(input.redirect, "manual");
+        assert.deepEqual(input.authentication, { kind: "required", permission: "orders.write" });
+        return {
+          async write(chunk) { writes.push(Uint8Array.from(chunk)); },
+          async finish() {
+            return { url: "", status: 0, statusText: "", responseType: "opaqueredirect", headers: [] };
+          },
+          async read(maximumBytes) {
+            if (responseOffset === response.length) return null;
+            const result = response.slice(responseOffset, responseOffset + maximumBytes);
+            responseOffset += result.length;
+            return result;
+          },
+          async dispose() { disposed += 1; },
+        };
+      },
+    },
+  }, { allowedCapabilities: ["fetch"] });
+  const scope = provider.openScope();
+  const opened = await provider.handle(request(scope, "50", { kind: "fetchOpen", request: fetchRequest({
+    method: "POST",
+    body: { kind: "stream", expectedBytes: "3" },
+    authentication: { kind: "required", permission: "orders.write" },
+    credentials: "include",
+    redirect: "manual",
+    originPolicy: { kind: "allowed", origins: ["https://example.test"] },
+  }) }));
+  assert.equal(opened.kind, "success");
+  if (opened.kind !== "success" || opened.value.kind !== "handle") throw new Error("missing Fetch transaction handle");
+  const transaction = opened.value.value;
+
+  assert.equal((await provider.handle(request(scope, "51", {
+    kind: "fetchWrite", transaction, chunk: encodeBase64Url(Uint8Array.of(1, 2, 3)),
+  }))).kind, "success");
+  assert.deepEqual(writes, [Uint8Array.of(1, 2, 3)]);
+  const finished = await provider.handle(request(scope, "52", { kind: "fetchFinish", transaction }));
+  assert.deepEqual(finished, {
+    version: 2,
+    requestId: "52",
+    kind: "success",
+    value: { kind: "fetchResponseHead", value: {
+      url: "", status: 0, statusText: "", responseType: "opaqueredirect", headers: [],
+    } },
+  });
+  const first = await provider.handle(request(scope, "53", { kind: "fetchRead", transaction, maximumBytes: "2" }));
+  assert.equal(first.kind, "success");
+  if (first.kind === "success" && first.value.kind === "bytes") {
+    assert.deepEqual(decodeBase64Url(first.value.value), Uint8Array.of(5, 6));
+  }
+  const second = await provider.handle(request(scope, "54", { kind: "fetchRead", transaction, maximumBytes: "2" }));
+  assert.equal(second.kind, "success");
+  if (second.kind === "success" && second.value.kind === "bytes") {
+    assert.deepEqual(decodeBase64Url(second.value.value), Uint8Array.of(7));
+  }
+  assert.deepEqual(await provider.handle(request(scope, "55", { kind: "fetchRead", transaction, maximumBytes: "2" })), {
+    version: 2, requestId: "55", kind: "success", value: { kind: "unit" },
+  });
+  await provider.closeScope(scope);
+  assert.equal(disposed, 1);
+  const stale = await provider.handle(request(provider.openScope(), "56", { kind: "fetchRead", transaction, maximumBytes: "2" }));
+  assert.equal(stale.kind, "failure");
+  if (stale.kind === "failure") assert.equal(stale.error.code, "invalidHandle");
+  await provider.dispose();
+});
+
+test("Fetch transaction deadlines remain active after open and abort stalled reads", async () => {
+  let disposeReason: unknown;
+  const provider = new BrowserEffectProvider({
+    fetch: {
+      async request() { throw new Error("buffered path must not run"); },
+      async open() {
+        return {
+          async write() {},
+          async finish() { return { url: "https://example.test", status: 200, statusText: "OK", responseType: "basic", headers: [] }; },
+          async read(_maximum, context = {}) {
+            return new Promise<Uint8Array | null>((_resolve, reject) =>
+              context.signal?.addEventListener("abort", () => reject(context.signal?.reason), { once: true }));
+          },
+          async dispose(reason) { disposeReason = reason; },
+        };
+      },
+    },
+  }, { allowedCapabilities: ["fetch"] });
+  const scope = provider.openScope();
+  const opened = await provider.handle(request(scope, "60", { kind: "fetchOpen", request: fetchRequest({
+    policy: fetchPolicy({ timeoutMs: "10" }),
+  }) }));
+  if (opened.kind !== "success" || opened.value.kind !== "handle") throw new Error("missing Fetch transaction handle");
+  const transaction = opened.value.value;
+  const completion = await provider.handle(request(scope, "61", { kind: "fetchRead", transaction, maximumBytes: "1" }));
+  assert.equal(completion.kind, "failure");
+  if (completion.kind === "failure") assert.equal(completion.error.code, "timeout");
+  assert.ok(disposeReason instanceof CapabilityError && disposeReason.code === "timeout");
   await provider.dispose();
 });
 
@@ -135,19 +257,19 @@ test("the effect provider sends GET without a body and rejects a nonempty GET bo
   let receivedBody: Uint8Array | undefined = Uint8Array.of(9);
   const provider = new BrowserEffectProvider({
     fetch: { async request(input) {
-      receivedBody = input.body;
-      return { url: input.url, status: 200, statusText: "OK", headers: [], body: new Uint8Array() };
+      receivedBody = input.body instanceof Uint8Array ? input.body : undefined;
+      return { url: input.url, status: 200, statusText: "OK", responseType: "basic", headers: [], body: new Uint8Array() };
     } },
   }, { allowedCapabilities: ["fetch"] });
   const scope = provider.openScope();
-  const get = await provider.handle(request(scope, "3", { kind: "fetch", request: {
-    url: "https://example.test/get", method: "GET", version: "HTTP/1.1", headers: [], body: "",
-  } }));
+  const get = await provider.handle(request(scope, "3", { kind: "fetch", request: fetchRequest({
+    url: "https://example.test/get", method: "GET",
+  }) }));
   assert.equal(get.kind, "success");
   assert.equal(receivedBody, undefined);
-  const invalid = await provider.handle(request(scope, "4", { kind: "fetch", request: {
-    url: "https://example.test/get", method: "GET", version: "HTTP/1.1", headers: [], body: "AQ",
-  } }));
+  const invalid = await provider.handle(request(scope, "4", { kind: "fetch", request: fetchRequest({
+    url: "https://example.test/get", method: "GET", body: { kind: "buffered", bytes: "AQ" },
+  }) }));
   assert.equal(invalid.kind, "failure");
   if (invalid.kind === "failure") assert.equal(invalid.error.code, "malformed");
   await provider.dispose();
@@ -161,15 +283,15 @@ test("Fetch policy retries transport failures, preserves keys, and never retries
       attempts += 1;
       keys.push(input.headers?.find(([name]) => name.toLowerCase() === "idempotency-key")?.[1] ?? "");
       if (attempts === 1) throw new CapabilityError("fetch", "network", "connection lost");
-      return { url: input.url, status: 503, statusText: "Unavailable", headers: [], body: new Uint8Array() };
+      return { url: input.url, status: 503, statusText: "Unavailable", responseType: "basic", headers: [], body: new Uint8Array() };
     } },
   }, { allowedCapabilities: ["fetch"] });
   const scope = provider.openScope();
-  const completion = await provider.handle(request(scope, "30", { kind: "fetch", request: {
-    url: "https://example.test/update", method: "POST", version: "HTTP/1.1",
-    headers: [{ name: "Idempotency-Key", value: "order-42" }], body: "",
+  const completion = await provider.handle(request(scope, "30", { kind: "fetch", request: fetchRequest({
+    url: "https://example.test/update", method: "POST",
+    headers: [{ name: "Idempotency-Key", value: "order-42" }],
     policy: fetchPolicy({ retry: "keyed", attempts: 3 }),
-  } }));
+  }) }));
   assert.equal(completion.kind, "success");
   assert.equal(attempts, 2);
   assert.deepEqual(keys, ["order-42", "order-42"]);
@@ -185,10 +307,10 @@ test("Fetch policy reports bounded network exhaustion", async () => {
     fetch: { async request() { attempts += 1; throw new CapabilityError("fetch", "network", "offline"); } },
   }, { allowedCapabilities: ["fetch"] });
   const scope = provider.openScope();
-  const completion = await provider.handle(request(scope, "31", { kind: "fetch", request: {
-    url: "https://example.test/read", method: "GET", version: "HTTP/1.1", headers: [], body: "",
+  const completion = await provider.handle(request(scope, "31", { kind: "fetch", request: fetchRequest({
+    url: "https://example.test/read", method: "GET",
     policy: fetchPolicy({ retry: "read", attempts: 3 }),
-  } }));
+  }) }));
   assert.equal(attempts, 3);
   assert.equal(completion.kind, "failure");
   if (completion.kind === "failure") assert.equal(completion.error.code, "network");
@@ -210,10 +332,10 @@ test("Fetch policy retries a response body transport failure", async () => {
     fetch: createFetchCapability(fetchImpl as typeof globalThis.fetch),
   }, { allowedCapabilities: ["fetch"] });
   const scope = provider.openScope();
-  const completion = await provider.handle(request(scope, "34", { kind: "fetch", request: {
-    url: "https://example.test/stream", method: "GET", version: "HTTP/1.1", headers: [], body: "",
+  const completion = await provider.handle(request(scope, "34", { kind: "fetch", request: fetchRequest({
+    url: "https://example.test/stream", method: "GET",
     policy: fetchPolicy({ retry: "read", attempts: 2 }),
-  } }));
+  }) }));
   assert.equal(attempts, 2);
   assert.equal(completion.kind, "success");
   if (completion.kind === "success" && completion.value.kind === "fetchResponse") {
@@ -232,10 +354,10 @@ test("Fetch policy does not retry an untyped or non-transport capability failure
       fetch: { async request() { attempts += 1; throw failure; } },
     }, { allowedCapabilities: ["fetch"] });
     const scope = provider.openScope();
-    const completion = await provider.handle(request(scope, "36", { kind: "fetch", request: {
-      url: "https://example.test/failure", method: "GET", version: "HTTP/1.1", headers: [], body: "",
+    const completion = await provider.handle(request(scope, "36", { kind: "fetch", request: fetchRequest({
+      url: "https://example.test/failure", method: "GET",
       policy: fetchPolicy({ retry: "read", attempts: 3 }),
-    } }));
+    }) }));
     assert.equal(attempts, 1);
     assert.equal(completion.kind, "failure");
     if (completion.kind === "failure") assert.equal(completion.error.code, "hostException");
@@ -257,9 +379,9 @@ test("Fetch without a policy retains one attempt, no provider timer, and legacy 
     clearTimeout() {},
   });
   const scope = provider.openScope();
-  const completion = await provider.handle(request(scope, "37", { kind: "fetch", request: {
-    url: "https://example.test/legacy", method: "GET", version: "HTTP/1.1", headers: [], body: "",
-  } }));
+  const completion = await provider.handle(request(scope, "37", { kind: "fetch", request: fetchRequest({
+    url: "https://example.test/legacy", method: "GET",
+  }) }));
   assert.equal(attempts, 1);
   assert.equal(timers, 0);
   assert.equal(completion.kind, "failure");
@@ -272,10 +394,10 @@ test("Fetch policy enforces one total deadline even for a non-cooperative capabi
     fetch: { async request() { return new Promise(() => undefined); } },
   }, { allowedCapabilities: ["fetch"] });
   const scope = provider.openScope();
-  const completion = await provider.handle(request(scope, "32", { kind: "fetch", request: {
-    url: "https://example.test/stalled", method: "GET", version: "HTTP/1.1", headers: [], body: "",
+  const completion = await provider.handle(request(scope, "32", { kind: "fetch", request: fetchRequest({
+    url: "https://example.test/stalled", method: "GET",
     policy: fetchPolicy({ timeoutMs: "10", retry: "read", attempts: 3 }),
-  } }));
+  }) }));
   assert.equal(completion.kind, "failure");
   if (completion.kind === "failure") assert.equal(completion.error.code, "timeout");
   await provider.dispose();
@@ -300,10 +422,10 @@ test("Fetch retries share one total deadline", async () => {
     clearTimeout() {},
   });
   const scope = provider.openScope();
-  const pending = provider.handle(request(scope, "35", { kind: "fetch", request: {
-    url: "https://example.test/deadline", method: "GET", version: "HTTP/1.1", headers: [], body: "",
+  const pending = provider.handle(request(scope, "35", { kind: "fetch", request: fetchRequest({
+    url: "https://example.test/deadline", method: "GET",
     policy: fetchPolicy({ retry: "read", attempts: 3 }),
-  } }));
+  }) }));
   await activeSecond;
   assert.equal(timerCount, 1);
   expire();
@@ -328,10 +450,10 @@ test("Fetch cancellation stops the active attempt without retrying", async () =>
     } },
   }, { allowedCapabilities: ["fetch"] });
   const scope = provider.openScope();
-  const pending = provider.handle(request(scope, "33", { kind: "fetch", request: {
-    url: "https://example.test/cancel", method: "GET", version: "HTTP/1.1", headers: [], body: "",
+  const pending = provider.handle(request(scope, "33", { kind: "fetch", request: fetchRequest({
+    url: "https://example.test/cancel", method: "GET",
     policy: fetchPolicy({ retry: "read", attempts: 3 }),
-  } }));
+  }) }));
   await active;
   assert.equal(provider.cancel("33"), true);
   const completion = await pending;
@@ -558,16 +680,74 @@ test("the effect-protocol allowlist rejects unavailable operations and malformed
     fetch: { async request() { called = true; throw new Error("must not run"); } },
   }, { allowedCapabilities: [] });
   const scope = provider.openScope();
-  const denied = await provider.handle(request(scope, "7", { kind: "fetch", request: {
-    url: "https://example.test", method: "GET", version: "HTTP/1.1", headers: [], body: "",
-  } }));
+  const denied = await provider.handle(request(scope, "7", { kind: "fetch", request: fetchRequest({
+    url: "https://example.test", method: "GET",
+  }) }));
   assert.equal(denied.kind, "failure");
   if (denied.kind === "failure") assert.equal(denied.error.code, "unavailable");
   assert.equal(called, false);
 
-  const malformed = await provider.handle({ version: 1, requestId: "8", scope, operation: { kind: "sleep", milliseconds: 5 } });
+  const malformed = await provider.handle({ version: 2, requestId: "8", scope, operation: { kind: "sleep", milliseconds: 5 } });
   assert.equal(malformed.kind, "failure");
   assert.equal(malformed.requestId, "8");
   if (malformed.kind === "failure") assert.equal(malformed.error.code, "malformed");
   await provider.dispose();
+});
+
+test("opening a fetch transaction enforces deadlines around a stalled authenticator", async () => {
+  const capability = createFetchCapability((async () => new Response()) as typeof fetch, {
+    authenticate: () => new Promise(() => {}),
+  });
+  const provider = new BrowserEffectProvider({ fetch: capability }, { allowedCapabilities: ["fetch"] });
+  const completion = await provider.handle(request(provider.openScope(), "1", { kind: "fetchOpen", request: fetchRequest({
+    authentication: { kind: "required", permission: "read" }, policy: fetchPolicy({ timeoutMs: "10" }),
+  }) }));
+  assert.equal(completion.kind, "failure");
+  if (completion.kind === "failure") assert.equal(completion.error.code, "timeout");
+  assert.equal(provider.pending, 0);
+  await provider.dispose();
+});
+
+test("cancelled fetch open disposes a late transaction without retaining it", async () => {
+  let resolveOpen!: (value: import("./capabilities.mjs").FetchTransaction) => void;
+  let started!: () => void;
+  const ready = new Promise<void>(resolve => { started = resolve; });
+  let disposed = 0;
+  const provider = new BrowserEffectProvider({ fetch: {
+    request: async () => { throw new Error("unexpected buffered request"); },
+    open: () => { started(); return new Promise(resolve => { resolveOpen = resolve; }); },
+  } }, { allowedCapabilities: ["fetch"] });
+  const pending = provider.handle(request(provider.openScope(), "1", { kind: "fetchOpen", request: fetchRequest() }));
+  await ready;
+  provider.cancel("1");
+  const completion = await pending;
+  assert.equal(completion.kind, "failure");
+  if (completion.kind === "failure") assert.equal(completion.error.code, "cancelled");
+  assert.equal(provider.pending, 0);
+  resolveOpen({
+    write: async () => {}, finish: async () => { throw new Error("closed"); }, read: async () => null,
+    dispose: async () => { disposed++; },
+  });
+  await new Promise<void>(resolve => setTimeout(resolve, 0));
+  assert.equal(disposed, 1);
+  await provider.dispose();
+});
+
+test("host modules configure browser authentication without replacing Fetch", async () => {
+  const services = combineBrowserHostModules([{ browserOptions: {
+    fetch: (async (_url, init) => new Response(new Headers(init?.headers).get("Authorization"))) as typeof fetch,
+    fetchAuthenticator: ({ permission }) => [["Authorization", `Bearer ${permission}`]],
+  } }]);
+  const provider = new BrowserEffectProvider(services.capabilities, { allowedCapabilities: ["fetch"] });
+  const completion = await provider.handle(request(provider.openScope(), "1", { kind: "fetch", request: fetchRequest({
+    authentication: { kind: "required", permission: "read" },
+  }) }));
+  assert.equal(completion.kind, "success");
+  if (completion.kind === "success" && completion.value.kind === "fetchResponse") {
+    assert.equal(new TextDecoder().decode(decodeBase64Url(completion.value.value.body)), "Bearer read");
+  } else assert.fail("expected Fetch response");
+  await provider.dispose();
+  assert.throws(() => combineBrowserHostModules([
+    { browserOptions: { maxFetchBytes: 1 } }, { browserOptions: { maxFetchBytes: 2 } },
+  ]), /duplicate browser option/);
 });

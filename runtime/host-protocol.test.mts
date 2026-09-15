@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { HostProtocolError } from "./errors.mjs";
 import {
+  HOST_PROTOCOL_VERSION,
   decodeBase64Url,
   decodeHostCompletion,
   decodeHostRequest,
@@ -9,22 +10,31 @@ import {
   encodeHostCompletion,
   encodeHostRequest,
 } from "./host-protocol.mjs";
+import type { HostFetchRequestWire, HostRequestWire } from "./host-protocol.mjs";
+
+const fetchRequest = (changes: Partial<HostFetchRequestWire> = {}): HostFetchRequestWire => ({
+  url: "https://example.test/λ",
+  method: "POST",
+  version: "HTTP/1.1",
+  headers: [{ name: "content-type", value: "application/octet-stream" }],
+  body: { kind: "buffered", bytes: "AP-BgA" },
+  authentication: { kind: "anonymous" },
+  credentials: "omit",
+  redirect: "error",
+  originPolicy: { kind: "any" },
+  limits: { requestBytes: "8388608", responseBytes: "8388608", headerBytes: "65536" },
+  ...changes,
+});
 
 const request = () => ({
-  version: 1 as const,
+  version: HOST_PROTOCOL_VERSION,
   requestId: "18446744073709551615",
   scope: { slot: 3, generation: 7 },
   operation: {
     kind: "fetch" as const,
-    request: {
-      url: "https://example.test/λ",
-      method: "POST",
-      version: "HTTP/1.1" as const,
-      headers: [{ name: "content-type", value: "application/octet-stream" }],
-      body: "AP-BgA",
-    },
+    request: fetchRequest(),
   },
-});
+} as const satisfies HostRequestWire);
 
 test("host wire codecs preserve UInt64 identifiers and canonical base64url bytes", () => {
   const bytes = Uint8Array.of(0, 255, 129, 128);
@@ -34,7 +44,9 @@ test("host wire codecs preserve UInt64 identifiers and canonical base64url bytes
   const decoded = decodeHostRequest(encoded);
   assert.equal(decoded.requestId, "18446744073709551615");
   assert.equal(decoded.operation.kind, "fetch");
-  if (decoded.operation.kind === "fetch") assert.deepEqual(decodeBase64Url(decoded.operation.request.body), bytes);
+  if (decoded.operation.kind === "fetch" && decoded.operation.request.body.kind === "buffered") {
+    assert.deepEqual(decodeBase64Url(decoded.operation.request.body.bytes), bytes);
+  }
 });
 
 test("Fetch policies round-trip and reject unsafe retry configurations", () => {
@@ -99,7 +111,7 @@ test("wire encoders enforce the aggregate JSON scalar limit", () => {
   );
 
   const completion = {
-    version: 1 as const,
+    version: HOST_PROTOCOL_VERSION,
     requestId: "1",
     kind: "success" as const,
     value: { kind: "text" as const, value: "🚀" },
@@ -219,7 +231,7 @@ test("host request decoding rejects noncanonical values and unknown fields", () 
 
 test("success and typed failure completions round-trip strictly", () => {
   const success = {
-    version: 1 as const,
+    version: HOST_PROTOCOL_VERSION,
     requestId: "9007199254740993",
     kind: "success" as const,
     value: {
@@ -228,6 +240,7 @@ test("success and typed failure completions round-trip strictly", () => {
         url: "https://cdn.example.test/result",
         status: 200,
         statusText: "OK",
+        responseType: "basic" as const,
         headers: [{ name: "content-type", value: "application/wasm" }],
         body: "AAE",
       },
@@ -235,7 +248,7 @@ test("success and typed failure completions round-trip strictly", () => {
   };
   assert.deepEqual(decodeHostCompletion(encodeHostCompletion(success)), success);
   const failure = {
-    version: 1 as const,
+    version: HOST_PROTOCOL_VERSION,
     requestId: "4",
     kind: "failure" as const,
     error: { code: "cancelled" as const, message: "scope ended" },
@@ -243,14 +256,14 @@ test("success and typed failure completions round-trip strictly", () => {
   assert.deepEqual(decodeHostCompletion(encodeHostCompletion(failure)), failure);
   assert.throws(() => decodeHostCompletion({ ...failure, error: { code: "other", message: "bad" } }), /unsupported value/);
   assert.throws(() => decodeHostCompletion({
-    version: 1,
+    version: HOST_PROTOCOL_VERSION,
     requestId: "5",
     kind: "success",
     value: {
       kind: "fetchResponse",
-      value: { url: "https://example.test", status: 0, statusText: "", headers: [], body: "" },
+      value: { url: "", status: 0, statusText: "", responseType: "basic", headers: [], body: "" },
     },
-  }), /three-digit HTTP status/);
+  }), /status and responseType/);
   assert.throws(() => decodeHostCompletion({
     ...success,
     value: { ...success.value, value: { ...success.value.value, statusText: "bad\nphrase" } },
