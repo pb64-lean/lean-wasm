@@ -547,11 +547,13 @@ private def validateJson (encoded label : String) : Except String Unit := do
 private def validateResourceScopes (scopes previous : Array ResourceScope) (maximum : Nat) :
     Except String (Std.HashMap String ResourceScope) := do
   if scopes.size > maximum then throw s!"application exceeds {maximum} resource scopes"
+  let previousByKey := previous.foldl
+    (fun (index : Std.HashMap String ResourceScope) source => index.insert source.key source) {}
   let mut byKey : Std.HashMap String ResourceScope := {}
   for source in scopes do
     if source.key.isEmpty || source.key.length > 256 then throw "resource scope key has an invalid length"
     if byKey.contains source.key then throw s!"duplicate resource scope {source.key}"
-    if let some old := previous.find? (·.key == source.key) then
+    if let some old := previousByKey[source.key]? then
       unless old.parent == source.parent do throw s!"resource scope {source.key} changed parent"
     byKey := byKey.insert source.key source
   for source in scopes do
