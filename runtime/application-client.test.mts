@@ -202,6 +202,52 @@ test("captured subscription events run before their binding generation is releas
   await provider.dispose();
 });
 
+test("once subscriptions stay consumed across queued frames and restart after removal", async () => {
+  const provider = new BrowserEffectProvider({}, { allowedCapabilities: [] });
+  const element = new FakeElement();
+  let revision = 0;
+  let events = 0;
+  let enabled = true;
+  let releaseDispatch: (() => void) | undefined;
+  let dispatchWait: Promise<void> | undefined;
+  const errors: unknown[] = [];
+  const client = new LeanApplicationClient(async source => {
+    const command = JSON.parse(source) as Record<string, unknown>;
+    if (command.kind === "release") return JSON.stringify({ version: 1, kind: "released", session: "once" });
+    if (command.kind === "dispose") return JSON.stringify({ version: 1, kind: "disposed", session: "once", cancellations: [] });
+    if (command.kind === "dispatch") await dispatchWait;
+    if (command.kind === "event") events++;
+    const value = JSON.parse(frame("once", { slot: 1, generation: 1 }, ++revision, { subscription: enabled }));
+    if (enabled) value.subscriptions[0].options.once = true;
+    return JSON.stringify(value);
+  }, provider, {
+    session: "once", root: new FakeRoot(element) as unknown as ParentNode,
+    onError: error => errors.push(error),
+  });
+  await client.initialize(null);
+  dispatchWait = new Promise(resolve => { releaseDispatch = resolve; });
+  const pending = client.dispatch(null);
+  element.dispatchEvent(new Event("click"));
+  releaseDispatch!();
+  await pending;
+  element.dispatchEvent(new Event("click"));
+  await client.dispatch(null);
+  assert.equal(events, 1);
+  element.dispatchEvent(new Event("click"));
+  await client.dispatch(null);
+  assert.equal(events, 1);
+  enabled = false;
+  await client.dispatch(null);
+  enabled = true;
+  await client.dispatch(null);
+  element.dispatchEvent(new Event("click"));
+  await client.dispatch(null);
+  assert.equal(events, 2);
+  assert.deepEqual(errors, []);
+  await client.dispose();
+  await provider.dispose();
+});
+
 test("all Wasm invocations are serialized and the external command queue is bounded", async () => {
   const provider = new BrowserEffectProvider({}, { allowedCapabilities: [] });
   let scope: { slot: number; generation: number } | undefined;

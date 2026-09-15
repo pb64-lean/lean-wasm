@@ -71,6 +71,13 @@ function sameHandle(left: OpaqueHandle, right: OpaqueHandle): boolean {
   return left.slot === right.slot && left.generation === right.generation;
 }
 
+function sameSubscription(left: ApplicationSubscriptionWire, right: ApplicationSubscriptionWire): boolean {
+  return left.key === right.key && left.selector === right.selector && left.eventType === right.eventType &&
+    left.options.capture === right.options.capture && left.options.passive === right.options.passive &&
+    left.options.once === right.options.once && left.options.preventDefault === right.options.preventDefault &&
+    left.options.stopPropagation === right.options.stopPropagation;
+}
+
 function eventNumber(event: Event, name: string): number | undefined {
   const value = (event as unknown as Record<string, unknown>)[name];
   return typeof value === "number" && Number.isFinite(value) ? value : undefined;
@@ -136,6 +143,7 @@ export class LeanApplicationClient<View = unknown, Output = unknown> {
   readonly #waitingCompletions: QueueJob[] = [];
   readonly #effects = new Map<string, symbol>();
   readonly #subscriptions = new Map<string, InstalledSubscription>();
+  readonly #consumedSubscriptions = new Map<string, ApplicationSubscriptionWire>();
   #running = false;
   #initialized = false;
   #disposing = false;
@@ -214,6 +222,7 @@ export class LeanApplicationClient<View = unknown, Output = unknown> {
       }
     } finally {
       this.#effects.clear();
+      this.#consumedSubscriptions.clear();
       try { await this.#provider.closeScope(this.#scope, reason); }
       finally {
         this.#initialized = false;
@@ -345,6 +354,9 @@ export class LeanApplicationClient<View = unknown, Output = unknown> {
   }
 
   #installSubscriptions(sources: readonly ApplicationSubscriptionWire[]): void {
+    for (const [key, consumed] of this.#consumedSubscriptions) {
+      if (!sources.some(source => sameSubscription(source, consumed))) this.#consumedSubscriptions.delete(key);
+    }
     const root = this.#options.root ?? globalThis.document;
     if (root === undefined) {
       if (sources.length > 0) throw new ApplicationProtocolError("malformed", "DOM subscriptions require a ParentNode root");
@@ -374,6 +386,10 @@ export class LeanApplicationClient<View = unknown, Output = unknown> {
     });
     for (const { source, target, element } of resolved) {
       const listener: EventListener = event => {
+        if (source.options.once) {
+          if (this.#consumedSubscriptions.has(source.key)) return;
+          this.#consumedSubscriptions.set(source.key, source);
+        }
         if (source.options.preventDefault) event.preventDefault();
         if (source.options.stopPropagation) event.stopPropagation();
         const snapshot = snapshotApplicationEvent(event, element);
@@ -385,11 +401,13 @@ export class LeanApplicationClient<View = unknown, Output = unknown> {
           this.#acceptFrame(response);
         }).catch(error => this.#report(error));
       };
-      target.addEventListener(source.eventType, listener, {
-        capture: source.options.capture,
-        passive: source.options.passive,
-        once: source.options.once,
-      });
+      if (!this.#consumedSubscriptions.has(source.key)) {
+        target.addEventListener(source.eventType, listener, {
+          capture: source.options.capture,
+          passive: source.options.passive,
+          once: source.options.once,
+        });
+      }
       this.#subscriptions.set(source.key, { source, target, listener });
     }
   }

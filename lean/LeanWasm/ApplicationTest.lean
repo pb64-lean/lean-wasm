@@ -87,8 +87,44 @@ private def transitionChecks : IO Unit := do
   check (restarted.effects.size == 1 && restarted.cancelEffects == #["clock"])
     "Restart lost the cancellation of work from an earlier frame"
 
+private def subscriptionChecks : IO Unit := do
+  let onceDescription := { description with
+    init := fun initial => pure { model := initial }
+    subscriptions := fun model => if model == 3 then #[] else #[{
+      key := "once", selector := "#increment", eventType := if model < 5 then "click" else "keyup",
+      options := { once := true }, decode := fun _ => pure .increment
+    }]
+  }
+  let runtime ← Application.Runtime.create onceDescription
+  let initialized ← runtime.dispatch
+    "{\"version\":1,\"kind\":\"initialize\",\"session\":\"once\",\"scope\":{\"slot\":1,\"generation\":1},\"payload\":\"0\"}"
+  check (contains initialized "\"bindingId\":\"1\"") "Once subscription was not initialized"
+  let increment := "{\"version\":1,\"kind\":\"dispatch\",\"session\":\"once\",\"payload\":\"increment\"}"
+  let event := fun (id generation : Nat) =>
+    "{\"version\":1,\"kind\":\"event\",\"session\":\"once\",\"bindingId\":\"" ++ toString id ++
+    "\",\"generation\":\"" ++ toString generation ++ "\",\"payload\":{}}"
+  let advanced ← runtime.dispatch increment
+  check (contains advanced "\"bindingId\":\"2\"") "Updated decoder was not installed"
+  let consumed ← runtime.dispatch (event 1 1)
+  check (contains consumed "\"count\":\"2\"" && contains consumed "\"subscriptions\":[]")
+    "Once subscription restarted after its first event"
+  let duplicate ← runtime.dispatch (event 2 2)
+  check (contains duplicate "stale or unknown") "Another generation fired a consumed subscription"
+  let removed ← runtime.dispatch increment
+  check (contains removed "\"subscriptions\":[]") "Removed subscription was still installed"
+  let restored ← runtime.dispatch increment
+  check (contains restored "\"bindingId\":\"3\"") "Remount did not restart a once subscription"
+  let changed ← runtime.dispatch (event 3 5)
+  check (contains changed "\"count\":\"5\"" && contains changed "\"eventType\":\"keyup\"")
+    "Changing the event source did not start a new subscription"
+  let consumedChanged ← runtime.dispatch (event 4 6)
+  check (contains consumedChanged "\"subscriptions\":[]") "Changed subscription was not consumed"
+  let unchanged ← runtime.dispatch increment
+  check (contains unchanged "\"subscriptions\":[]") "An unrelated update rearmed a once subscription"
+
 def testMain : IO Unit := do
   transitionChecks
+  subscriptionChecks
   let runtime ← Application.Runtime.create description
   let initialized ← runtime.dispatch (
     "{\"version\":1,\"kind\":\"initialize\",\"session\":\"test\"," ++

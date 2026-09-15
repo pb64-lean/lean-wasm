@@ -17,6 +17,12 @@ structure Codec (α : Type) where
 
 namespace Codec
 
+def unit : Codec Unit where
+  encode _ := "null"
+  decode source := do
+    let .null ← LeanWasm.Json.Parser.parse source | throw "Expected null"
+    pure ()
+
 def json (α : Type) [Lean.ToJson α] [Lean.FromJson α] : Codec α where
   encode value := Lean.toJson value |>.compress
   decode source := do
@@ -44,6 +50,8 @@ structure EventOptions where
 /--
 A DOM subscription whose decoder stays in Lean. `key` is application identity; `selector` and
 `eventType` describe the browser source. The host sends a bounded JSON event snapshot to `decode`.
+A `once` subscription stays consumed until it is omitted or its selector, event type, or options
+change. Updating its decoder does not restart it.
 -/
 structure Subscription (Msg : Type) where
   key : String
@@ -257,9 +265,23 @@ private structure Pending (Msg : Type) where
 private structure Binding (Msg : Type) where
   bindingId : UInt64
   generation : UInt64
+  lifetimeId : UInt64
   key : String
   once : Bool
   decode : String → Except String Msg
+
+private structure SubscriptionLifetime where
+  key : String
+  selector : String
+  eventType : String
+  options : EventOptions
+  id : UInt64
+  consumed : Bool := false
+
+private def SubscriptionLifetime.matches (lifetime : SubscriptionLifetime)
+    (source : Subscription Msg) : Bool :=
+  lifetime.key == source.key && lifetime.selector == source.selector &&
+    lifetime.eventType == source.eventType && lifetime.options == source.options
 
 private structure Live (Model Msg : Type) where
   session : String
@@ -271,6 +293,7 @@ private structure Live (Model Msg : Type) where
   pending : Array (Pending Msg) := #[]
   bindings : Array (Binding Msg) := #[]
   currentBindingIds : Array UInt64 := #[]
+  subscriptions : Array SubscriptionLifetime := #[]
 
 private inductive Session (Model Msg : Type) where
   | empty (nextRequestId nextBindingId : UInt64)
@@ -364,6 +387,7 @@ private def prepare (description : Description Model Init Msg View Output)
   let mut currentBindingIds : Array UInt64 := #[]
   let mut encodedSubscriptions : Array String := #[]
   let mut subscriptionKeys : Array String := #[]
+  let mut lifetimes : Array SubscriptionLifetime := #[]
   for source in subscriptions do
     if source.key.isEmpty || source.key.length > 256 then
       throw "subscription key has an invalid length"
@@ -376,10 +400,17 @@ private def prepare (description : Description Model Init Msg View Output)
     if subscriptionKeys.contains source.key then
       throw s!"duplicate subscription key {source.key}"
     subscriptionKeys := subscriptionKeys.push source.key
+    let lifetime := (previous.subscriptions.find? (·.matches source)).getD {
+      key := source.key, selector := source.selector, eventType := source.eventType,
+      options := source.options, id := nextBindingId
+    }
+    lifetimes := lifetimes.push lifetime
+    if lifetime.consumed then continue
     let bindingId := nextBindingId
     nextBindingId ← nextId nextBindingId "event binding ID"
     let binding : Binding Msg := {
-      bindingId, generation, key := source.key, once := source.options.once, decode := source.decode
+      bindingId, generation, lifetimeId := lifetime.id, key := source.key,
+      once := source.options.once, decode := source.decode
     }
     bindings := bindings.push binding
     currentBindingIds := currentBindingIds.push bindingId
@@ -418,6 +449,7 @@ private def prepare (description : Description Model Init Msg View Output)
       pending
       bindings
       currentBindingIds
+      subscriptions := lifetimes
     }
     encoded
   }
@@ -473,8 +505,12 @@ private def Runtime.process (runtime : Runtime Model Init Msg View Output)
       | some binding =>
         let live := if binding.once then
           { live with
-            bindings := live.bindings.filter (fun item => item.bindingId != bindingId)
-            currentBindingIds := live.currentBindingIds.filter (· != bindingId) }
+            bindings := live.bindings.filter (fun item => item.lifetimeId != binding.lifetimeId)
+            currentBindingIds := live.currentBindingIds.filter (fun id =>
+              !live.bindings.any (fun item => item.bindingId == id && item.lifetimeId == binding.lifetimeId))
+            subscriptions := live.subscriptions.map fun lifetime =>
+              if lifetime.id == binding.lifetimeId then { lifetime with consumed := true }
+              else lifetime }
         else live
         match binding.decode payload.encode with
         | .error message =>
