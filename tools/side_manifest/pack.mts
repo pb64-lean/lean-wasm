@@ -18,6 +18,7 @@ interface SideSpecification {
   readonly modules: readonly string[];
   readonly exports: readonly string[];
   readonly dispatchMode: "pure" | "io";
+  readonly dispatchType: "text" | "bytes";
 }
 
 interface MainManifest {

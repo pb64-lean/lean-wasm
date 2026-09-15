@@ -46,3 +46,7 @@ lean_exe conformance_test where
 lean_lib ApplicationConformance where
   srcDir := "examples/conformance"
   roots := #[`Application]
+
+lean_lib DynamicExample where
+  srcDir := "examples/dynamic"
+  roots := #[`Host, `Side, `ByteSide]

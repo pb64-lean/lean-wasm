@@ -26,12 +26,29 @@ lean_wasm_side_library(
     dispatch_mode = "io",
 )
 
+lean_library(
+    name = "byte_side",
+    srcs = ["ByteSide.lean"],
+    strip_module_prefix = "examples/dynamic",
+    deps = [":host"],
+    visibility = ["//:__pkg__"],
+)
+
+lean_wasm_side_library(
+    name = "byte_library",
+    lean = ":byte_side",
+    base_lean = ":host",
+    entry_module = "ByteSide",
+    dispatch_function = "lean_wasm_dynamic_bytes_dispatch",
+    dispatch_type = "bytes",
+)
+
 lean_wasm_dynamic_binary(
     name = "host_wasm",
     lean = ":host",
     entry_module = "Host",
     dispatch_function = "lean_wasm_dynamic_host_dispatch",
-    dynamic_libraries = [":side_library"],
+    dynamic_libraries = [":side_library", ":byte_library"],
     uses_lean_api = False,
 )
 
@@ -40,6 +57,13 @@ lean_wasm_side_module(
     library = ":side_library",
     main = ":host_wasm",
     module_id = "lean-wasm.dynamic-example.side",
+)
+
+lean_wasm_side_module(
+    name = "byte_module",
+    library = ":byte_library",
+    main = ":host_wasm",
+    module_id = "lean-wasm.dynamic-example.bytes",
 )
 
 ts_project(
@@ -86,6 +110,7 @@ browser_test(
         ":browser_test_ts",
         ":client_ts",
         ":host_wasm",
+        ":byte_module",
         ":side_module",
         ":worker_ts",
         "//runtime",

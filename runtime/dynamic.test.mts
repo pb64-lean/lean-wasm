@@ -57,6 +57,7 @@ test("side manifests bind an exact dynamic main artifact and adapter ABI", () =>
   const result = validateLeanWasmSideManifest(side(), main());
   assert.equal(result.main.wasmSha256, mainDigest);
   assert.equal(result.dispatchMode, "io");
+  assert.equal(validateLeanWasmSideManifest({...side(), dispatchType: "bytes"}, main()).dispatchType, "bytes");
   assert.ok(Object.isFrozen(result));
   assert.ok(Object.isFrozen(result.main));
   assert.ok(Object.isFrozen(result.features));
@@ -65,6 +66,7 @@ test("side manifests bind an exact dynamic main artifact and adapter ABI", () =>
 });
 
 test("side manifests reject different mains, traversal, extra fields and adapter drift", () => {
+  assert.throws(() => validateLeanWasmSideManifest({...side(), dispatchType: "invalid"}, main()), /dispatchType/);
   assert.throws(
     () => validateLeanWasmSideManifest({ ...side(), main: { id: "other", wasmSha256: mainDigest } }, main()),
     /different main runtime artifact/,

@@ -3,9 +3,9 @@ import test from "node:test";
 import { browserTools } from "../../testing/browser.mjs";
 import { serveStatic } from "../../testing/static-server.mjs";
 
-test("a browser loads and invokes a separately deployed Lean side module", { timeout: 180000 }, async () => {
+for (const engine of ["chromium", "firefox", "webkit"] as const) test(`${engine}: separately deployed Lean text and binary modules`, { timeout: 180000 }, async () => {
   const server = await serveStatic(new URL("../../", import.meta.url), { crossOriginIsolated: true });
-  const browser = await (await browserTools()).chromium.launch();
+  const browser = await (await browserTools())[engine].launch();
   try {
     const page = await browser.newPage();
     const errors: string[] = [];
@@ -20,6 +20,7 @@ test("a browser loads and invokes a separately deployed Lean side module", { tim
       host: "host:ready",
       first: "side:1:alpha",
       second: "side:2:beta",
+      binaryRoundTrip: true,
       initializedOnce: true,
       reused: true,
       mainMismatchRejected: true,

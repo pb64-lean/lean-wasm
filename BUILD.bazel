@@ -32,6 +32,7 @@ lean_lsp_server(
         "//examples/conformance:conformance",
         "//examples/conformance:conformance_test",
         "//examples/dynamic:side",
+        "//examples/dynamic:byte_side",
         "//examples/threaded:Threads",
         "//lean:LeanWasm",
         "//lean/LeanWasm:application_test",

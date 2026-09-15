@@ -30,10 +30,20 @@ try {
   const first = side.invokeText("alpha");
   const same = await loaded.host.loadSideModule(manifest, { baseUrl: sideUrl });
   const second = same.invokeText("beta");
+  const binary = await loaded.host.loadSideModule(new URL("./byte_module.side.manifest.json", import.meta.url));
+  const input = Uint8Array.from({length: 1024 * 1024}, (_, index) => index % 256);
+  const output = binary.invokeBytes(input);
+  let textRejected = false;
+  try { binary.invokeText("not a byte request"); } catch { textRejected = true; }
+  const binaryRoundTrip = output.length === input.length &&
+    output.every((value, index) => value === (input[index]! ^ 255)) &&
+    input.every((value, index) => value === index % 256) &&
+    binary.invokeBytes(new Uint8Array()).length === 0 && textRejected;
   globalThis.postMessage(JSON.stringify({
     host: loaded.host.invokeText("ready"),
     first,
     second,
+    binaryRoundTrip,
     initializedOnce: first === "side:1:alpha" && second === "side:2:beta",
     reused: side === same,
     mainMismatchRejected: mainMismatch.includes("different main runtime artifact"),

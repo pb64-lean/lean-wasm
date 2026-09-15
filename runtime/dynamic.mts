@@ -7,7 +7,7 @@ import type {
   ManifestSource,
   RuntimeLimits,
 } from "./loader.mjs";
-import type { LeanWasmManifest } from "./manifest.mjs";
+import type { DispatchType, LeanWasmManifest } from "./manifest.mjs";
 import { RUNTIME_ABI_VERSION } from "./manifest.mjs";
 import { sha256HexAsync } from "./sha256.mjs";
 import { hasUnpairedUtf16Surrogate, parseStrictJson, StrictJsonError } from "./strict-json.mjs";
@@ -48,6 +48,7 @@ export interface LeanWasmSideManifest {
   readonly modules: readonly string[];
   readonly exports: typeof LEAN_WASM_SIDE_EXPORTS;
   readonly dispatchMode: "pure" | "io";
+  readonly dispatchType?: DispatchType;
 }
 
 export type SideManifestSource = LeanWasmSideManifest | Record<string, unknown> | Response | URL | string;
@@ -160,7 +161,7 @@ export function validateLeanWasmSideManifest(value: unknown, main: LeanWasmManif
   const input = exactObject(value, "side manifest", [
     "schemaVersion", "runtimeAbi", "id", "leanVersion", "leanRevision", "emscriptenVersion",
     "target", "wordBits", "profile", "file", "bytes", "sha256", "main", "features",
-    "entryModule", "modules", "exports", "dispatchMode",
+    "entryModule", "modules", "exports", "dispatchMode", "dispatchType",
   ]);
   if (input.schemaVersion !== SIDE_MANIFEST_SCHEMA_VERSION) {
     throw new ManifestError(`unsupported side-manifest schema ${String(input.schemaVersion)}`);
@@ -206,6 +207,9 @@ export function validateLeanWasmSideManifest(value: unknown, main: LeanWasmManif
   if (input.dispatchMode !== "pure" && input.dispatchMode !== "io") {
     throw new ManifestError("side manifest.dispatchMode must be pure or io");
   }
+  if (input.dispatchType !== undefined && input.dispatchType !== "text" && input.dispatchType !== "bytes") {
+    throw new ManifestError("side manifest.dispatchType must be text or bytes");
+  }
   if ((main.profile !== "dynamic" && main.profile !== "development") || main.features.threads !== true || main.useGmp !== false) {
     throw new ManifestError("side modules require a compatible dynamic runtime");
   }
@@ -237,6 +241,7 @@ export function validateLeanWasmSideManifest(value: unknown, main: LeanWasmManif
     modules: Object.freeze(modules),
     exports: LEAN_WASM_SIDE_EXPORTS,
     dispatchMode: input.dispatchMode,
+    ...(input.dispatchType === undefined ? {} : { dispatchType: input.dispatchType }),
   });
 }
 
@@ -383,7 +388,7 @@ export class LeanWasmSideModule {
     if (!(input instanceof Uint8Array)) throw new TypeError("input must be a Uint8Array");
     if (input.byteLength > this.#maxInputBytes) throw new WasmAbiError("memory", `input exceeds ${this.#maxInputBytes} bytes`);
     const request = Uint8Array.from(input);
-    decode(request, "side-module call input");
+    if (this.manifest.dispatchType !== "bytes") decode(request, "side-module call input");
     const allocationSize = Math.max(1, request.byteLength);
     const pointer = u32(this.#adapter.alloc(allocationSize), "lean_wasm_side_alloc");
     if (pointer === 0) throw new WasmAbiError("memory", `could not allocate ${allocationSize} bytes in WebAssembly memory`);
@@ -403,6 +408,7 @@ export class LeanWasmSideModule {
   }
 
   invokeText(input: string): string {
+    if (this.manifest.dispatchType === "bytes") throw new WasmAbiError("call", "invokeText requires a text dispatcher");
     if (typeof input !== "string") throw new TypeError("input must be a string");
     if (hasUnpairedUtf16Surrogate(input)) throw new WasmAbiError("call", "side-module call input contains an unpaired UTF-16 surrogate");
     return decode(this.invokeBytes(encoder.encode(input)), "side-module call result");
