@@ -1,7 +1,7 @@
 import { LeanApplicationClient } from "./application-client.mjs";
 import type { LeanApplicationClientOptions } from "./application-client.mjs";
 import type { BrowserEffectProvider } from "./effect-provider.mjs";
-import { abortReason, LeanWasmError, WorkerProtocolError } from "./errors.mjs";
+import { abortReason, LeanWasmError, WasmAbiError, WorkerProtocolError } from "./errors.mjs";
 import { loadLeanWasm, loadLeanWasmManifest } from "./loader.mjs";
 import type {
   LoadedLeanWasm,
@@ -11,6 +11,7 @@ import type {
 } from "./loader.mjs";
 import type { LeanWasmManifest, ManifestExpectations } from "./manifest.mjs";
 import { ResourceScope } from "./scope.mjs";
+import { hasUnpairedUtf16Surrogate } from "./strict-json.mjs";
 import { WorkerClient } from "./worker-client.mjs";
 import { WorkerHost } from "./worker-host.mjs";
 import { browserWorkerTransport, workerGlobalTransport } from "./worker-transport.mjs";
@@ -276,6 +277,9 @@ export class LeanApplicationWorkerConnection {
 
   invokeText(source: string): Promise<string> {
     if (typeof source !== "string") return Promise.reject(new TypeError("application worker input must be text"));
+    if (hasUnpairedUtf16Surrogate(source)) {
+      return Promise.reject(new WasmAbiError("call", "Lean call input contains an unpaired UTF-16 surrogate"));
+    }
     return this.#client.call("invoke", encoder.encode(source)).then(bytes => decoder.decode(bytes));
   }
 

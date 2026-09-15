@@ -96,6 +96,12 @@ test("application worker connection checks startup identity, invokes text, and t
   assert.equal(connection.runtimeInfo.execution, "worker");
   assert.equal(connection.runtimeInfo.memoryBytes, 65536);
   assert.equal(await connection.invokeText("resident λ"), "resident λ");
+  assert.equal(await connection.invokeText("🦀"), "🦀");
+  const sent = worker.sent.length;
+  for (const input of ["\ud800", "\udfff", "a\ud800b"]) {
+    await assert.rejects(connection.invokeText(input), {name: "WasmAbiError"});
+  }
+  assert.equal(worker.sent.length, sent, "malformed text must fail before crossing the worker boundary");
   const first = connection.dispose();
   assert.equal(connection.dispose(), first);
   await first;
