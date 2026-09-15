@@ -23,4 +23,5 @@ exports_files([
     "patches/0007-emscripten-async-timers.patch",
     "patches/0008-byte-array-copy-bool-abi.patch",
     "patches/0009-emscripten-native-io-errors.patch",
+    "patches/0010-http-duplex.patch",
 ])

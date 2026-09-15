@@ -1,0 +1,204 @@
+--- a/src/Std/Http/Protocol/H1.lean
++++ b/src/Std/Http/Protocol/H1.lean
+@@ -403,14 +403,14 @@
+ @[inline]
+ private def drainBodyInternally (machine : Machine dir) : Bool :=
+   match dir with
+-  | .receiving => machine.writer.sentMessage
++  | .receiving => machine.writer.sentMessage && machine.writer.noMoreUserData
+   | .sending => machine.reader.messageHead.status.isInformational
+ 
+ /--
+ Builds the externally exposed `PulledChunk` value from parsed body bytes.
+ 
+ When body consumption is currently internal-only (e.g. request body being
+-drained after a response was already sent), returns `none`.
++drained after the response producer finished), returns `none`.
+ -/
+ @[inline]
+ private def mkPulledChunk? (machine : Machine dir)
+--- a/src/Std/Http/Server/Connection.lean
++++ b/src/Std/Http/Server/Connection.lean
+@@ -445,9 +445,11 @@
+     else pure none
+ 
+   -- Include the socket only when there is more to do than waiting for the handler alone.
+-  let pollSocket :=
+-    state.requiresData ∨ !state.handlerDispatched ∨ state.respStream.isSome ∨
+-    state.machine.writer.sentMessage ∨ (state.machine.canPullBody ∧ requestBodyInterested)
++  let waitingForBodyConsumer := state.machine.canPullBody &&
++    (!requestBodyInterested || state.machine.canPullBodyNow)
++  let pollSocket := !waitingForBodyConsumer &&
++    (state.requiresData ∨ !state.handlerDispatched ∨ state.respStream.isSome ∨
++      state.machine.writer.sentMessage ∨ (state.machine.canPullBody ∧ requestBodyInterested))
+ 
+   return {
+     socket := if pollSocket then some socket else none
+--- /dev/null
++++ b/tests/elab/async_http_h1_duplex.lean
+@@ -0,0 +1,52 @@
++import Std.Http.Protocol.H1
++
++open Std Http Protocol.H1
++
++private def require (value : Bool) (message : String) : IO Unit :=
++  unless value do throw (IO.userError message)
++
++private def start (framing payload : String) (method := "POST") : Machine .receiving :=
++  ({ config := {} } : Machine .receiving).feed
++    (method ++ " / HTTP/1.1\r\nHost: localhost\r\n" ++ framing ++ "\r\n\r\n" ++ payload).toUTF8 |>.step |>.1
++
++private def verifyDuplex (framing first second : String) : IO Unit := do
++  let (machine, firstChunk) := (start framing first).pullBody
++  require (firstChunk.map (·.chunk.data) == some "first".toUTF8) "First request chunk is missing"
++  let (machine, output) := (machine.send ({} : Response.Head) |>.sendData #[Chunk.ofByteArray "first".toUTF8]).step
++  require (String.fromUTF8! output.output.toByteArray |>.contains "first") "Response must begin before upload completes"
++  require machine.canPullBody "Response headers must not relinquish ownership of the request body"
++  let machine := (machine.feed second.toUTF8).step.1
++  let (machine, secondChunk) := machine.pullBody
++  require (secondChunk.map (·.chunk.data) == some "second".toUTF8) "Response headers discarded the second request chunk"
++  let (machine, _) := machine.pullBody
++  let (machine, _) := machine.step
++  let (machine, _) := (machine.sendData #[Chunk.ofByteArray "second".toUTF8] |>.userClosedBody).step
++  let (_, step) := (machine.feed "GET /next HTTP/1.1\r\nHost: localhost\r\n\r\n".toUTF8).step
++  require (step.events.any fun event => match event with | .endHeaders _ => true | _ => false)
++    "Connection must parse the next request after duplex completion"
++
++private def verifyIgnored (status : Status) (method := "POST") : IO Unit := do
++  let machine := start "Content-Length: 11" "first" method
++  let machine := machine.send { status } |>.userClosedBody
++  let machine := (machine.feed "second".toUTF8).step.1
++  let machine := machine.step.1
++  let (_, step) := (machine.feed "GET /next HTTP/1.1\r\nHost: localhost\r\n\r\n".toUTF8).step
++  require (step.events.any fun event => match event with | .endHeaders _ => true | _ => false)
++    "Completed or omitted response must drain unread request data before reuse"
++
++private def verifyLimit : IO Unit := do
++  let machine := start "Transfer-Encoding: chunked" "5\r\nfirst\r\n"
++  let machine := { machine with config := { machine.config with maxBodySize := 18 } }
++  let machine := machine.pullBody.1.send ({} : Response.Head) |>.sendData #[Chunk.ofByteArray "first".toUTF8]
++  let machine := (machine.feed "10\r\n0123456789abcdef\r\n0\r\n\r\n".toUTF8).step.1
++  let machine := machine.pullBody.1
++  require machine.failed "Duplex request must retain the body-size limit"
++
++#eval do
++  verifyDuplex "Content-Length: 11" "first" "second"
++  verifyDuplex "Transfer-Encoding: chunked" "5\r\nfirst\r\n" "6\r\nsecond\r\n0\r\n\r\n"
++  verifyIgnored .ok
++  verifyIgnored .noContent
++  verifyIgnored .ok "HEAD"
++  verifyIgnored .badRequest
++  verifyLimit
+--- /dev/null
++++ b/tests/elab/async_http_duplex_backpressure.lean
+@@ -0,0 +1,110 @@
++import Std.Http.Server.Connection
++
++open Std Async Http Http.Internal
++
++private def check (value : Bool) (message : String) : Async Unit :=
++  unless value do throw (IO.userError message)
++
++private def mapSelector (source : Selector α) (transform : α → Async β) : Selector β where
++  tryFn := do
++    match ← source.tryFn with
++    | none => return none
++    | some value => return some (← transform value)
++  registerFn waiter := do
++    let promise ← IO.Promise.new
++    source.registerFn (waiter.withPromise promise)
++    discard <| IO.bindTask (t := promise.result?) fun result => do
++      let action : Async Unit := do
++        match result with
++        | none => pure ()
++        | some (.error error) => waiter.promise.resolve (.error error)
++        | some (.ok value) =>
++          try waiter.promise.resolve (.ok (← transform value))
++          catch error => waiter.promise.resolve (.error error)
++      action.toBaseIO
++  unregisterFn := source.unregisterFn
++
++private structure CountedTransport where
++  socket : Mock.Server
++  reads : IO.Ref Nat
++
++private instance : Transport CountedTransport where
++  recv self size := do
++    let value ← Transport.recv self.socket size
++    self.reads.modify (· + 1)
++    pure value
++  recvSelector self size := mapSelector (Transport.recvSelector self.socket size) fun value => do
++    self.reads.modify (· + 1)
++    pure value
++  sendAll self data := Transport.sendAll self.socket data
++  close self := Transport.close self.socket
++
++private def readThrough (client : Mock.Client) (needle : String) : Async String := do
++  let mut result := ""
++  while !result.contains needle do
++    let some chunk ← client.recv? | throw (IO.userError ("Connection ended before " ++ needle ++ ": " ++ result))
++    result := result ++ String.fromUTF8! chunk
++  return result
++
++private def testEcho : Async Unit := do
++  let (client, server) ← Mock.new
++  let handler := Http.Server.Handler.ofFn fun request => do
++    let output ← Body.mkStream
++    Async.background do
++      try
++        let mut done := false
++        while !done do
++          match ← request.body.recv with
++          | none => done := true
++          | some chunk => output.send chunk
++      finally output.close
++    return Response.ok |>.body output
++  let serving ← (Http.Server.serveConnection server handler { generateDate := false }).run.asTask
++  try
++    client.send "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 11\r\nConnection: close\r\n\r\nfirst".toUTF8
++    let first ← readThrough client "first"
++    client.send "second".toUTF8
++    let second ← readThrough client "second"
++    check (first.contains "first" && second.contains "second") "Duplex echo must preserve every request byte"
++    await serving
++  finally client.close
++
++private def testBackpressure : Async Unit := do
++  let (client, server) ← Mock.new
++  let reads ← IO.mkRef 0
++  let release : Std.Channel Unit ← Std.Channel.new
++  let handler := Http.Server.Handler.ofFn fun request => do
++    let output ← Body.mkStream
++    Async.background do
++      try
++        output.send (Chunk.ofByteArray "ready".toUTF8)
++        await (← release.recv)
++        let mut done := false
++        while !done do
++          match ← request.body.recv with
++          | none => done := true
++          | some chunk => output.send chunk
++      finally output.close
++    return Response.ok |>.body output
++  let serving ← (Http.Server.serveConnection { socket := server, reads : CountedTransport }
++    handler { generateDate := false }).run.asTask
++  try
++    client.send "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n".toUTF8
++    let _ ← readThrough client "ready"
++    for _ in [0:32] do client.send (String.ofList (List.replicate 128 'x')).toUTF8
++    sleep 30
++    let whilePaused ← reads.get
++    await (← release.send ())
++    let mut result := ""
++    let mut done := false
++    while !done do
++      match ← client.recv? with
++      | none => done := true
++      | some chunk => result := result ++ String.fromUTF8! chunk
++    await serving
++    check (whilePaused == 1) ("Socket reads continued while the application paused its request body: " ++ toString whilePaused)
++    check (result.toList.count 'x' == 4096) "Backpressure lost request data"
++  finally client.close
++
++#eval testEcho.block
++#eval testBackpressure.block

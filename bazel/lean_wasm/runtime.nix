@@ -53,6 +53,8 @@ let
     patch -d source -p1 < ${./patches/0004-emscripten-temp-path-stub-abi.patch}
     patch -d source -p1 < ${./patches/0005-wasm-erased-argument-abi.patch}
 
+    patch -d source -p1 < ${./patches/0010-http-duplex.patch}
+
     ${pkgs.lib.optionalString patchedRuntime ''
       patch -d source -p1 < ${./patches/0006-32bit-boxed-values.patch}
       patch -d source -p1 < ${./patches/0007-emscripten-async-timers.patch}

@@ -6,12 +6,7 @@ module(
 )
 
 bazel_dep(name = "rules_lean", version = "0.1.0")
-archive_override(
-    module_name = "rules_lean",
-    integrity = "sha256-uOKwWzQTFRRrLlL70Vl/LYGln6g+Kx7in5bGr01GkV8=",
-    strip_prefix = "rules_lean-945812c9b672f4eda9ac9ea87c2129d7a6842ce6",
-    urls = ["https://github.com/pb64-lean/rules_lean/archive/945812c9b672f4eda9ac9ea87c2129d7a6842ce6.tar.gz"],
-)
+local_path_override(module_name = "rules_lean", path = "../rules_lean")
 
 bazel_dep(name = "rules_cc", version = "0.2.17")
 bazel_dep(name = "aspect_rules_js", version = "3.4.1")
@@ -24,7 +19,7 @@ lean.nix_toolchain(
     name = "lean4",
     attr = "lean4_upstream_std",
     nix_file = "@rules_lean//:nixpkgs.nix",
-    nix_file_deps = ["@rules_lean//:nixpkgs.json"],
+    nix_file_deps = ["@rules_lean//:nixpkgs.json", "@rules_lean//:patches/0001-http-duplex.patch"],
 )
 use_repo(lean, "lean4_toolchain")
 register_toolchains("@lean4_toolchain//:all", dev_dependency = True)
@@ -48,6 +43,7 @@ wasm_runtime.runtime(
         "//bazel/lean_wasm:patches/0007-emscripten-async-timers.patch",
         "//bazel/lean_wasm:patches/0008-byte-array-copy-bool-abi.patch",
         "//bazel/lean_wasm:patches/0009-emscripten-native-io-errors.patch",
+        "//bazel/lean_wasm:patches/0010-http-duplex.patch",
     ],
 )
 use_repo(wasm_runtime, "lean_wasm_runtime")
@@ -67,6 +63,7 @@ wasm_runtime.runtime(
         "//bazel/lean_wasm:patches/0007-emscripten-async-timers.patch",
         "//bazel/lean_wasm:patches/0008-byte-array-copy-bool-abi.patch",
         "//bazel/lean_wasm:patches/0009-emscripten-native-io-errors.patch",
+        "//bazel/lean_wasm:patches/0010-http-duplex.patch",
     ],
     profile = "threaded",
 )
@@ -87,6 +84,7 @@ wasm_runtime.runtime(
         "//bazel/lean_wasm:patches/0007-emscripten-async-timers.patch",
         "//bazel/lean_wasm:patches/0008-byte-array-copy-bool-abi.patch",
         "//bazel/lean_wasm:patches/0009-emscripten-native-io-errors.patch",
+        "//bazel/lean_wasm:patches/0010-http-duplex.patch",
     ],
     profile = "compiler",
 )
@@ -97,7 +95,10 @@ wasm_runtime.module_data(
     name = "lean_wasm_modules",
     host_lean = "@lean4_toolchain//:bin/lean",
     nix_file = "//bazel/lean_wasm:native32.nix",
-    nix_file_deps = ["//bazel/lean_wasm:patches/0006-32bit-boxed-values.patch"],
+    nix_file_deps = [
+        "//bazel/lean_wasm:patches/0006-32bit-boxed-values.patch",
+        "//bazel/lean_wasm:patches/0010-http-duplex.patch",
+    ],
 )
 use_repo(wasm_runtime, "lean_wasm_modules")
 

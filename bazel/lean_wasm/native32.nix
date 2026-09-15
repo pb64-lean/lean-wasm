@@ -22,6 +22,7 @@ target.lean4.overrideAttrs (old: {
   nativeBuildInputs = [ target.cmake target.pkg-config ];
   patches = [];
   postPatch = ''
+    patch -p1 < ${./patches/0010-http-duplex.patch}
     patch -p1 < ${boxedValuesPatch}
     patch -d stage0 -p1 < ${boxedValuesPatch}
     for cmake in src/CMakeLists.txt stage0/src/CMakeLists.txt; do
