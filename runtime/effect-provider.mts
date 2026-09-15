@@ -227,7 +227,7 @@ export class BrowserEffectProvider implements ScopedResource {
     return this.#handles.retain(resourceScope, "worker", worker, cleanup);
   }
 
-  /** Cooperatively abort one pending request. */
+  /** Abort a pending request and suppress any later completion. */
   cancel(requestId: string, reason: unknown = abortError("host request was cancelled")): boolean {
     parseUInt64(requestId, "requestId");
     const pending = this.#pending.get(requestId);
@@ -268,14 +268,22 @@ export class BrowserEffectProvider implements ScopedResource {
     scope.signal.addEventListener("abort", scopeAborted, { once: true });
     const removeScopeAbort = () => scope.signal.removeEventListener("abort", scopeAborted);
     this.#pending.set(request.requestId, { controller, scope, removeScopeAbort });
+    let rejectAborted!: (reason: unknown) => void;
+    const aborted = new Promise<never>((_resolve, reject) => { rejectAborted = reject; });
+    const onAbort = () => rejectAborted(abortReason(controller.signal));
+    controller.signal.addEventListener("abort", onAbort, { once: true });
     try {
-      const result = await this.#dispatch(request.operation, { signal: controller.signal, scope });
+      const result = await Promise.race([
+        this.#dispatch(request.operation, { signal: controller.signal, scope }),
+        aborted,
+      ]);
       if (controller.signal.aborted) throw controller.signal.reason;
       try { return decodeHostCompletion(success(request.requestId, result), this.#limits); }
       catch (error) { return failure(request.requestId, "hostException", this.#message(error)); }
     } catch (error) {
       return this.#failureFor(request.requestId, error, controller, scope);
     } finally {
+      controller.signal.removeEventListener("abort", onAbort);
       removeScopeAbort();
       this.#pending.delete(request.requestId);
     }

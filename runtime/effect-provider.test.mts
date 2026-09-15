@@ -81,6 +81,38 @@ test("host extension cancellation reaches its abort signal", async () => {
   await provider.dispose();
 });
 
+test("uncooperative extensions settle when their request or owner is cancelled", { timeout: 1000 }, async () => {
+  for (const action of ["cancel", "scope", "provider"] as const) {
+    let started!: () => void;
+    const ready = new Promise<void>(resolve => { started = resolve; });
+    let finish!: (value: string) => void;
+    let observedSignal: AbortSignal | undefined;
+    const wait: HostExtension = (_payload, { signal }) => {
+      observedSignal = signal;
+      started();
+      return new Promise<string>(resolve => { finish = resolve; });
+    };
+    const provider = new BrowserEffectProvider({}, {
+      allowedCapabilities: ["extension:example.wait"], extensions: new Map([["example.wait", wait]]),
+    });
+    const scope = provider.openScope();
+    const pending = provider.handle(request(scope, "1", { kind: "extension", name: "example.wait", payload: "" }));
+    await ready;
+    assert.equal(provider.pending, 1);
+    if (action === "cancel") assert.equal(provider.cancel("1"), true);
+    else if (action === "scope") await provider.closeScope(scope);
+    else await provider.dispose();
+    const completion = await pending;
+    assert.equal(observedSignal?.aborted, true);
+    assert.equal(completion.kind, "failure");
+    if (completion.kind === "failure") assert.equal(completion.error.code, action === "cancel" ? "cancelled" : "disposed");
+    assert.equal(provider.pending, 0);
+    finish("late value");
+    assert.equal(await pending, completion);
+    await provider.dispose();
+  }
+});
+
 test("Lean can release a queried DOM handle without deleting the element", async () => {
   let removed = false;
   const element = { remove() { removed = true; } };
