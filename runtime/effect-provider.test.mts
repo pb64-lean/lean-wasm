@@ -3,7 +3,8 @@ import test from "node:test";
 import { createFetchCapability } from "./capabilities.mjs";
 import type { BrowserCapabilities, TimerCapability } from "./capabilities.mjs";
 import { createDomCapability } from "./dom.mjs";
-import { BrowserEffectProvider } from "./effect-provider.mjs";
+import { BrowserEffectProvider, combineBrowserHostModules } from "./effect-provider.mjs";
+import type { HostExtension } from "./effect-provider.mjs";
 import { CapabilityError } from "./errors.mjs";
 import { decodeBase64Url, decodeHostCompletion, encodeBase64Url } from "./host-protocol.mjs";
 import type { HostFetchPolicyWire, HostOperationWire, HostRequestWire } from "./host-protocol.mjs";
@@ -15,6 +16,74 @@ function request(scope: HostRequestWire["scope"], requestId: string, operation: 
 function fetchPolicy(changes: Partial<HostFetchPolicyWire> = {}): HostFetchPolicyWire {
   return { timeoutMs: "1000", cancellation: "abort", retry: "never", attempts: 1, ...changes };
 }
+
+test("named host extensions preserve codecs, enforce declarations, and own scoped resources", async () => {
+  let cleaned = false;
+  const echo: HostExtension = (payload, context) => {
+    context.handles.retain(context.scope, "host-object", {}, () => { cleaned = true; });
+    return payload;
+  };
+  const services = combineBrowserHostModules([{ extensions: new Map([["example.echo", echo]]) }]);
+  const provider = new BrowserEffectProvider(services.capabilities, {
+    allowedCapabilities: ["extension:example.echo"], extensions: services.extensions,
+  });
+  const scope = provider.openScope();
+  const payload = '{"integer":1208925819614629174718521,"text":"λ🙂"}';
+  const completion = await provider.handle(request(scope, "1", { kind: "extension", name: "example.echo", payload }));
+  assert.deepEqual(completion, { version: 1, requestId: "1", kind: "success", value: { kind: "text", value: payload } });
+  await provider.closeScope(scope);
+  assert.equal(cleaned, true);
+  await provider.dispose();
+  const denied = new BrowserEffectProvider({}, { allowedCapabilities: [], extensions: services.extensions });
+  const result = await denied.handle(request(denied.openScope(), "2", { kind: "extension", name: "example.echo", payload }));
+  assert.equal(result.kind, "failure");
+  if (result.kind === "failure") assert.equal(result.error.code, "unavailable");
+  await denied.dispose();
+  assert.throws(() => combineBrowserHostModules([
+    { extensions: services.extensions }, { extensions: services.extensions },
+  ]), /duplicate host extension/);
+});
+
+test("host extension cancellation reaches its abort signal", async () => {
+  let started!: () => void;
+  const ready = new Promise<void>(resolve => { started = resolve; });
+  let aborted = false;
+  const wait: HostExtension = (_payload, { signal }) => new Promise((_resolve, reject) => {
+    signal?.addEventListener("abort", () => { aborted = true; reject(signal.reason); }, { once: true });
+    started();
+  });
+  const provider = new BrowserEffectProvider({}, {
+    allowedCapabilities: ["extension:example.wait"], extensions: new Map([["example.wait", wait]]),
+  });
+  const pending = provider.handle(request(provider.openScope(), "1", { kind: "extension", name: "example.wait", payload: "" }));
+  await ready;
+  provider.cancel("1");
+  const result = await pending;
+  assert.equal(aborted, true);
+  assert.equal(result.kind, "failure");
+  if (result.kind === "failure") assert.equal(result.error.code, "cancelled");
+  await provider.dispose();
+});
+
+test("Lean can release a queried DOM handle without deleting the element", async () => {
+  let removed = false;
+  const element = { remove() { removed = true; } };
+  const dom = createDomCapability({ querySelector: () => element } as unknown as Document);
+  const provider = new BrowserEffectProvider({ dom }, { allowedCapabilities: ["dom"] });
+  const scope = provider.openScope();
+  for (let index = 0; index < 1000; index++) {
+    const result = await provider.handle(request(scope, String(index * 2 + 1), { kind: "domQuery", selector: "#item" }));
+    assert.equal(result.kind, "success");
+    if (result.kind !== "success" || result.value.kind !== "handle") throw new Error("missing DOM handle");
+    const released = await provider.handle(request(scope, String(index * 2 + 2), {
+      kind: "domCall", target: result.value.value, operation: "release", payload: null,
+    }));
+    assert.equal(released.kind, "success");
+    assert.equal(dom.handles.size, 0);
+  }
+  assert.equal(removed, false);
+  await provider.dispose();
+});
 
 test("the effect provider executes a binary fetch and returns a typed completion", async () => {
   let receivedBody: Uint8Array | undefined;

@@ -14,7 +14,8 @@ export type BrowserCapabilityName =
   | "random"
   | "worker"
   | "virtual-filesystem"
-  | "dom";
+  | "dom"
+  | `extension:${string}`;
 
 export interface LeanWasmManifest {
   readonly schemaVersion: typeof MANIFEST_SCHEMA_VERSION;
@@ -68,6 +69,15 @@ const capabilities = new Set<BrowserCapabilityName>([
   "dom",
 ]);
 const profiles = new Set<DeploymentProfile>(["application", "dynamic", "development"]);
+
+export function isHostExtensionName(value: string): boolean {
+  return /^[A-Za-z][A-Za-z0-9_.-]{0,127}$/.test(value);
+}
+
+export function isBrowserCapabilityName(value: string): value is BrowserCapabilityName {
+  return capabilities.has(value as BrowserCapabilityName) ||
+    (value.startsWith("extension:") && isHostExtensionName(value.slice(10)));
+}
 
 function object(value: unknown, label: string): Record<string, unknown> {
   if (value === null || typeof value !== "object" || Array.isArray(value)) throw new ManifestError(`${label} must be an object`);
@@ -147,7 +157,7 @@ export function validateManifest(value: unknown, expected: ManifestExpectations 
   const declaredCapabilities = stringArray(input.capabilities, "manifest.capabilities") as BrowserCapabilityName[];
   if (new Set(declaredCapabilities).size !== declaredCapabilities.length) throw new ManifestError("manifest.capabilities contains duplicates");
   for (const capability of declaredCapabilities) {
-    if (!capabilities.has(capability)) throw new ManifestError(`unsupported browser capability ${capability}`);
+    if (!isBrowserCapabilityName(capability)) throw new ManifestError(`unsupported browser capability ${capability}`);
   }
   let sha256: Readonly<{ glue: string; wasm: string }> | undefined;
   if (input.sha256 !== undefined) {

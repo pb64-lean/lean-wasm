@@ -1,4 +1,5 @@
 import type { BrowserCapabilities, CapabilityContext, ConsoleLevel, FetchReply, FetchRequest, WorkerCapability } from "./capabilities.mjs";
+import { createBrowserCapabilities } from "./capabilities.mjs";
 import type { DomCapability } from "./dom.mjs";
 import { abortReason, CapabilityError, HandleError, HostProtocolError } from "./errors.mjs";
 import { OpaqueHandleTable } from "./handles.mjs";
@@ -26,6 +27,7 @@ import type {
   HostValueWire,
 } from "./host-protocol.mjs";
 import type { BrowserCapabilityName } from "./manifest.mjs";
+import { isBrowserCapabilityName, isHostExtensionName } from "./manifest.mjs";
 import { ResourceScope } from "./scope.mjs";
 import type { ScopedResource } from "./scope.mjs";
 
@@ -34,8 +36,44 @@ export interface BrowserEffectProviderOptions extends HostProtocolLimits {
   readonly parentScope?: ResourceScope;
   /** A caller-owned table shared with worker handles or a custom DOM capability. */
   readonly handles?: OpaqueHandleTable;
+  readonly extensions?: ReadonlyMap<string, HostExtension>;
   readonly setTimeout?: (callback: () => void, milliseconds: number) => ReturnType<typeof globalThis.setTimeout>;
   readonly clearTimeout?: (timer: ReturnType<typeof globalThis.setTimeout>) => void;
+}
+
+export interface HostExtensionContext extends CapabilityContext {
+  readonly scope: ResourceScope;
+  readonly handles: OpaqueHandleTable;
+}
+
+/** Payload and result codecs belong to the extension; transport preserves their exact text. */
+export type HostExtension = (payload: string, context: HostExtensionContext) => string | Promise<string>;
+
+export interface BrowserHostModule {
+  readonly capabilities?: BrowserCapabilities;
+  readonly extensions?: ReadonlyMap<string, HostExtension>;
+}
+
+export function combineBrowserHostModules(modules: readonly BrowserHostModule[]): {
+  capabilities: BrowserCapabilities;
+  extensions: ReadonlyMap<string, HostExtension>;
+} {
+  const supplied = new Set<string>();
+  const capabilities = { ...createBrowserCapabilities() };
+  const extensions = new Map<string, HostExtension>();
+  for (const module of modules) {
+    for (const [name, capability] of Object.entries(module.capabilities ?? {})) {
+      if (supplied.has(name)) throw new TypeError(`duplicate browser capability ${name}`);
+      supplied.add(name);
+      Object.assign(capabilities, { [name]: capability });
+    }
+    for (const [name, extension] of module.extensions ?? []) {
+      if (extensions.has(name)) throw new TypeError(`duplicate host extension ${name}`);
+      if (!isHostExtensionName(name) || typeof extension !== "function") throw new TypeError(`invalid host extension ${name}`);
+      extensions.set(name, extension);
+    }
+  }
+  return { capabilities, extensions };
 }
 
 interface PendingEffect {
@@ -44,9 +82,6 @@ interface PendingEffect {
   readonly removeScopeAbort: () => void;
 }
 
-const allCapabilities = new Set<BrowserCapabilityName>([
-  "console", "monotonic-clock", "timer", "fetch", "storage", "random", "worker", "virtual-filesystem", "dom",
-]);
 const u64Maximum = (1n << 64n) - 1n;
 
 function success(requestId: string, value: HostValueWire): HostCompletionWire {
@@ -79,6 +114,7 @@ export class BrowserEffectProvider implements ScopedResource {
   readonly #root: ResourceScope;
   readonly #scopeHandles: OpaqueHandleTable;
   readonly #handles: OpaqueHandleTable;
+  readonly #extensions: ReadonlyMap<string, HostExtension>;
   readonly #setTimeout: (callback: () => void, milliseconds: number) => ReturnType<typeof globalThis.setTimeout>;
   readonly #clearTimeout: (timer: ReturnType<typeof globalThis.setTimeout>) => void;
   readonly #pending = new Map<string, PendingEffect>();
@@ -90,11 +126,15 @@ export class BrowserEffectProvider implements ScopedResource {
     }
     const allowed = new Set<BrowserCapabilityName>();
     for (const capability of options.allowedCapabilities) {
-      if (!allCapabilities.has(capability)) throw new TypeError(`unknown allowed capability ${String(capability)}`);
+      if (!isBrowserCapabilityName(capability)) throw new TypeError(`unknown allowed capability ${String(capability)}`);
       if (allowed.has(capability)) throw new TypeError(`duplicate allowed capability ${capability}`);
       allowed.add(capability);
     }
     this.#capabilities = capabilities;
+    this.#extensions = new Map(options.extensions);
+    for (const [name, handler] of this.#extensions) {
+      if (!isHostExtensionName(name) || typeof handler !== "function") throw new TypeError(`invalid host extension ${name}`);
+    }
     this.#allowed = allowed;
     this.#limits = {
       ...(options.maxJsonChars === undefined ? {} : { maxJsonChars: options.maxJsonChars }),
@@ -219,6 +259,13 @@ export class BrowserEffectProvider implements ScopedResource {
     context: CapabilityContext & { readonly scope: ResourceScope },
   ): Promise<HostValueWire> {
     switch (operation.kind) {
+      case "extension": {
+        this.#requireAllowed(`extension:${operation.name}`);
+        const handler = this.#extensions.get(operation.name);
+        if (!handler) throw new CapabilityError(`extension:${operation.name}`, "unavailable", `host extension ${operation.name} is not installed`);
+        const value = await handler(operation.payload, { ...context, handles: this.#handles });
+        return { kind: "text", value };
+      }
       case "consoleWrite": {
         this.#requireAllowed("console");
         const level: ConsoleLevel = operation.level === "warning" ? "warn" : operation.level;
@@ -337,6 +384,9 @@ export class BrowserEffectProvider implements ScopedResource {
       }
       case "remove":
         await dom.remove(call.target);
+        return;
+      case "release":
+        await dom.release(call.target);
         return;
     }
   }

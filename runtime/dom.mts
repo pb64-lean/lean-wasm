@@ -11,6 +11,7 @@ export interface DomCapability {
   setAttribute(target: OpaqueHandle, name: string, value: string): void;
   appendChild(parent: OpaqueHandle, child: OpaqueHandle): void;
   remove(target: OpaqueHandle): Promise<void>;
+  release(target: OpaqueHandle): Promise<void>;
   addEventListener(
     target: OpaqueHandle,
     type: string,
@@ -81,6 +82,10 @@ export function createDomCapability(document: Document, handles = new OpaqueHand
     },
     async remove(target: OpaqueHandle): Promise<void> {
       wrap(() => element(target).remove());
+      await handles.release(target);
+    },
+    async release(target: OpaqueHandle): Promise<void> {
+      element(target);
       await handles.release(target);
     },
     addEventListener(

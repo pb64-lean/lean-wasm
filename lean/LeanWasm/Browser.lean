@@ -14,6 +14,7 @@ inductive Capability where
   | worker
   | virtualFileSystem
   | dom
+  | extension (name : String)
   deriving BEq, DecidableEq, Repr
 
 def Capability.wireName : Capability → String
@@ -26,6 +27,7 @@ def Capability.wireName : Capability → String
   | .worker => "worker"
   | .virtualFileSystem => "virtual-filesystem"
   | .dom => "dom"
+  | .extension name => "extension:" ++ name
 
 structure CapabilitySet where
   values : Array Capability := #[]
@@ -33,6 +35,12 @@ structure CapabilitySet where
 
 def CapabilitySet.supports (set : CapabilitySet) (capability : Capability) : Bool :=
   set.values.any (· == capability)
+
+def validExtensionName (name : String) : Bool :=
+  let alpha := fun c => ('a' ≤ c && c ≤ 'z') || ('A' ≤ c && c ≤ 'Z')
+  !name.isEmpty && name.length ≤ 128 && name.toList.head?.any alpha &&
+    name.toList.all (fun c => alpha c || ('0' ≤ c && c ≤ '9') ||
+      c == '_' || c == '.' || c == '-')
 
 /-- A generation prevents a stale JavaScript handle from naming a reused slot. -/
 structure Handle where
@@ -125,6 +133,7 @@ inductive DomOperation where
   | setAttribute (name value : String)
   | appendChild (child : Handle)
   | remove
+  | release
   deriving BEq, Repr
 
 inductive HostCall where
@@ -145,6 +154,7 @@ inductive HostCall where
   /-- Creates a detached element and returns its scope-owned `.handle`. -/
   | domCreate (tagName : String)
   | domCall (target : Handle) (operation : DomOperation)
+  | extension (name payload : String)
 
 def HostCall.capability : HostCall → Capability
   | .consoleWrite _ _ => .console
@@ -156,6 +166,7 @@ def HostCall.capability : HostCall → Capability
   | .workerCall _ _ => .worker
   | .readFile _ | .writeFile _ _ | .removeFile _ => .virtualFileSystem
   | .domQuery _ | .domCreate _ | .domCall _ _ => .dom
+  | .extension name _ => .extension name
 
 structure HostRequest where
   requestId : UInt64
@@ -330,6 +341,7 @@ private def domOperationJson : DomOperation → String × String
   | .appendChild child =>
     ("appendChild", "{\"child\":" ++ handleJson child ++ "}")
   | .remove => ("remove", "null")
+  | .release => ("release", "null")
 
 private def operationJson : HostCall → String
   | .consoleWrite level message =>
@@ -378,9 +390,14 @@ private def operationJson : HostCall → String
     "{\"kind\":\"domCall\",\"target\":" ++ handleJson target ++
       ",\"operation\":" ++ LeanWasm.Wire.jsonString operation ++
       ",\"payload\":" ++ payload ++ "}"
+  | .extension name payload =>
+    "{\"kind\":\"extension\",\"name\":" ++ LeanWasm.Wire.jsonString name ++
+      ",\"payload\":" ++ LeanWasm.Wire.jsonString payload ++ "}"
 
 def HostRequest.encode (request : HostRequest) : Except String String := do
   match request.call with
+  | .extension name _ =>
+    unless validExtensionName name do throw "Invalid host extension name"
   | .fetch fetchRequest =>
     match fetchRequest.request.line.version with
     | .v11 => pure ()

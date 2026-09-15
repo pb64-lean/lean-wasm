@@ -1,6 +1,7 @@
 import { HostProtocolError } from "./errors.mjs";
 import type { OpaqueHandle } from "./handles.mjs";
 import { parseStrictJson, StrictJsonError } from "./strict-json.mjs";
+import { isHostExtensionName } from "./manifest.mjs";
 
 export const HOST_PROTOCOL_VERSION = 1 as const;
 export const DEFAULT_HOST_JSON_LIMIT = 16 * 1024 * 1024;
@@ -35,7 +36,7 @@ export type HostDomCallWire =
   | { readonly kind: "domCall"; readonly target: OpaqueHandle; readonly operation: "setText"; readonly payload: { readonly value: string } }
   | { readonly kind: "domCall"; readonly target: OpaqueHandle; readonly operation: "setAttribute"; readonly payload: { readonly name: string; readonly value: string } }
   | { readonly kind: "domCall"; readonly target: OpaqueHandle; readonly operation: "appendChild"; readonly payload: { readonly child: OpaqueHandle } }
-  | { readonly kind: "domCall"; readonly target: OpaqueHandle; readonly operation: "remove"; readonly payload: null };
+  | { readonly kind: "domCall"; readonly target: OpaqueHandle; readonly operation: "remove" | "release"; readonly payload: null };
 
 export type HostOperationWire =
   | { readonly kind: "consoleWrite"; readonly level: ConsoleLevelWire; readonly message: string }
@@ -52,6 +53,7 @@ export type HostOperationWire =
   | { readonly kind: "removeFile"; readonly path: string }
   | { readonly kind: "domQuery"; readonly selector: string }
   | { readonly kind: "domCreate"; readonly tagName: string }
+  | { readonly kind: "extension"; readonly name: string; readonly payload: string }
   | HostDomCallWire;
 
 export interface HostRequestWire {
@@ -283,6 +285,12 @@ function decodeOperation(value: unknown, options: RequiredLimits): HostOperation
   if (value === null || typeof value !== "object" || Array.isArray(value)) throw new HostProtocolError("host request operation must be an object");
   const kind = (value as Record<string, unknown>).kind;
   switch (kind) {
+    case "extension": {
+      const input = record(value, "host request operation", ["kind", "name", "payload"]);
+      const name = text(input.name, "host extension name", 128, false);
+      if (!isHostExtensionName(name)) throw new HostProtocolError("invalid host extension name");
+      return Object.freeze({ kind, name, payload: text(input.payload, "host extension payload", options.maxTextScalars) });
+    }
     case "consoleWrite": {
       const input = record(value, "host request operation", ["kind", "level", "message"]);
       return Object.freeze({ kind, level: choice(input.level, "host request operation.level", consoleLevels), message: text(input.message, "host request operation.message", options.maxTextScalars) });
@@ -353,7 +361,8 @@ function decodeOperation(value: unknown, options: RequiredLimits): HostOperation
           return Object.freeze({ kind, target, operation: input.operation, payload: Object.freeze({ child: handle(payload.child, "host request operation.payload.child") }) });
         }
         case "remove":
-          if (input.payload !== null) throw new HostProtocolError("host request operation.payload must be null for remove");
+        case "release":
+          if (input.payload !== null) throw new HostProtocolError("host request operation.payload must be null for remove or release");
           return Object.freeze({ kind, target, operation: input.operation, payload: null });
         default: throw new HostProtocolError(`unsupported DOM operation ${String(input.operation)}`);
       }
