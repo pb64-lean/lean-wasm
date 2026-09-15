@@ -80,6 +80,8 @@ export type HostOperationWire =
   | { readonly kind: "readFile"; readonly path: string }
   | { readonly kind: "writeFile"; readonly path: string; readonly contents: string }
   | { readonly kind: "removeFile"; readonly path: string }
+  | { readonly kind: "fileRead"; readonly file: OpaqueHandle; readonly offset: string; readonly maximumBytes: string }
+  | { readonly kind: "fileRelease"; readonly file: OpaqueHandle }
   | { readonly kind: "domQuery"; readonly selector: string }
   | { readonly kind: "domCreate"; readonly tagName: string }
   | { readonly kind: "extension"; readonly name: string; readonly payload: string }
@@ -484,6 +486,17 @@ function decodeOperation(value: unknown, options: RequiredLimits): HostOperation
       return Object.freeze({ kind, worker: handle(input.worker, "host request operation.worker"), payload });
     }
     case "readFile": { const input = record(value, "host request operation", ["kind", "path"]); return Object.freeze({ kind, path: text(input.path, "host request operation.path", 4096, false) }); }
+    case "fileRead": {
+      const input = record(value, "host request operation", ["kind", "file", "offset", "maximumBytes"]);
+      const offset = parseUInt64(input.offset, "host request operation.offset").toString();
+      const maximumBytes = parseUInt64(input.maximumBytes, "host request operation.maximumBytes").toString();
+      if (BigInt(maximumBytes) > BigInt(options.maxBinaryBytes)) throw new HostProtocolError("File read exceeds its byte limit");
+      return Object.freeze({ kind, file: handle(input.file, "host request operation.file"), offset, maximumBytes });
+    }
+    case "fileRelease": {
+      const input = record(value, "host request operation", ["kind", "file"]);
+      return Object.freeze({ kind, file: handle(input.file, "host request operation.file") });
+    }
     case "writeFile": {
       const input = record(value, "host request operation", ["kind", "path", "contents"]);
       const contents = text(input.contents, "host request operation.contents", Math.ceil(options.maxBinaryBytes * 4 / 3));

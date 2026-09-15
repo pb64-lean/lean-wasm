@@ -8,6 +8,8 @@ import {
   LeanApplicationClient,
 } from "./application-client.mjs";
 import { BrowserEffectProvider } from "./effect-provider.mjs";
+import { OpaqueHandleTable } from "./handles.mjs";
+import type { OpaqueHandle } from "./handles.mjs";
 
 class FakeElement extends EventTarget { value = "5"; }
 class FakeRoot {
@@ -24,15 +26,16 @@ function frame(
   options: { effect?: boolean; cancel?: boolean; subscription?: boolean } = {},
 ): string {
   return JSON.stringify({
-    version: 1, kind: "frame", session, revision: String(revision), generation: String(revision),
+    version: 2, kind: "frame", session, revision: String(revision), generation: String(revision),
     view: { revision },
+    resourceScopes: [],
     effects: options.effect
-      ? [{ version: 2, requestId: "1", scope, operation: { kind: "sleep", milliseconds: "1000" } }]
+      ? [{ version: 2, requestId: "1", scope, resourceScope: null, operation: { kind: "sleep", milliseconds: "1000" } }]
       : [],
     cancellations: options.cancel ? ["1"] : [],
     subscriptions: options.subscription ? [{
       bindingId: String(revision), generation: String(revision), key: "increment",
-      selector: "#increment", eventType: "click",
+      selector: "#increment", eventType: "click", resourceScope: null,
       options: { capture: false, passive: false, once: false, preventDefault: true, stopPropagation: false },
     }] : [],
     outputs: [],
@@ -76,10 +79,10 @@ test("the application client binds events and cancels scoped effects through gen
     }
     if (command.kind === "release") {
       assert.deepEqual(command.bindingIds, ["1"]);
-      return JSON.stringify({ version: 1, kind: "released", session: "scheduler-test" });
+      return JSON.stringify({ version: 2, kind: "released", session: "scheduler-test" });
     }
     if (command.kind === "dispose") {
-      return JSON.stringify({ version: 1, kind: "disposed", session: "scheduler-test", cancellations: [] });
+      return JSON.stringify({ version: 2, kind: "disposed", session: "scheduler-test", cancellations: [] });
     }
     throw new Error(`unexpected ${String(command.kind)}`);
   }, provider, {
@@ -112,12 +115,13 @@ test("application subscriptions can target the owning document and window", asyn
   let revision = 0;
   const events: Record<string, unknown>[] = [];
   const applicationFrame = (session: string, scope: unknown): string => JSON.stringify({
-    version: 1,
+    version: 2,
     kind: "frame",
     session,
     revision: String(++revision),
     generation: String(revision),
     view: null,
+    resourceScopes: [],
     effects: [],
     cancellations: [],
     subscriptions: [APPLICATION_DOCUMENT_SELECTOR, APPLICATION_WINDOW_SELECTOR].map((selector, index) => ({
@@ -126,6 +130,7 @@ test("application subscriptions can target the owning document and window", asyn
       key: selector,
       selector,
       eventType: selector === APPLICATION_DOCUMENT_SELECTOR ? "visibilitychange" : "resize",
+      resourceScope: null,
       options: { capture: false, passive: true, once: false, preventDefault: false, stopPropagation: false },
     })),
     outputs: [],
@@ -136,10 +141,10 @@ test("application subscriptions can target the owning document and window", asyn
     if (command.kind === "initialize") scope = command.scope;
     if (command.kind === "event") events.push(command.payload as Record<string, unknown>);
     if (command.kind === "release") {
-      return JSON.stringify({ version: 1, kind: "released", session: "global-events" });
+      return JSON.stringify({ version: 2, kind: "released", session: "global-events" });
     }
     if (command.kind === "dispose") {
-      return JSON.stringify({ version: 1, kind: "disposed", session: "global-events", cancellations: [] });
+      return JSON.stringify({ version: 2, kind: "disposed", session: "global-events", cancellations: [] });
     }
     return applicationFrame("global-events", scope);
   }, provider, { root, session: "global-events" });
@@ -150,7 +155,7 @@ test("application subscriptions can target the owning document and window", asyn
   window.dispatchEvent(new Event("resize"));
   await eventually(() => events.length === 2);
   assert.deepEqual(events.map(event => event.type), ["visibilitychange", "resize"]);
-  assert.ok(events.every(event => !("target" in event)));
+  for (const event of events) assert.deepEqual(event.target, {});
   await client.dispose();
   await provider.dispose();
 });
@@ -178,10 +183,10 @@ test("captured subscription events run before their binding generation is releas
       return frame("binding-queue", scope!, ++revision, { subscription: true });
     }
     if (command.kind === "release") {
-      return JSON.stringify({ version: 1, kind: "released", session: "binding-queue" });
+      return JSON.stringify({ version: 2, kind: "released", session: "binding-queue" });
     }
     if (command.kind === "dispose") {
-      return JSON.stringify({ version: 1, kind: "disposed", session: "binding-queue", cancellations: [] });
+      return JSON.stringify({ version: 2, kind: "disposed", session: "binding-queue", cancellations: [] });
     }
     throw new Error(`unexpected ${String(command.kind)}`);
   }, provider, {
@@ -213,8 +218,8 @@ test("once subscriptions stay consumed across queued frames and restart after re
   const errors: unknown[] = [];
   const client = new LeanApplicationClient(async source => {
     const command = JSON.parse(source) as Record<string, unknown>;
-    if (command.kind === "release") return JSON.stringify({ version: 1, kind: "released", session: "once" });
-    if (command.kind === "dispose") return JSON.stringify({ version: 1, kind: "disposed", session: "once", cancellations: [] });
+    if (command.kind === "release") return JSON.stringify({ version: 2, kind: "released", session: "once" });
+    if (command.kind === "dispose") return JSON.stringify({ version: 2, kind: "disposed", session: "once", cancellations: [] });
     if (command.kind === "dispatch") await dispatchWait;
     if (command.kind === "event") events++;
     const value = JSON.parse(frame("once", { slot: 1, generation: 1 }, ++revision, { subscription: enabled }));
@@ -265,7 +270,7 @@ test("all Wasm invocations are serialized and the external command queue is boun
       if (command.kind === "initialize") scope = command.scope as typeof scope;
       if (command.kind === "dispatch" && ++dispatches === 1) await firstGate;
       if (command.kind === "dispose") {
-        return JSON.stringify({ version: 1, kind: "disposed", session: "queue-test", cancellations: [] });
+        return JSON.stringify({ version: 2, kind: "disposed", session: "queue-test", cancellations: [] });
       }
       return frame("queue-test", scope!, ++revision);
     } finally { concurrent -= 1; }
@@ -299,7 +304,7 @@ test("effect completion re-enters Lean through the same queue exactly once", asy
     }
     if (command.kind === "complete") return frame("completion-test", scope!, ++revision);
     if (command.kind === "dispose") {
-      return JSON.stringify({ version: 1, kind: "disposed", session: "completion-test", cancellations: [] });
+      return JSON.stringify({ version: 2, kind: "disposed", session: "completion-test", cancellations: [] });
     }
     throw new Error(`unexpected ${String(command.kind)}`);
   }, provider, { session: "completion-test", onFrame: value => frames.push(Number(value.revision)) });
@@ -340,7 +345,7 @@ test("a queued effect completion is discarded when an earlier frame cancels it",
       return frame("cancel-before-complete", scope!, ++revision, { cancel: true });
     }
     if (command.kind === "dispose") {
-      return JSON.stringify({ version: 1, kind: "disposed", session: "cancel-before-complete", cancellations: [] });
+      return JSON.stringify({ version: 2, kind: "disposed", session: "cancel-before-complete", cancellations: [] });
     }
     throw new Error(`unexpected ${String(command.kind)}`);
   }, provider, { session: "cancel-before-complete", onError: error => errors.push(error) });
@@ -356,6 +361,137 @@ test("a queued effect completion is discarded when an earlier frame cancels it",
   assert.deepEqual(commands, ["initialize", "dispatch"]);
   assert.equal(client.activeEffects, 0);
   assert.deepEqual(errors, []);
+  await client.dispose();
+  await provider.dispose();
+});
+
+test("completed resources follow task and component scopes, including remounts", async () => {
+  const lifecycle: string[] = [];
+  const retained: OpaqueHandle[] = [];
+  const handles = new OpaqueHandleTable();
+  const provider = new BrowserEffectProvider({}, {
+    allowedCapabilities: ["extension:resource"], handles,
+    extensions: new Map([["resource", (label, context) => {
+      retained.push(context.handles.retain(context.scope, "host-object", { label }, () => { lifecycle.push(`cleanup:${label}`); }));
+      return label;
+    }]]),
+  });
+  let owner!: { slot: number; generation: number };
+  let revision = 0;
+  let stage = "running";
+  let requestId = 0;
+  const response = (create = false) => JSON.stringify({
+    version: 2, kind: "frame", session: "resources", revision: String(++revision), generation: String(revision),
+    view: stage,
+    resourceScopes: stage === "unmounted" ? [] : stage === "running"
+      ? [{ key: "task", parent: "component" }, { key: "component", parent: null }]
+      : [{ key: "component", parent: null }],
+    effects: create ? ["task", "component"].map(resourceScope => ({
+      version: 2, requestId: String(++requestId), scope: owner, resourceScope,
+      operation: { kind: "extension", name: "resource", payload: resourceScope },
+    })) : [],
+    cancellations: [], subscriptions: [], outputs: [],
+  });
+  const errors: unknown[] = [];
+  const client = new LeanApplicationClient<string>(async source => {
+    const command = JSON.parse(source) as { kind: string; scope: typeof owner; payload: string };
+    if (command.kind === "initialize") { owner = command.scope; return response(true); }
+    if (command.kind === "dispatch") { stage = command.payload; return response(stage === "running"); }
+    if (command.kind === "complete") return response();
+    if (command.kind === "dispose") return JSON.stringify({ version: 2, kind: "disposed", session: "resources", cancellations: [] });
+    throw new Error(`unexpected ${command.kind}`);
+  }, provider, { session: "resources", onFrame: value => lifecycle.push(`frame:${value.view}`), onError: error => errors.push(error) });
+  await client.initialize(null);
+  await eventually(() => client.activeEffects === 0);
+  assert.equal(handles.size, 2);
+  await client.dispatch("finished");
+  assert.equal(handles.size, 1);
+  assert.ok(lifecycle.indexOf("cleanup:task") < lifecycle.indexOf("frame:finished"));
+  assert.equal(lifecycle.includes("cleanup:component"), false);
+  await client.dispatch("unmounted");
+  assert.equal(handles.size, 0);
+  assert.ok(lifecycle.indexOf("cleanup:component") < lifecycle.indexOf("frame:unmounted"));
+  await client.dispatch("running");
+  await eventually(() => client.activeEffects === 0);
+  assert.equal(handles.size, 2);
+  for (const handle of retained.slice(0, 2)) assert.throws(() => handles.get(handle, "host-object"));
+  await client.dispose();
+  assert.equal(handles.size, 0);
+  assert.deepEqual(errors, []);
+  await provider.dispose();
+  await handles.dispose();
+});
+
+test("removing a scope disposes in-flight resources and ignores late host completion", async () => {
+  let finish!: (value: string) => void;
+  let cleaned = 0;
+  let completionCount = 0;
+  const provider = new BrowserEffectProvider({}, {
+    allowedCapabilities: ["extension:resource"],
+    extensions: new Map([["resource", (_payload, context) => {
+      context.scope.defer(() => { cleaned++; });
+      return new Promise<string>(resolve => { finish = resolve; });
+    }]]),
+  });
+  let revision = 0;
+  let scope!: { slot: number; generation: number };
+  const client = new LeanApplicationClient(async source => {
+    const command = JSON.parse(source) as { kind: string; scope: typeof scope };
+    if (command.kind === "complete") completionCount++;
+    if (command.kind === "dispose") return JSON.stringify({ version: 2, kind: "disposed", session: "remove-scope", cancellations: [] });
+    const initial = command.kind === "initialize";
+    if (initial) scope = command.scope;
+    return JSON.stringify({
+      version: 2, kind: "frame", session: "remove-scope", revision: String(++revision), generation: String(revision), view: null,
+      resourceScopes: initial ? [{ key: "task", parent: null }] : [],
+      effects: initial ? [{ version: 2, requestId: "1", scope, resourceScope: "task", operation: { kind: "extension", name: "resource", payload: "" } }] : [],
+      cancellations: [], subscriptions: [], outputs: [],
+    });
+  }, provider, { session: "remove-scope" });
+  await client.initialize(null);
+  await client.dispatch(null);
+  assert.equal(cleaned, 1);
+  assert.equal(client.activeEffects, 0);
+  assert.equal(provider.pending, 0);
+  finish("too late");
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(completionCount, 0);
+  await client.dispose();
+  await provider.dispose();
+});
+
+test("scope cleanup failures are reported after the complete replacement frame is accepted", async () => {
+  const seen: string[] = [];
+  const provider = new BrowserEffectProvider({}, {
+    allowedCapabilities: ["extension:resource"],
+    extensions: new Map([["resource", (_payload, context) => {
+      context.scope.defer(() => { seen.push("cleanup"); throw new Error("cleanup failed"); });
+      return "opened";
+    }]]),
+  });
+  let scope!: OpaqueHandle;
+  let revision = 0;
+  let mounted = true;
+  const client = new LeanApplicationClient<boolean>(async source => {
+    const command = JSON.parse(source) as { kind: string; scope: OpaqueHandle };
+    if (command.kind === "dispose") return JSON.stringify({ version: 2, kind: "disposed", session: "cleanup-error", cancellations: [] });
+    if (command.kind === "dispatch") mounted = false;
+    const initial = command.kind === "initialize";
+    if (initial) scope = command.scope;
+    return JSON.stringify({
+      version: 2, kind: "frame", session: "cleanup-error", revision: String(++revision), generation: String(revision), view: mounted,
+      resourceScopes: mounted ? [{ key: "component", parent: null }] : [],
+      effects: initial ? [{ version: 2, requestId: "1", scope, resourceScope: "component", operation: { kind: "extension", name: "resource", payload: "" } }] : [],
+      cancellations: [], subscriptions: [], outputs: [],
+    });
+  }, provider, { session: "cleanup-error", onFrame: value => seen.push(`frame:${value.view}`), onError: error => {
+    assert.ok(error instanceof AggregateError);
+    seen.push("error");
+  } });
+  await client.initialize(null);
+  await eventually(() => client.activeEffects === 0);
+  await client.dispatch(null);
+  assert.deepEqual(seen.slice(-3), ["cleanup", "frame:false", "error"]);
   await client.dispose();
   await provider.dispose();
 });

@@ -13,6 +13,7 @@ inductive Capability where
   | random
   | worker
   | virtualFileSystem
+  | files
   | dom
   | extension (name : String)
   deriving BEq, DecidableEq, Repr
@@ -26,6 +27,7 @@ def Capability.wireName : Capability → String
   | .random => "random"
   | .worker => "worker"
   | .virtualFileSystem => "virtual-filesystem"
+  | .files => "files"
   | .dom => "dom"
   | .extension name => "extension:" ++ name
 
@@ -213,6 +215,8 @@ inductive HostCall where
   | readFile (path : String)
   | writeFile (path : String) (contents : ByteArray)
   | removeFile (path : String)
+  | fileRead (file : Handle) (offset maximumBytes : UInt64)
+  | fileRelease (file : Handle)
   /-- Returns `.handle` for a match and `.unit` when no element matches. -/
   | domQuery (selector : String)
   /-- Creates a detached element and returns its scope-owned `.handle`. -/
@@ -230,6 +234,7 @@ def HostCall.capability : HostCall → Capability
   | .randomBytes _ => .random
   | .workerCall _ _ => .worker
   | .readFile _ | .writeFile _ _ | .removeFile _ => .virtualFileSystem
+  | .fileRead .. | .fileRelease _ => .files
   | .domQuery _ | .domCreate _ | .domCall _ _ => .dom
   | .extension name _ => .extension name
 
@@ -544,6 +549,11 @@ private def operationJson : HostCall → String
       ",\"contents\":" ++ LeanWasm.Wire.jsonString (base64Url contents) ++ "}"
   | .removeFile path =>
     "{\"kind\":\"removeFile\",\"path\":" ++ LeanWasm.Wire.jsonString path ++ "}"
+  | .fileRead file offset maximumBytes =>
+    "{\"kind\":\"fileRead\",\"file\":" ++ handleJson file ++
+      ",\"offset\":\"" ++ toString offset ++ "\",\"maximumBytes\":\"" ++ toString maximumBytes ++ "\"}"
+  | .fileRelease file =>
+    "{\"kind\":\"fileRelease\",\"file\":" ++ handleJson file ++ "}"
   | .domQuery selector =>
     "{\"kind\":\"domQuery\",\"selector\":" ++ LeanWasm.Wire.jsonString selector ++ "}"
   | .domCreate tagName =>

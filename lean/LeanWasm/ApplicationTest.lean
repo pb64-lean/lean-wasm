@@ -97,11 +97,11 @@ private def subscriptionChecks : IO Unit := do
   }
   let runtime ← Application.Runtime.create onceDescription
   let initialized ← runtime.dispatch
-    "{\"version\":1,\"kind\":\"initialize\",\"session\":\"once\",\"scope\":{\"slot\":1,\"generation\":1},\"payload\":\"0\"}"
+    "{\"version\":2,\"kind\":\"initialize\",\"session\":\"once\",\"scope\":{\"slot\":1,\"generation\":1},\"payload\":\"0\"}"
   check (contains initialized "\"bindingId\":\"1\"") "Once subscription was not initialized"
-  let increment := "{\"version\":1,\"kind\":\"dispatch\",\"session\":\"once\",\"payload\":\"increment\"}"
+  let increment := "{\"version\":2,\"kind\":\"dispatch\",\"session\":\"once\",\"payload\":\"increment\"}"
   let event := fun (id generation : Nat) =>
-    "{\"version\":1,\"kind\":\"event\",\"session\":\"once\",\"bindingId\":\"" ++ toString id ++
+    "{\"version\":2,\"kind\":\"event\",\"session\":\"once\",\"bindingId\":\"" ++ toString id ++
     "\",\"generation\":\"" ++ toString generation ++ "\",\"payload\":{}}"
   let advanced ← runtime.dispatch increment
   check (contains advanced "\"bindingId\":\"2\"") "Updated decoder was not installed"
@@ -122,12 +122,49 @@ private def subscriptionChecks : IO Unit := do
   let unchanged ← runtime.dispatch increment
   check (contains unchanged "\"subscriptions\":[]") "An unrelated update rearmed a once subscription"
 
+private def resourceScopeChecks : IO Unit := do
+  let task : Application.ResourceScope := { key := "task", parent := some "component" }
+  let component : Application.ResourceScope := { key := "component" }
+  let scopedDescription := { description with
+    init := fun initial => pure {
+      model := initial
+      effects := #[{ clockEffect with resourceScope := some "task" }]
+    }
+    resourceScopes := fun model => if model == 0 then #[task, component] else #[component]
+    subscriptions := fun _ => #[]
+  }
+  let initializeCommand := "{\"version\":2,\"kind\":\"initialize\",\"session\":\"resources\",\"scope\":{\"slot\":1,\"generation\":1},\"payload\":\"0\"}"
+  let increment := "{\"version\":2,\"kind\":\"dispatch\",\"session\":\"resources\",\"payload\":\"increment\"}"
+  let runtime ← Application.Runtime.create scopedDescription
+  let initial ← runtime.dispatch initializeCommand
+  check (contains initial "\"resourceScope\":\"task\"") "Effect lost its resource owner"
+  let removed ← runtime.dispatch increment
+  check (contains removed "\"cancellations\":[\"1\"]") "Removed scope kept a pending continuation"
+  check (contains removed "\"resourceScopes\":[{\"key\":\"component\",\"parent\":null}]")
+    "Task completion removed its component scope"
+  let late ← runtime.dispatch ("{\"version\":2,\"kind\":\"complete\",\"session\":\"resources\",\"completion\":" ++
+    "{\"version\":2,\"requestId\":\"1\",\"kind\":\"success\",\"value\":{\"kind\":\"timestamp\",\"nanoseconds\":\"7\"}}}")
+  check (contains late "stale, duplicate, or unknown") "Removed task accepted a late continuation"
+  for (scopes, expected) in #[
+    (#[task, task], "duplicate resource scope"),
+    (#[task], "unknown parent"),
+    (#[task, { component with parent := some "task" }], "parent cycle"),
+    (#[component], "unknown resource scope task")
+  ] do
+    let invalid ← Application.Runtime.create { scopedDescription with resourceScopes := fun _ => scopes }
+    check (contains (← invalid.dispatch initializeCommand) expected) s!"Accepted invalid resource scopes: {expected}"
+  let changed ← Application.Runtime.create { scopedDescription with resourceScopes := fun model =>
+    if model == 0 then #[task, component] else #[{ task with parent := none }, component] }
+  let _ ← changed.dispatch initializeCommand
+  check (contains (← changed.dispatch increment) "changed parent") "A live scope changed parent"
+
 def testMain : IO Unit := do
   transitionChecks
   subscriptionChecks
+  resourceScopeChecks
   let runtime ← Application.Runtime.create description
   let initialized ← runtime.dispatch (
-    "{\"version\":1,\"kind\":\"initialize\",\"session\":\"test\"," ++
+    "{\"version\":2,\"kind\":\"initialize\",\"session\":\"test\"," ++
     "\"scope\":{\"slot\":4,\"generation\":2},\"payload\":\"3\"}")
   check (contains initialized "\"kind\":\"frame\"") "initialization did not return a frame"
   check (contains initialized "\"revision\":\"1\"") "initial revision changed"
@@ -137,8 +174,8 @@ def testMain : IO Unit := do
   check (contains initialized "\"outputs\":[\"ready\"]") "initial output was not encoded"
 
   let completion :=
-    "{\"version\":1,\"kind\":\"complete\",\"session\":\"test\",\"completion\":" ++
-    "{\"version\":1,\"requestId\":\"1\",\"kind\":\"success\"," ++
+    "{\"version\":2,\"kind\":\"complete\",\"session\":\"test\",\"completion\":" ++
+    "{\"version\":2,\"requestId\":\"1\",\"kind\":\"success\"," ++
     "\"value\":{\"kind\":\"timestamp\",\"nanoseconds\":\"7\"}}}"
   let completed ← runtime.dispatch completion
   check (contains completed "\"revision\":\"2\"") "completion did not advance the revision"
@@ -149,36 +186,36 @@ def testMain : IO Unit := do
   let duplicate ← runtime.dispatch completion
   check (contains duplicate "stale, duplicate, or unknown") "duplicate completion was accepted"
   let queued ← runtime.dispatch (
-    "{\"version\":1,\"kind\":\"event\",\"session\":\"test\"," ++
+    "{\"version\":2,\"kind\":\"event\",\"session\":\"test\"," ++
     "\"bindingId\":\"1\",\"generation\":\"1\",\"payload\":{\"type\":\"click\"}}")
   check (contains queued "\"count\":\"8\"") "queued event binding was not retained"
   let released ← runtime.dispatch
-    "{\"version\":1,\"kind\":\"release\",\"session\":\"test\",\"bindingIds\":[\"1\"]}"
+    "{\"version\":2,\"kind\":\"release\",\"session\":\"test\",\"bindingIds\":[\"1\"]}"
   check (contains released "\"kind\":\"released\"") "binding release was not acknowledged"
   let stale ← runtime.dispatch (
-    "{\"version\":1,\"kind\":\"event\",\"session\":\"test\"," ++
+    "{\"version\":2,\"kind\":\"event\",\"session\":\"test\"," ++
     "\"bindingId\":\"1\",\"generation\":\"1\",\"payload\":{\"type\":\"click\"}}")
   check (contains stale "stale or unknown") "released event binding was accepted"
 
   let clicked ← runtime.dispatch (
-    "{\"version\":1,\"kind\":\"event\",\"session\":\"test\"," ++
+    "{\"version\":2,\"kind\":\"event\",\"session\":\"test\"," ++
     "\"bindingId\":\"3\",\"generation\":\"3\",\"payload\":{\"type\":\"click\"}}")
   check (contains clicked "\"count\":\"9\"") "event decoder did not update the model"
   let scheduled ← runtime.dispatch
-    "{\"version\":1,\"kind\":\"dispatch\",\"session\":\"test\",\"payload\":\"requestClock\"}"
+    "{\"version\":2,\"kind\":\"dispatch\",\"session\":\"test\",\"payload\":\"requestClock\"}"
   check (contains scheduled "\"requestId\":\"2\"") "second effect was not scheduled"
   let cancelled ← runtime.dispatch
-    "{\"version\":1,\"kind\":\"dispatch\",\"session\":\"test\",\"payload\":\"cancelClock\"}"
+    "{\"version\":2,\"kind\":\"dispatch\",\"session\":\"test\",\"payload\":\"cancelClock\"}"
   check (contains cancelled "\"cancellations\":[\"2\"]") "effect cancellation was not emitted"
 
   let disposed ← runtime.dispatch
-    "{\"version\":1,\"kind\":\"dispose\",\"session\":\"test\"}"
+    "{\"version\":2,\"kind\":\"dispose\",\"session\":\"test\"}"
   check (contains disposed "\"kind\":\"disposed\"") "dispose did not close the session"
   let afterDispose ← runtime.dispatch
-    "{\"version\":1,\"kind\":\"dispatch\",\"session\":\"test\",\"payload\":\"increment\"}"
+    "{\"version\":2,\"kind\":\"dispatch\",\"session\":\"test\",\"payload\":\"increment\"}"
   check (contains afterDispose "not initialized") "disposed session still accepted messages"
   let reinitialized ← runtime.dispatch (
-    "{\"version\":1,\"kind\":\"initialize\",\"session\":\"test\"," ++
+    "{\"version\":2,\"kind\":\"initialize\",\"session\":\"test\"," ++
     "\"scope\":{\"slot\":5,\"generation\":3},\"payload\":\"1\"}")
   check (contains reinitialized "\"requestId\":\"3\"")
     "effect IDs were reused across application sessions"
@@ -187,7 +224,7 @@ def testMain : IO Unit := do
 
   let dispatcher ← Application.Runtime.createDispatcher description
   let erased ← dispatcher.dispatch (
-    "{\"version\":1,\"kind\":\"initialize\",\"session\":\"erased\"," ++
+    "{\"version\":2,\"kind\":\"initialize\",\"session\":\"erased\"," ++
     "\"scope\":{\"slot\":1,\"generation\":1},\"payload\":\"4\"}")
   check (contains erased "\"count\":\"4\"") "type-erased dispatcher did not retain its runtime"
 

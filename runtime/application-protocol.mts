@@ -3,7 +3,7 @@ import { decodeHostRequest, parseUInt64 } from "./host-protocol.mjs";
 import type { HostCompletionWire, HostRequestWire } from "./host-protocol.mjs";
 import { parseStrictJson } from "./strict-json.mjs";
 
-export const APPLICATION_PROTOCOL_VERSION = 1 as const;
+export const APPLICATION_PROTOCOL_VERSION = 2 as const;
 export const DEFAULT_APPLICATION_JSON_LIMIT = 16 * 1024 * 1024;
 
 export class ApplicationProtocolError extends Error {
@@ -30,7 +30,17 @@ export interface ApplicationSubscriptionWire {
   readonly key: string;
   readonly selector: string;
   readonly eventType: string;
+  readonly resourceScope: string | null;
   readonly options: ApplicationEventOptionsWire;
+}
+
+export interface ApplicationResourceScopeWire {
+  readonly key: string;
+  readonly parent: string | null;
+}
+
+export interface ApplicationEffectWire extends HostRequestWire {
+  readonly resourceScope: string | null;
 }
 
 export interface ApplicationFrame<View = unknown, Output = unknown> {
@@ -40,7 +50,8 @@ export interface ApplicationFrame<View = unknown, Output = unknown> {
   readonly revision: string;
   readonly generation: string;
   readonly view: View;
-  readonly effects: readonly HostRequestWire[];
+  readonly resourceScopes: readonly ApplicationResourceScopeWire[];
+  readonly effects: readonly ApplicationEffectWire[];
   readonly cancellations: readonly string[];
   readonly subscriptions: readonly ApplicationSubscriptionWire[];
   readonly outputs: readonly Output[];
@@ -75,6 +86,7 @@ export type ApplicationResponse<View = unknown, Output = unknown> =
 export interface ApplicationProtocolLimits {
   readonly maxJsonChars?: number;
   readonly maxSubscriptions?: number;
+  readonly maxResourceScopes?: number;
   readonly maxEffects?: number;
   readonly maxOutputs?: number;
 }
@@ -82,6 +94,7 @@ export interface ApplicationProtocolLimits {
 interface RequiredLimits {
   readonly maxJsonChars: number;
   readonly maxSubscriptions: number;
+  readonly maxResourceScopes: number;
   readonly maxEffects: number;
   readonly maxOutputs: number;
 }
@@ -98,6 +111,7 @@ function limits(options: ApplicationProtocolLimits): RequiredLimits {
   return {
     maxJsonChars: positive(options.maxJsonChars, DEFAULT_APPLICATION_JSON_LIMIT, "maxJsonChars"),
     maxSubscriptions: positive(options.maxSubscriptions, 4096, "maxSubscriptions"),
+    maxResourceScopes: positive(options.maxResourceScopes, 4096, "maxResourceScopes"),
     maxEffects: positive(options.maxEffects, 1024, "maxEffects"),
     maxOutputs: positive(options.maxOutputs, 1024, "maxOutputs"),
   };
@@ -164,15 +178,47 @@ function eventOptions(value: unknown, label: string): ApplicationEventOptionsWir
 }
 
 function subscription(value: unknown, label: string): ApplicationSubscriptionWire {
-  const input = record(value, label, ["bindingId", "generation", "key", "selector", "eventType", "options"]);
+  const input = record(value, label, ["bindingId", "generation", "key", "selector", "eventType", "resourceScope", "options"]);
   return Object.freeze({
     bindingId: uint64(input.bindingId, `${label}.bindingId`),
     generation: uint64(input.generation, `${label}.generation`),
     key: text(input.key, `${label}.key`, 256, false),
     selector: text(input.selector, `${label}.selector`, 4096, false),
     eventType: text(input.eventType, `${label}.eventType`, 128, false),
+    resourceScope: input.resourceScope === null ? null : text(input.resourceScope, `${label}.resourceScope`, 256, false),
     options: eventOptions(input.options, `${label}.options`),
   });
+}
+
+function resourceScopes(value: unknown, maximum: number): readonly ApplicationResourceScopeWire[] {
+  if (!Array.isArray(value) || value.length > maximum) {
+    throw new ApplicationProtocolError("malformed", `application frame.resourceScopes exceeds ${maximum} entries`);
+  }
+  const byKey = new Map<string, ApplicationResourceScopeWire>();
+  for (const [index, entry] of value.entries()) {
+    const label = `application frame.resourceScopes[${index}]`;
+    const input = record(entry, label, ["key", "parent"]);
+    const scope = Object.freeze({
+      key: text(input.key, `${label}.key`, 256, false),
+      parent: input.parent === null ? null : text(input.parent, `${label}.parent`, 256, false),
+    });
+    if (byKey.has(scope.key)) throw new ApplicationProtocolError("malformed", `duplicate resource scope ${scope.key}`);
+    byKey.set(scope.key, scope);
+  }
+  const checked = new Set<string>();
+  for (const scope of byKey.values()) {
+    let current: string | null = scope.key;
+    const path = new Set<string>();
+    while (current !== null && !checked.has(current)) {
+      if (path.has(current)) throw new ApplicationProtocolError("malformed", `resource scope ${current} has a parent cycle`);
+      path.add(current);
+      const owner = byKey.get(current);
+      if (owner === undefined) throw new ApplicationProtocolError("malformed", `unknown resource scope parent ${current}`);
+      current = owner.parent;
+    }
+    for (const key of path) checked.add(key);
+  }
+  return Object.freeze([...byKey.values()]);
 }
 
 export function decodeApplicationResponse<View = unknown, Output = unknown>(
@@ -224,7 +270,7 @@ export function decodeApplicationResponse<View = unknown, Output = unknown>(
   }
   const input = record(parsed, "application frame", [
     "version", "kind", "session", "revision", "generation", "view",
-    "effects", "cancellations", "subscriptions", "outputs",
+    "resourceScopes", "effects", "cancellations", "subscriptions", "outputs",
   ]);
   if (!Array.isArray(input.effects) || input.effects.length > resolved.maxEffects) {
     throw new ApplicationProtocolError("malformed", `application frame.effects exceeds ${resolved.maxEffects} entries`);
@@ -235,19 +281,31 @@ export function decodeApplicationResponse<View = unknown, Output = unknown>(
   if (!Array.isArray(input.outputs) || input.outputs.length > resolved.maxOutputs) {
     throw new ApplicationProtocolError("malformed", `application frame.outputs exceeds ${resolved.maxOutputs} entries`);
   }
+  const declaredScopes = resourceScopes(input.resourceScopes, resolved.maxResourceScopes);
+  const scopeKeys = new Set(declaredScopes.map(scope => scope.key));
   const effectIds = new Set<string>();
   const effects = Object.freeze(input.effects.map((effect, index) => {
-    const decoded = decodeHostRequest(effect);
+    const candidate = record(effect, `application frame.effects[${index}]`,
+      ["version", "requestId", "scope", "operation", "resourceScope"]);
+    const { resourceScope: scope, ...request } = candidate;
+    const key = scope === null ? null : text(scope, `application frame.effects[${index}].resourceScope`, 256, false);
+    if (key !== null && !scopeKeys.has(key)) {
+      throw new ApplicationProtocolError("malformed", `effect refers to unknown resource scope ${key}`);
+    }
+    const decoded = decodeHostRequest(request);
     if (effectIds.has(decoded.requestId)) {
       throw new ApplicationProtocolError("malformed", `application frame.effects contains duplicate request ${decoded.requestId}`);
     }
     effectIds.add(decoded.requestId);
-    return decoded;
+    return Object.freeze({ ...decoded, resourceScope: key });
   }));
   const bindingIds = new Set<string>();
   const keys = new Set<string>();
   const subscriptions = Object.freeze(input.subscriptions.map((value, index) => {
     const decoded = subscription(value, `application frame.subscriptions[${index}]`);
+    if (decoded.resourceScope !== null && !scopeKeys.has(decoded.resourceScope)) {
+      throw new ApplicationProtocolError("malformed", `subscription refers to unknown resource scope ${decoded.resourceScope}`);
+    }
     if (bindingIds.has(decoded.bindingId)) {
       throw new ApplicationProtocolError("malformed", `duplicate application binding ${decoded.bindingId}`);
     }
@@ -265,6 +323,7 @@ export function decodeApplicationResponse<View = unknown, Output = unknown>(
     revision: uint64(input.revision, "application frame.revision"),
     generation: uint64(input.generation, "application frame.generation"),
     view: input.view as View,
+    resourceScopes: declaredScopes,
     effects,
     cancellations: stringArray(input.cancellations, "application frame.cancellations", resolved.maxEffects),
     subscriptions,

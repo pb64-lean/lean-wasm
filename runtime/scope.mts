@@ -13,10 +13,21 @@ export class ResourceScope implements ScopedResource {
   #state: ResourceScopeState = "active";
   #disposal?: Promise<void>;
   #detachParent?: () => void;
+  #parent?: ResourceScope;
 
   get signal(): AbortSignal { return this.#controller.signal; }
   get state(): ResourceScopeState { return this.#state; }
   get active(): boolean { return this.#state === "active"; }
+
+  isWithin(owner: ResourceScope): boolean {
+    let current: ResourceScope | undefined = this;
+    while (current !== undefined) {
+      if (!current.active) return false;
+      if (current === owner) return true;
+      current = current.#parent;
+    }
+    return false;
+  }
 
   /** Registers a cleanup and returns an idempotent function that unregisters it. */
   defer(cleanup: Cleanup): () => void {
@@ -39,6 +50,7 @@ export class ResourceScope implements ScopedResource {
 
   fork(): ResourceScope {
     const child = new ResourceScope();
+    child.#parent = this;
     child.#detachParent = this.defer(() => child.dispose());
     return child;
   }
@@ -59,6 +71,7 @@ export class ResourceScope implements ScopedResource {
     this.#disposal = Promise.resolve().then(() => this.#runCleanups());
     this.#detachParent?.();
     this.#detachParent = undefined;
+    this.#parent = undefined;
     this.#controller.abort(reason);
     return this.#disposal;
   }

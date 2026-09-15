@@ -1,6 +1,8 @@
 import Lean.Data.Json.FromToJson
 import Lean.Data.Json.Parser
 import LeanWasm.Browser
+import Std.Data.HashMap
+import Std.Data.HashSet
 
 /-!
 Models, continuations, and event decoders remain in Lean behind a versioned `String → IO String`
@@ -9,7 +11,7 @@ boundary.
 
 namespace LeanWasm.Application
 
-def protocolVersion : UInt32 := 1
+def protocolVersion : UInt32 := 2
 
 structure Codec (α : Type) where
   encode : α → String
@@ -57,6 +59,7 @@ structure Subscription (Msg : Type) where
   key : String
   selector : String
   eventType : String
+  resourceScope : Option String := none
   options : EventOptions := {}
   decode : String → Except String Msg
 
@@ -67,10 +70,17 @@ def documentSelector : String := ":document"
 
 end Subscription
 
+structure ResourceScope where
+  key : String
+  parent : Option String := none
+  deriving BEq, Repr
+
 structure Effect (Msg : Type) where
   /-- Stable application identity used for replacement and cancellation. -/
   key : String
   call : LeanWasm.Browser.HostCall
+  /-- Omission retains resources for the application lifetime. -/
+  resourceScope : Option String := none
   resume : LeanWasm.Browser.HostCompletion → Except String Msg
 
 structure Transition (Model Msg Output : Type) where
@@ -110,6 +120,8 @@ structure Description (Model Init Msg View Output : Type) where
   update : Model → Msg → Except String (Transition Model Msg Output)
   view : Model → Except String View
   subscriptions : Model → Array (Subscription Msg) := fun _ => #[]
+  resourceScopes : Model → Array ResourceScope := fun _ => #[]
+  maxResourceScopes : Nat := 4096
   maxPendingEffects : Nat := 1024
   maxSubscriptions : Nat := 4096
   maxRetainedBindings : Nat := 16384
@@ -260,6 +272,7 @@ end Wire
 private structure Pending (Msg : Type) where
   requestId : UInt64
   key : String
+  resourceScope : Option String
   resume : LeanWasm.Browser.HostCompletion → Except String Msg
 
 private structure Binding (Msg : Type) where
@@ -274,6 +287,7 @@ private structure SubscriptionLifetime where
   key : String
   selector : String
   eventType : String
+  resourceScope : Option String
   options : EventOptions
   id : UInt64
   consumed : Bool := false
@@ -281,7 +295,8 @@ private structure SubscriptionLifetime where
 private def SubscriptionLifetime.matches (lifetime : SubscriptionLifetime)
     (source : Subscription Msg) : Bool :=
   lifetime.key == source.key && lifetime.selector == source.selector &&
-    lifetime.eventType == source.eventType && lifetime.options == source.options
+    lifetime.eventType == source.eventType && lifetime.resourceScope == source.resourceScope &&
+    lifetime.options == source.options
 
 private structure Live (Model Msg : Type) where
   session : String
@@ -290,6 +305,7 @@ private structure Live (Model Msg : Type) where
   revision : UInt64
   nextRequestId : UInt64
   nextBindingId : UInt64
+  resourceScopes : Array ResourceScope := #[]
   pending : Array (Pending Msg) := #[]
   bindings : Array (Binding Msg) := #[]
   currentBindingIds : Array UInt64 := #[]
@@ -327,6 +343,9 @@ private def encodeSubscription (binding : Binding Msg) (source : Subscription Ms
     "\",\"key\":" ++ LeanWasm.Wire.jsonString source.key ++
     ",\"selector\":" ++ LeanWasm.Wire.jsonString source.selector ++
     ",\"eventType\":" ++ LeanWasm.Wire.jsonString source.eventType ++
+    ",\"resourceScope\":" ++ (match source.resourceScope with
+      | none => "null"
+      | some key => LeanWasm.Wire.jsonString key) ++
     ",\"options\":{\"capture\":" ++ boolJson source.options.capture ++
     ",\"passive\":" ++ boolJson source.options.passive ++
     ",\"once\":" ++ boolJson source.options.once ++
@@ -338,14 +357,52 @@ private def validateJson (encoded label : String) : Except String Unit := do
   | .ok _ => pure ()
   | .error message => throw s!"{label} is not valid JSON: {message}"
 
+private def validateResourceScopes (scopes previous : Array ResourceScope) (maximum : Nat) :
+    Except String (Std.HashMap String ResourceScope) := do
+  if scopes.size > maximum then throw s!"application exceeds {maximum} resource scopes"
+  let mut byKey : Std.HashMap String ResourceScope := {}
+  for source in scopes do
+    if source.key.isEmpty || source.key.length > 256 then throw "resource scope key has an invalid length"
+    if byKey.contains source.key then throw s!"duplicate resource scope {source.key}"
+    if let some old := previous.find? (·.key == source.key) then
+      unless old.parent == source.parent do throw s!"resource scope {source.key} changed parent"
+    byKey := byKey.insert source.key source
+  for source in scopes do
+    if let some parent := source.parent then
+      unless byKey.contains parent do throw s!"resource scope {source.key} has unknown parent {parent}"
+  let mut completed : Std.HashSet String := {}
+  for source in scopes do
+    let mut current := some source.key
+    let mut path : Std.HashSet String := {}
+    for _ in [:scopes.size + 1] do
+      let some key := current | break
+      if completed.contains key then break
+      if path.contains key then throw s!"resource scope {key} has a parent cycle"
+      path := path.insert key
+      let some owner := byKey[key]? | throw s!"unknown resource scope {key}"
+      current := owner.parent
+    for key in path do completed := completed.insert key
+  return byKey
+
+private def optionalKeyJson : Option String → String
+  | none => "null"
+  | some key => LeanWasm.Wire.jsonString key
+
+private def encodeResourceScope (scope : ResourceScope) : String :=
+  "{\"key\":" ++ LeanWasm.Wire.jsonString scope.key ++
+    ",\"parent\":" ++ optionalKeyJson scope.parent ++ "}"
+
 private def prepare (description : Description Model Init Msg View Output)
     (previous : Live Model Msg) (transition : Transition Model Msg Output) : Except String
     (Prepared Model Msg) := do
   if transition.outputs.size > description.maxOutputsPerFrame then
     throw s!"transition exceeds {description.maxOutputsPerFrame} outputs"
 
-  let mut pending := previous.pending
-  let mut cancellations : Array UInt64 := #[]
+  let resourceScopes := description.resourceScopes transition.model
+  let scopes ← validateResourceScopes resourceScopes previous.resourceScopes description.maxResourceScopes
+  let remainsLive := fun (effect : Pending Msg) => effect.resourceScope.all scopes.contains
+  let mut pending := previous.pending.filter remainsLive
+  let mut cancellations := (previous.pending.filter (fun effect => !remainsLive effect)).map (·.requestId)
   let mut seenCancellations : Array String := #[]
   for key in transition.cancelEffects do
     if key.isEmpty then throw "effect cancellation key must not be empty"
@@ -362,6 +419,8 @@ private def prepare (description : Description Model Init Msg View Output)
     if effect.key.isEmpty || effect.key.length > 256 then throw "effect key has an invalid length"
     if seenEffects.contains effect.key then throw s!"duplicate transition effect key {effect.key}"
     seenEffects := seenEffects.push effect.key
+    if let some key := effect.resourceScope then
+      unless scopes.contains key do throw s!"effect {effect.key} has unknown resource scope {key}"
     for old in pending do
       if old.key == effect.key then cancellations := cancellations.push old.requestId
     pending := pending.filter (fun old => old.key != effect.key)
@@ -374,8 +433,11 @@ private def prepare (description : Description Model Init Msg View Output)
       scope := previous.scope
       call := effect.call
     }
-    requests := requests.push request
-    pending := pending.push { requestId, key := effect.key, resume := effect.resume }
+    requests := requests.push ((request.dropEnd 1).toString ++
+      ",\"resourceScope\":" ++ optionalKeyJson effect.resourceScope ++ "}")
+    pending := pending.push {
+      requestId, key := effect.key, resourceScope := effect.resourceScope, resume := effect.resume
+    }
 
   let subscriptions := description.subscriptions transition.model
   if subscriptions.size > description.maxSubscriptions then
@@ -395,6 +457,8 @@ private def prepare (description : Description Model Init Msg View Output)
       throw s!"subscription {source.key} has an invalid selector length"
     if source.eventType.isEmpty || source.eventType.length > 128 then
       throw s!"subscription {source.key} has an invalid event type length"
+    if let some key := source.resourceScope then
+      unless scopes.contains key do throw s!"subscription {source.key} has unknown resource scope {key}"
     if source.options.passive && source.options.preventDefault then
       throw s!"passive subscription {source.key} cannot preventDefault"
     if subscriptionKeys.contains source.key then
@@ -402,7 +466,7 @@ private def prepare (description : Description Model Init Msg View Output)
     subscriptionKeys := subscriptionKeys.push source.key
     let lifetime := (previous.subscriptions.find? (·.matches source)).getD {
       key := source.key, selector := source.selector, eventType := source.eventType,
-      options := source.options, id := nextBindingId
+      resourceScope := source.resourceScope, options := source.options, id := nextBindingId
     }
     lifetimes := lifetimes.push lifetime
     if lifetime.consumed then continue
@@ -432,6 +496,7 @@ private def prepare (description : Description Model Init Msg View Output)
       ",\"revision\":\"" ++ toString revision ++
       "\",\"generation\":\"" ++ toString generation ++
       "\",\"view\":" ++ view ++
+      ",\"resourceScopes\":[" ++ String.intercalate "," (resourceScopes.toList.map encodeResourceScope) ++ "]" ++
       ",\"effects\":[" ++ String.intercalate "," requests.toList ++ "]" ++
       ",\"cancellations\":[" ++ String.intercalate ","
         (cancellations.toList.map (fun id => "\"" ++ toString id ++ "\"")) ++ "]" ++
@@ -446,6 +511,7 @@ private def prepare (description : Description Model Init Msg View Output)
       revision
       nextRequestId
       nextBindingId
+      resourceScopes
       pending
       bindings
       currentBindingIds

@@ -3,6 +3,8 @@ load("@aspect_rules_ts//ts:defs.bzl", "ts_project")
 
 package(default_visibility = ["//visibility:public"])
 
+exports_files(["event-snapshot.mts"])
+
 RUNTIME_SRCS = [
     "application-client.mts",
     "application-protocol.mts",
@@ -13,6 +15,8 @@ RUNTIME_SRCS = [
     "dynamic.mts",
     "effect-provider.mts",
     "errors.mts",
+    "event-snapshot.mts",
+    "file-capability.mts",
     "handles.mts",
     "host-protocol.mts",
     "index.mts",
@@ -54,6 +58,7 @@ ts_project(
         "development.test.mts",
         "dynamic.test.mts",
         "effect-provider.test.mts",
+        "file-capability.test.mts",
         "handles.test.mts",
         "host-protocol.test.mts",
         "loader.test.mts",

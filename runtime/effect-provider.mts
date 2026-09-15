@@ -1,3 +1,4 @@
+import { BrowserFiles } from "./file-capability.mjs";
 import type {
   BrowserCapabilities,
   BrowserCapabilityOptions,
@@ -141,6 +142,7 @@ export class BrowserEffectProvider implements ScopedResource {
   readonly #root: ResourceScope;
   readonly #scopeHandles: OpaqueHandleTable;
   readonly #handles: OpaqueHandleTable;
+  readonly #files: BrowserFiles;
   readonly #extensions: ReadonlyMap<string, HostExtension>;
   readonly #setTimeout: (callback: () => void, milliseconds: number) => ReturnType<typeof globalThis.setTimeout>;
   readonly #clearTimeout: (timer: ReturnType<typeof globalThis.setTimeout>) => void;
@@ -181,6 +183,7 @@ export class BrowserEffectProvider implements ScopedResource {
     }
     const borrowedHandles = options.handles ?? domHandles;
     this.#handles = borrowedHandles ?? this.#root.use(new OpaqueHandleTable());
+    this.#files = new BrowserFiles(this.#handles);
     this.#setTimeout = options.setTimeout ?? globalThis.setTimeout.bind(globalThis);
     this.#clearTimeout = options.clearTimeout ?? globalThis.clearTimeout.bind(globalThis);
     if (typeof this.#setTimeout !== "function" || typeof this.#clearTimeout !== "function") {
@@ -190,6 +193,13 @@ export class BrowserEffectProvider implements ScopedResource {
 
   get closed(): boolean { return this.#closed; }
   get pending(): number { return this.#pending.size; }
+
+  allows(capability: BrowserCapabilityName): boolean { return this.#allowed.has(capability); }
+
+  retainFile(scope: OpaqueHandle, file: File): OpaqueHandle {
+    this.#requireAllowed("files");
+    return this.#files.retain(this.#scopeHandles.get<ResourceScope>(scope, "host-object"), file);
+  }
 
   /** Opens a request scope and returns its generation-tagged wire handle. */
   openScope(parent?: OpaqueHandle): OpaqueHandle {
@@ -403,6 +413,18 @@ export class BrowserEffectProvider implements ScopedResource {
         const worker = this.#handles.get<WorkerCapability>(operation.worker, "worker");
         const result = await worker.call("invoke", decodeBase64Url(operation.payload, "worker payload", this.#limits.maxBinaryBytes), context);
         return { kind: "bytes", value: this.#encodeBytes(result, "worker result") };
+      }
+      case "fileRead": {
+        this.#requireAllowed("files");
+        const bytes = await this.#files.read(context.scope, operation.file,
+          parseUInt64(operation.offset, "file offset"),
+          parseUInt64(operation.maximumBytes, "file read size"), this.#maxBinaryBytes);
+        return { kind: "bytes", value: this.#encodeBytes(bytes, "file read") };
+      }
+      case "fileRelease": {
+        this.#requireAllowed("files");
+        await this.#files.release(context.scope, operation.file);
+        return { kind: "unit" };
       }
       case "readFile": {
         this.#requireAllowed("virtual-filesystem");

@@ -1,4 +1,6 @@
 export * from "./errors.mjs";
+export * from "./event-snapshot.mjs";
+export * from "./file-capability.mjs";
 export * from "./application-protocol.mjs";
 export * from "./application-client.mjs";
 export * from "./application-worker.mjs";

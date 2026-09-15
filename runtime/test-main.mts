@@ -12,3 +12,5 @@ import "./manifest.test.mjs";
 import "./scope.test.mjs";
 import "./sha256.test.mjs";
 import "./worker.test.mjs";
+
+import "./file-capability.test.mjs";

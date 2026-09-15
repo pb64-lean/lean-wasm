@@ -1,3 +1,5 @@
+import { snapshotBrowserEvent } from "./event-snapshot.mjs";
+import type { BrowserEventSnapshot } from "./event-snapshot.mjs";
 import { BrowserEffectProvider } from "./effect-provider.mjs";
 import type { OpaqueHandle } from "./handles.mjs";
 import type { HostCompletionWire } from "./host-protocol.mjs";
@@ -16,6 +18,7 @@ import type {
   ApplicationFrame,
   ApplicationProtocolLimits,
   ApplicationResponse,
+  ApplicationResourceScopeWire,
   ApplicationSubscriptionWire,
 } from "./application-protocol.mjs";
 
@@ -73,58 +76,14 @@ function sameHandle(left: OpaqueHandle, right: OpaqueHandle): boolean {
 
 function sameSubscription(left: ApplicationSubscriptionWire, right: ApplicationSubscriptionWire): boolean {
   return left.key === right.key && left.selector === right.selector && left.eventType === right.eventType &&
+    left.resourceScope === right.resourceScope &&
     left.options.capture === right.options.capture && left.options.passive === right.options.passive &&
     left.options.once === right.options.once && left.options.preventDefault === right.options.preventDefault &&
     left.options.stopPropagation === right.options.stopPropagation;
 }
 
-function eventNumber(event: Event, name: string): number | undefined {
-  const value = (event as unknown as Record<string, unknown>)[name];
-  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
-}
-
-function eventBoolean(event: Event, name: string): boolean | undefined {
-  const value = (event as unknown as Record<string, unknown>)[name];
-  return typeof value === "boolean" ? value : undefined;
-}
-
-function eventString(event: Event, name: string): string | undefined {
-  const value = (event as unknown as Record<string, unknown>)[name];
-  return typeof value === "string" ? value : undefined;
-}
-
-/** Create the bounded event value sent to a Lean subscription decoder. */
-export function snapshotApplicationEvent(event: Event, target?: Element): Readonly<Record<string, unknown>> {
-  const snapshot: Record<string, unknown> = {
-    type: event.type,
-    bubbles: event.bubbles,
-    cancelable: event.cancelable,
-    defaultPrevented: event.defaultPrevented,
-    timeStamp: Number.isFinite(event.timeStamp) ? event.timeStamp : 0,
-  };
-  const targetSnapshot: Record<string, unknown> = {};
-  if (target !== undefined) {
-    const targetRecord = target as unknown as Record<string, unknown>;
-    if (typeof targetRecord.value === "string") targetSnapshot.value = targetRecord.value;
-    if (typeof targetRecord.checked === "boolean") targetSnapshot.checked = targetRecord.checked;
-    if (typeof targetRecord.selectedIndex === "number" && Number.isInteger(targetRecord.selectedIndex)) {
-      targetSnapshot.selectedIndex = targetRecord.selectedIndex;
-    }
-  }
-  if (Object.keys(targetSnapshot).length > 0) snapshot.target = targetSnapshot;
-  for (const name of ["key", "code", "inputType", "data", "pointerType"] as const) {
-    const value = eventString(event, name);
-    if (value !== undefined) snapshot[name] = value;
-  }
-  for (const name of ["repeat", "altKey", "ctrlKey", "metaKey", "shiftKey", "isComposing"] as const) {
-    const value = eventBoolean(event, name);
-    if (value !== undefined) snapshot[name] = value;
-  }
-  for (const name of ["button", "buttons", "clientX", "clientY", "deltaX", "deltaY", "detail"] as const) {
-    const value = eventNumber(event, name);
-    if (value !== undefined) snapshot[name] = value;
-  }
-  return Object.freeze(snapshot);
+export function snapshotApplicationEvent(event: Event, target?: Element): BrowserEventSnapshot {
+  return snapshotBrowserEvent(event, target);
 }
 
 /**
@@ -142,6 +101,8 @@ export class LeanApplicationClient<View = unknown, Output = unknown> {
   readonly #queue: QueueJob[] = [];
   readonly #waitingCompletions: QueueJob[] = [];
   readonly #effects = new Map<string, symbol>();
+  readonly #effectScopes = new Map<string, string | null>();
+  readonly #resourceScopes = new Map<string, { readonly parent: string | null; readonly handle: OpaqueHandle }>();
   readonly #subscriptions = new Map<string, InstalledSubscription>();
   readonly #consumedSubscriptions = new Map<string, ApplicationSubscriptionWire>();
   #running = false;
@@ -179,6 +140,13 @@ export class LeanApplicationClient<View = unknown, Output = unknown> {
   get disposed(): boolean { return this.#disposed; }
   get queuedCommands(): number { return this.#queue.length; }
   get activeEffects(): number { return this.#effects.size; }
+  get canRetainFiles(): boolean { return this.#provider.allows("files"); }
+
+  retainFile(file: File, resourceScope?: string | null): OpaqueHandle {
+    const scope = resourceScope == null ? this.#scope : this.#resourceScopes.get(resourceScope)?.handle;
+    if (scope === undefined) throw new ApplicationProtocolError("malformed", `unknown resource scope ${resourceScope}`);
+    return this.#provider.retainFile(scope, file);
+  }
 
   initialize(payload: unknown): Promise<ApplicationFrame<View, Output>> {
     if (this.#initialized || this.#disposing || this.#disposed) {
@@ -189,7 +157,7 @@ export class LeanApplicationClient<View = unknown, Output = unknown> {
       const response = await this.#call(encodeInitializeCommand(this.#session, this.#scope, payload));
       if (response.kind !== "frame") throw new ApplicationProtocolError("malformed", "initialize did not return a frame");
       this.#initialized = true;
-      this.#acceptFrame(response);
+      await this.#acceptFrame(response);
       return response;
     });
   }
@@ -201,7 +169,7 @@ export class LeanApplicationClient<View = unknown, Output = unknown> {
     return this.#enqueue(async () => {
       const response = await this.#call(encodeDispatchCommand(this.#session, payload));
       if (response.kind !== "frame") throw new ApplicationProtocolError("malformed", "dispatch did not return a frame");
-      this.#acceptFrame(response);
+      await this.#acceptFrame(response);
       return response;
     });
   }
@@ -222,6 +190,8 @@ export class LeanApplicationClient<View = unknown, Output = unknown> {
       }
     } finally {
       this.#effects.clear();
+      this.#effectScopes.clear();
+      this.#resourceScopes.clear();
       this.#consumedSubscriptions.clear();
       try { await this.#provider.closeScope(this.#scope, reason); }
       finally {
@@ -292,13 +262,60 @@ export class LeanApplicationClient<View = unknown, Output = unknown> {
     return response;
   }
 
-  #acceptFrame(frame: ApplicationFrame<View, Output>): void {
+  async #reconcileResourceScopes(frame: ApplicationFrame<View, Output>): Promise<readonly unknown[]> {
+    const declared = new Map(frame.resourceScopes.map(scope => [scope.key, scope]));
+    for (const scope of frame.resourceScopes) {
+      const existing = this.#resourceScopes.get(scope.key);
+      if (existing !== undefined && existing.parent !== scope.parent) {
+        throw new ApplicationProtocolError("malformed", `resource scope ${scope.key} changed parent`);
+      }
+    }
+    const removed = new Set([...this.#resourceScopes.keys()].filter(key => !declared.has(key)));
+    for (const [requestId, key] of this.#effectScopes) {
+      if (key !== null && removed.has(key)) {
+        this.#effects.delete(requestId);
+        this.#effectScopes.delete(requestId);
+        this.#provider.cancel(requestId);
+      }
+    }
+    const owners = [...removed].map(key => this.#resourceScopes.get(key)!)
+      .filter(scope => scope.parent === null || !removed.has(scope.parent));
+    for (const key of removed) this.#resourceScopes.delete(key);
+    const failures = await Promise.allSettled(owners.map(scope => this.#provider.closeScope(scope.handle)));
+    // Resolve arbitrary declaration order without recursive calls for deep trees.
+    for (const source of frame.resourceScopes) {
+      const path: (typeof frame.resourceScopes)[number][] = [];
+      let current: string | null = source.key;
+      while (current !== null && !this.#resourceScopes.has(current)) {
+        const owner: ApplicationResourceScopeWire = declared.get(current)!;
+        path.push(owner);
+        current = owner.parent;
+      }
+      for (const owner of path.reverse()) {
+        const parent = owner.parent === null ? this.#scope : this.#resourceScopes.get(owner.parent)!.handle;
+        this.#resourceScopes.set(owner.key, { parent: owner.parent, handle: this.#provider.openScope(parent) });
+      }
+    }
+    return failures.flatMap(result => result.status === "rejected" ? [result.reason] : []);
+  }
+
+  async #acceptFrame(frame: ApplicationFrame<View, Output>): Promise<void> {
     const revision = BigInt(frame.revision);
     if (revision <= this.#revision) throw new ApplicationProtocolError("malformed", "application frame revision did not increase");
+    for (const effect of frame.effects) {
+      if (!sameHandle(effect.scope, this.#scope)) {
+        throw new ApplicationProtocolError("malformed", `effect ${effect.requestId} belongs to another host scope`);
+      }
+      if (this.#effects.has(effect.requestId) && !frame.cancellations.includes(effect.requestId)) {
+        throw new ApplicationProtocolError("malformed", `effect ${effect.requestId} is already active`);
+      }
+    }
+    const cleanupErrors = await this.#reconcileResourceScopes(frame);
     this.#revision = revision;
 
     for (const requestId of frame.cancellations) {
       this.#effects.delete(requestId);
+      this.#effectScopes.delete(requestId);
       this.#provider.cancel(requestId);
     }
     const retiredBindings = this.#removeSubscriptions();
@@ -319,14 +336,19 @@ export class LeanApplicationClient<View = unknown, Output = unknown> {
       }
       const token = Symbol(effect.requestId);
       this.#effects.set(effect.requestId, token);
-      void this.#provider.handle(effect).then(completion => this.#completeEffect(effect.requestId, token, completion))
+      this.#effectScopes.set(effect.requestId, effect.resourceScope);
+      const { resourceScope, ...request } = effect;
+      const scope = resourceScope === null ? this.#scope : this.#resourceScopes.get(resourceScope)!.handle;
+      void this.#provider.handle({ ...request, scope }).then(completion => this.#completeEffect(effect.requestId, token, completion))
         .catch(error => this.#report(error));
     }
+    for (const error of cleanupErrors) this.#report(error);
   }
 
   #acceptDisposed(response: ApplicationDisposed, reason: unknown): void {
     for (const requestId of response.cancellations) {
       this.#effects.delete(requestId);
+      this.#effectScopes.delete(requestId);
       this.#provider.cancel(requestId, reason);
     }
     this.#removeSubscriptions();
@@ -337,9 +359,10 @@ export class LeanApplicationClient<View = unknown, Output = unknown> {
     await this.#enqueue(async () => {
       if (this.#effects.get(requestId) !== token || this.#disposing || this.#disposed) return;
       this.#effects.delete(requestId);
+      this.#effectScopes.delete(requestId);
       const response = await this.#call(encodeCompletionCommand(this.#session, completion));
       if (response.kind !== "frame") throw new ApplicationProtocolError("malformed", "completion did not return a frame");
-      this.#acceptFrame(response);
+      await this.#acceptFrame(response);
     }, true);
   }
 
@@ -392,13 +415,20 @@ export class LeanApplicationClient<View = unknown, Output = unknown> {
         }
         if (source.options.preventDefault) event.preventDefault();
         if (source.options.stopPropagation) event.stopPropagation();
-        const snapshot = snapshotApplicationEvent(event, element);
+        let snapshot: BrowserEventSnapshot;
+        try {
+          snapshot = snapshotBrowserEvent(event, element, this.canRetainFiles
+            ? { retainFile: file => this.retainFile(file, source.resourceScope) } : {});
+        } catch (error) {
+          this.#report(error);
+          return;
+        }
         void this.#enqueue(async () => {
           const response = await this.#call(encodeEventCommand(
             this.#session, source.bindingId, source.generation, snapshot,
           ));
           if (response.kind !== "frame") throw new ApplicationProtocolError("malformed", "event did not return a frame");
-          this.#acceptFrame(response);
+          await this.#acceptFrame(response);
         }).catch(error => this.#report(error));
       };
       if (!this.#consumedSubscriptions.has(source.key)) {

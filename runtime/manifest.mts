@@ -14,6 +14,7 @@ export type BrowserCapabilityName =
   | "random"
   | "worker"
   | "virtual-filesystem"
+  | "files"
   | "dom"
   | `extension:${string}`;
 
@@ -66,6 +67,7 @@ const capabilities = new Set<BrowserCapabilityName>([
   "random",
   "worker",
   "virtual-filesystem",
+  "files",
   "dom",
 ]);
 const profiles = new Set<DeploymentProfile>(["application", "dynamic", "development"]);
