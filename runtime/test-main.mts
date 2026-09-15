@@ -15,3 +15,5 @@ import "./worker.test.mjs";
 
 import "./file-capability.test.mjs";
 import "./subscriptions.test.mjs";
+
+import "./packet.test.mjs";

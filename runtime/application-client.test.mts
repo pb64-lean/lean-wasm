@@ -1,3 +1,4 @@
+import {decodePacket, encodeJsonPacket, restorePacketValue} from "./packet.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { BrowserCapabilities, TimerCapability } from "./capabilities.mjs";
@@ -659,5 +660,34 @@ test("disposal cancels queued commands and prevents a pending frame from paintin
   assert.deepEqual(commands, ["initialize", "dispatch", "dispose"]);
   assert.equal(frames, 1);
   assert.equal(effects, 0);
+  await provider.dispose();
+});
+
+
+test("queued byte messages snapshot caller buffers before later commands run", async () => {
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  const received: unknown[] = [];
+  let revision = 0;
+  const provider = new BrowserEffectProvider({}, {allowedCapabilities: []});
+  const client = new LeanApplicationClient({invokeBytes: async bytes => {
+    const packet = decodePacket(bytes);
+    const command = JSON.parse(packet.metadata);
+    if (command.kind === "dispose") return encodeJsonPacket({version: 2, kind: "disposed", session: command.session, cancellations: []});
+    if (command.kind === "dispatch") {
+      if (received.length === 0) { received.push("held"); await held; }
+      received.push(restorePacketValue(command.payload, packet.attachments));
+    }
+    return encodeJsonPacket(JSON.parse(frame(command.session, {slot: 1, generation: 1}, ++revision)));
+  }}, provider);
+  await client.initialize(null);
+  const first = client.dispatch("first");
+  const buffer = new Uint8Array([7]);
+  const second = client.dispatch({buffer});
+  buffer[0] = 99;
+  release();
+  await Promise.all([first, second]);
+  assert.deepEqual(received, ["held", "first", {buffer: new Uint8Array([7])}]);
+  await client.dispose();
   await provider.dispose();
 });

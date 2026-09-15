@@ -21,3 +21,5 @@ export * from "./worker-client.mjs";
 export * from "./worker-host.mjs";
 export * from "./runtime-worker.mjs";
 export * from "./subscriptions.mjs";
+
+export * from "./packet.mjs";

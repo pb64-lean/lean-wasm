@@ -1,5 +1,6 @@
 import LeanWasm.Protocol
 import LeanWasm.Json
+import LeanWasm.Packet
 import Std.Http.Data
 
 namespace LeanWasm.Browser
@@ -391,13 +392,21 @@ private def fetchOriginPolicyJson : FetchOriginPolicy → String
         String.intercalate "," (origins.toList.map LeanWasm.Wire.jsonString) ++ "]}"
   | .any => "{\"kind\":\"any\"}"
 
-private def fetchBodyJson : FetchBody → String
-  | .buffered bytes =>
-      "{\"kind\":\"buffered\",\"bytes\":" ++
-        LeanWasm.Wire.jsonString (base64Url bytes) ++ "}"
+private abbrev BinaryEncoder := ByteArray → StateM (Array ByteArray) String
+
+private def textBytes : BinaryEncoder := fun bytes => pure (LeanWasm.Wire.jsonString (base64Url bytes))
+
+private def packetBytes : BinaryEncoder := fun bytes => do
+  let index := (← get).size
+  modify (·.push bytes)
+  return LeanWasm.Packet.reference index
+
+private def fetchBodyJson (binary : BinaryEncoder) : FetchBody → StateM (Array ByteArray) String
+  | .buffered bytes => do
+      return "{\"kind\":\"buffered\",\"bytes\":" ++ (← binary bytes) ++ "}"
   | .stream expectedBytes =>
-      "{\"kind\":\"stream\",\"expectedBytes\":" ++
-        (expectedBytes.map (fun value => "\"" ++ toString value ++ "\"")).getD "null" ++ "}"
+      pure ("{\"kind\":\"stream\",\"expectedBytes\":" ++
+        (expectedBytes.map (fun value => "\"" ++ toString value ++ "\"")).getD "null" ++ "}")
 
 private def fetchLimitsJson (limits : FetchLimits) : String :=
   "{\"requestBytes\":\"" ++ toString limits.requestBytes ++
@@ -410,13 +419,13 @@ private def fetchPolicyJson (policy : FetchPolicy) : String :=
   "\",\"retry\":\"" ++ fetchRetryName policy.retry ++
   "\",\"attempts\":" ++ toString policy.attempts ++ "}"
 
-private def fetchRequestJson (request : FetchRequest) : String :=
+private def fetchRequestJson (binary : BinaryEncoder) (request : FetchRequest) : StateM (Array ByteArray) String := do
   let headers := request.request.line.headers.toList.map headerJson
-  "{\"url\":" ++ LeanWasm.Wire.jsonString request.url ++
+  return "{\"url\":" ++ LeanWasm.Wire.jsonString request.url ++
   ",\"method\":" ++ LeanWasm.Wire.jsonString request.methodName ++
   ",\"version\":" ++ LeanWasm.Wire.jsonString (toString request.request.line.version) ++
   ",\"headers\":[" ++ String.intercalate "," headers ++ "]" ++
-  ",\"body\":" ++ fetchBodyJson request.request.body ++
+  ",\"body\":" ++ (← fetchBodyJson binary request.request.body) ++
   ",\"authentication\":" ++ fetchAuthenticationJson request.authentication ++
   ",\"credentials\":\"" ++ fetchCredentialsName request.credentials ++ "\"" ++
   ",\"redirect\":\"" ++ fetchRedirectName request.redirect ++ "\"" ++
@@ -508,82 +517,85 @@ private def domOperationJson : DomOperation → String × String
   | .remove => ("remove", "null")
   | .release => ("release", "null")
 
-private def operationJson : HostCall → String
+private def operationJson (binary : BinaryEncoder) (call : HostCall) : StateM (Array ByteArray) String := do
+  match call with
   | .consoleWrite level message =>
     let level := match level with
       | .debug => "debug"
       | .info => "info"
       | .warning => "warning"
       | .error => "error"
-    "{\"kind\":\"consoleWrite\",\"level\":" ++ LeanWasm.Wire.jsonString level ++
+    return "{\"kind\":\"consoleWrite\",\"level\":" ++ LeanWasm.Wire.jsonString level ++
       ",\"message\":" ++ LeanWasm.Wire.jsonString message ++ "}"
-  | .monotonicNanos => "{\"kind\":\"monotonicNanos\"}"
+  | .monotonicNanos => return "{\"kind\":\"monotonicNanos\"}"
   | .sleep milliseconds =>
-    "{\"kind\":\"sleep\",\"milliseconds\":\"" ++ toString milliseconds ++ "\"}"
-  | .fetch request => "{\"kind\":\"fetch\",\"request\":" ++ fetchRequestJson request ++ "}"
+    return "{\"kind\":\"sleep\",\"milliseconds\":\"" ++ toString milliseconds ++ "\"}"
+  | .fetch request => return "{\"kind\":\"fetch\",\"request\":" ++ (← fetchRequestJson binary request) ++ "}"
   | .fetchOpen request =>
-      "{\"kind\":\"fetchOpen\",\"request\":" ++ fetchRequestJson request ++ "}"
+      return "{\"kind\":\"fetchOpen\",\"request\":" ++ (← fetchRequestJson binary request) ++ "}"
   | .fetchWrite transaction chunk =>
-      "{\"kind\":\"fetchWrite\",\"transaction\":" ++ handleJson transaction ++
-        ",\"chunk\":" ++ LeanWasm.Wire.jsonString (base64Url chunk) ++ "}"
+      return "{\"kind\":\"fetchWrite\",\"transaction\":" ++ handleJson transaction ++
+        ",\"chunk\":" ++ (← binary chunk) ++ "}"
   | .fetchFinish transaction =>
-      "{\"kind\":\"fetchFinish\",\"transaction\":" ++ handleJson transaction ++ "}"
+      return "{\"kind\":\"fetchFinish\",\"transaction\":" ++ handleJson transaction ++ "}"
   | .fetchRead transaction maximumBytes =>
-      "{\"kind\":\"fetchRead\",\"transaction\":" ++ handleJson transaction ++
+      return "{\"kind\":\"fetchRead\",\"transaction\":" ++ handleJson transaction ++
         ",\"maximumBytes\":\"" ++ toString maximumBytes ++ "\"}"
   | .fetchClose transaction =>
-      "{\"kind\":\"fetchClose\",\"transaction\":" ++ handleJson transaction ++ "}"
+      return "{\"kind\":\"fetchClose\",\"transaction\":" ++ handleJson transaction ++ "}"
   | .webSocketSend socket data =>
-    let (kind, value) := match data with | .text value => ("text", value) | .bytes value => ("bytes", base64Url value)
-    "{\"kind\":\"webSocketSend\",\"socket\":" ++ handleJson socket ++
-      ",\"data\":{\"kind\":" ++ LeanWasm.Wire.jsonString kind ++ ",\"value\":" ++ LeanWasm.Wire.jsonString value ++ "}}"
+    let (kind, value) ← match data with
+      | .text value => pure ("text", LeanWasm.Wire.jsonString value)
+      | .bytes value => do pure ("bytes", ← binary value)
+    return "{\"kind\":\"webSocketSend\",\"socket\":" ++ handleJson socket ++
+      ",\"data\":{\"kind\":" ++ LeanWasm.Wire.jsonString kind ++ ",\"value\":" ++ value ++ "}}"
   | .webSocketClose socket code reason =>
-    "{\"kind\":\"webSocketClose\",\"socket\":" ++ handleJson socket ++
+    return "{\"kind\":\"webSocketClose\",\"socket\":" ++ handleJson socket ++
       ",\"code\":" ++ toString code ++ ",\"reason\":" ++ LeanWasm.Wire.jsonString reason ++ "}"
   | .storageGet area key =>
     let area := match area with | .session => "session" | .local => "local"
-    "{\"kind\":\"storageGet\",\"area\":\"" ++ area ++
+    return "{\"kind\":\"storageGet\",\"area\":\"" ++ area ++
       "\",\"key\":" ++ LeanWasm.Wire.jsonString key ++ "}"
   | .storageSet area key value =>
     let area := match area with | .session => "session" | .local => "local"
-    "{\"kind\":\"storageSet\",\"area\":\"" ++ area ++
+    return "{\"kind\":\"storageSet\",\"area\":\"" ++ area ++
       "\",\"key\":" ++ LeanWasm.Wire.jsonString key ++
       ",\"value\":" ++ LeanWasm.Wire.jsonString value ++ "}"
   | .storageRemove area key =>
     let area := match area with | .session => "session" | .local => "local"
-    "{\"kind\":\"storageRemove\",\"area\":\"" ++ area ++
+    return "{\"kind\":\"storageRemove\",\"area\":\"" ++ area ++
       "\",\"key\":" ++ LeanWasm.Wire.jsonString key ++ "}"
   | .randomBytes count =>
-    "{\"kind\":\"randomBytes\",\"count\":\"" ++ toString count ++ "\"}"
+    return "{\"kind\":\"randomBytes\",\"count\":\"" ++ toString count ++ "\"}"
   | .workerCall worker payload =>
-    "{\"kind\":\"workerCall\",\"worker\":" ++ handleJson worker ++
-      ",\"payload\":" ++ LeanWasm.Wire.jsonString (base64Url payload) ++ "}"
+    return "{\"kind\":\"workerCall\",\"worker\":" ++ handleJson worker ++
+      ",\"payload\":" ++ (← binary payload) ++ "}"
   | .readFile path =>
-    "{\"kind\":\"readFile\",\"path\":" ++ LeanWasm.Wire.jsonString path ++ "}"
+    return "{\"kind\":\"readFile\",\"path\":" ++ LeanWasm.Wire.jsonString path ++ "}"
   | .writeFile path contents =>
-    "{\"kind\":\"writeFile\",\"path\":" ++ LeanWasm.Wire.jsonString path ++
-      ",\"contents\":" ++ LeanWasm.Wire.jsonString (base64Url contents) ++ "}"
+    return "{\"kind\":\"writeFile\",\"path\":" ++ LeanWasm.Wire.jsonString path ++
+      ",\"contents\":" ++ (← binary contents) ++ "}"
   | .removeFile path =>
-    "{\"kind\":\"removeFile\",\"path\":" ++ LeanWasm.Wire.jsonString path ++ "}"
+    return "{\"kind\":\"removeFile\",\"path\":" ++ LeanWasm.Wire.jsonString path ++ "}"
   | .fileRead file offset maximumBytes =>
-    "{\"kind\":\"fileRead\",\"file\":" ++ handleJson file ++
+    return "{\"kind\":\"fileRead\",\"file\":" ++ handleJson file ++
       ",\"offset\":\"" ++ toString offset ++ "\",\"maximumBytes\":\"" ++ toString maximumBytes ++ "\"}"
   | .fileRelease file =>
-    "{\"kind\":\"fileRelease\",\"file\":" ++ handleJson file ++ "}"
+    return "{\"kind\":\"fileRelease\",\"file\":" ++ handleJson file ++ "}"
   | .domQuery selector =>
-    "{\"kind\":\"domQuery\",\"selector\":" ++ LeanWasm.Wire.jsonString selector ++ "}"
+    return "{\"kind\":\"domQuery\",\"selector\":" ++ LeanWasm.Wire.jsonString selector ++ "}"
   | .domCreate tagName =>
-    "{\"kind\":\"domCreate\",\"tagName\":" ++ LeanWasm.Wire.jsonString tagName ++ "}"
+    return "{\"kind\":\"domCreate\",\"tagName\":" ++ LeanWasm.Wire.jsonString tagName ++ "}"
   | .domCall target operation =>
     let (operation, payload) := domOperationJson operation
-    "{\"kind\":\"domCall\",\"target\":" ++ handleJson target ++
+    return "{\"kind\":\"domCall\",\"target\":" ++ handleJson target ++
       ",\"operation\":" ++ LeanWasm.Wire.jsonString operation ++
       ",\"payload\":" ++ payload ++ "}"
   | .extension name payload =>
-    "{\"kind\":\"extension\",\"name\":" ++ LeanWasm.Wire.jsonString name ++
+    return "{\"kind\":\"extension\",\"name\":" ++ LeanWasm.Wire.jsonString name ++
       ",\"payload\":" ++ LeanWasm.Wire.jsonString payload ++ "}"
 
-def HostRequest.encode (request : HostRequest) : Except String String := do
+private def validateHostRequest (request : HostRequest) : Except String Unit := do
   match request.call with
   | .extension name _ =>
     unless validExtensionName name do throw "Invalid host extension name"
@@ -595,13 +607,26 @@ def HostRequest.encode (request : HostRequest) : Except String String := do
     unless maximumBytes > 0 && maximumBytes ≤ 9007199254740991 do
       throw "browser Fetch read limit must be a positive JavaScript safe integer"
   | _ => pure ()
-  return "{\"version\":" ++ toString version ++
+private def encodeRequest (request : HostRequest) (operation : String) : String :=
+  "{\"version\":" ++ toString version ++
     ",\"requestId\":\"" ++ toString request.requestId ++ "\"" ++
     ",\"scope\":" ++ scopeJson request.scope ++
-    ",\"operation\":" ++ operationJson request.call ++ "}"
+    ",\"operation\":" ++ operation ++ "}"
+
+def HostRequest.encode (request : HostRequest) : Except String String := do
+  validateHostRequest request
+  return encodeRequest request ((operationJson textBytes request.call).run' #[])
+
+def HostRequest.encodePacket (request : HostRequest) (attachments : Array ByteArray := #[]) :
+    Except String LeanWasm.Packet.Payload := do
+  validateHostRequest request
+  let (operation, attachments) := (operationJson packetBytes request.call).run attachments
+  return { source := encodeRequest request operation, attachments }
 
 /-- Resource limits applied before and while decoding a host completion. -/
 structure CompletionDecodeLimits where
+  /-- Present for a binary packet; byte fields must reference these attachments. -/
+  attachments : Option (Array ByteArray) := none
   /-- Maximum encoded JSON input length in Unicode scalar values. -/
   maxJsonChars : Nat := 16 * 1024 * 1024
   maxBinaryBytes : Nat := 8 * 1024 * 1024
@@ -761,14 +786,20 @@ private def fetchResponseHeadValue (value : LeanWasm.Json.Value) (label : String
     headers
   }
 
+private def binaryValue (value : LeanWasm.Json.Value) (label : String)
+    (limits : CompletionDecodeLimits) : Except String ByteArray := do
+  match limits.attachments with
+  | some attachments => LeanWasm.Packet.bytes value attachments limits.maxBinaryBytes
+  | none =>
+      let text ← jsonStringValue value label ((limits.maxBinaryBytes * 4 + 2) / 3)
+      decodeBase64Url text limits.maxBinaryBytes
+
 private def fetchResponseValue (value : LeanWasm.Json.Value)
     (limits : CompletionDecodeLimits) : Except String FetchResponse := do
   let label := "host completion fetch response"
   let head ← fetchResponseHeadValue value label limits true
   let members ← jsonMembers value label
-  let bodyText ← jsonStringValue (← uniqueField members label "body")
-    (label ++ ".body") ((limits.maxBinaryBytes * 4 + 2) / 3)
-  let body ← decodeBase64Url bodyText limits.maxBinaryBytes
+  let body ← binaryValue (← uniqueField members label "body") (label ++ ".body") limits
   if isFilteredResponseType head.responseType && !body.isEmpty then
     throw s!"{label} exposes a body from a filtered Fetch response"
   return { head with body }
@@ -788,9 +819,7 @@ private def hostValue (value : LeanWasm.Json.Value) (limits : CompletionDecodeLi
       (← uniqueField members label "value") (label ++ ".value") limits.maxTextScalars)
   | "bytes" =>
     let members ← exactObject value label #["kind", "value"]
-    let encoded ← jsonStringValue (← uniqueField members label "value")
-      (label ++ ".value") ((limits.maxBinaryBytes * 4 + 2) / 3)
-    return .bytes (← decodeBase64Url encoded limits.maxBinaryBytes)
+    return .bytes (← binaryValue (← uniqueField members label "value") (label ++ ".value") limits)
   | "timestamp" =>
     let members ← exactObject value label #["kind", "nanoseconds"]
     return .timestamp (← uint64String

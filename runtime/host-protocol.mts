@@ -1,3 +1,4 @@
+import { packetBytes } from "./packet.mjs";
 import { HostProtocolError } from "./errors.mjs";
 import type { OpaqueHandle } from "./handles.mjs";
 import { parseStrictJson, StrictJsonError } from "./strict-json.mjs";
@@ -26,7 +27,7 @@ export type HostFetchOriginPolicyWire =
   | { readonly kind: "allowed"; readonly origins: readonly string[] }
   | { readonly kind: "any" };
 export type HostFetchBodyWire =
-  | { readonly kind: "buffered"; readonly bytes: string }
+  | { readonly kind: "buffered"; readonly bytes: Uint8Array }
   | { readonly kind: "stream"; readonly expectedBytes: string | null };
 export interface HostFetchLimitsWire {
   readonly requestBytes: string;
@@ -68,19 +69,19 @@ export type HostOperationWire =
   | { readonly kind: "sleep"; readonly milliseconds: string }
   | { readonly kind: "fetch"; readonly request: HostFetchRequestWire }
   | { readonly kind: "fetchOpen"; readonly request: HostFetchRequestWire }
-  | { readonly kind: "fetchWrite"; readonly transaction: OpaqueHandle; readonly chunk: string }
+  | { readonly kind: "fetchWrite"; readonly transaction: OpaqueHandle; readonly chunk: Uint8Array }
   | { readonly kind: "fetchFinish"; readonly transaction: OpaqueHandle }
   | { readonly kind: "fetchRead"; readonly transaction: OpaqueHandle; readonly maximumBytes: string }
   | { readonly kind: "fetchClose"; readonly transaction: OpaqueHandle }
-  | { readonly kind: "webSocketSend"; readonly socket: OpaqueHandle; readonly data: { readonly kind: "text" | "bytes"; readonly value: string } }
+  | { readonly kind: "webSocketSend"; readonly socket: OpaqueHandle; readonly data: { readonly kind: "text"; readonly value: string } | { readonly kind: "bytes"; readonly value: Uint8Array } }
   | { readonly kind: "webSocketClose"; readonly socket: OpaqueHandle; readonly code: number; readonly reason: string }
   | { readonly kind: "storageGet"; readonly area: StorageAreaWire; readonly key: string }
   | { readonly kind: "storageSet"; readonly area: StorageAreaWire; readonly key: string; readonly value: string }
   | { readonly kind: "storageRemove"; readonly area: StorageAreaWire; readonly key: string }
   | { readonly kind: "randomBytes"; readonly count: string }
-  | { readonly kind: "workerCall"; readonly worker: OpaqueHandle; readonly payload: string }
+  | { readonly kind: "workerCall"; readonly worker: OpaqueHandle; readonly payload: Uint8Array }
   | { readonly kind: "readFile"; readonly path: string }
-  | { readonly kind: "writeFile"; readonly path: string; readonly contents: string }
+  | { readonly kind: "writeFile"; readonly path: string; readonly contents: Uint8Array }
   | { readonly kind: "removeFile"; readonly path: string }
   | { readonly kind: "fileRead"; readonly file: OpaqueHandle; readonly offset: string; readonly maximumBytes: string }
   | { readonly kind: "fileRelease"; readonly file: OpaqueHandle }
@@ -102,7 +103,7 @@ export interface HostFetchResponseWire {
   readonly statusText: string;
   readonly responseType: FetchResponseTypeWire;
   readonly headers: readonly HostHeaderWire[];
-  readonly body: string;
+  readonly body: Uint8Array;
 }
 
 export type HostFetchResponseHeadWire = Omit<HostFetchResponseWire, "body">;
@@ -110,7 +111,7 @@ export type HostFetchResponseHeadWire = Omit<HostFetchResponseWire, "body">;
 export type HostValueWire =
   | { readonly kind: "unit" }
   | { readonly kind: "text"; readonly value: string }
-  | { readonly kind: "bytes"; readonly value: string }
+  | { readonly kind: "bytes"; readonly value: Uint8Array }
   | { readonly kind: "timestamp"; readonly nanoseconds: string }
   | { readonly kind: "fetchResponse"; readonly value: HostFetchResponseWire }
   | { readonly kind: "fetchResponseHead"; readonly value: HostFetchResponseHeadWire }
@@ -122,6 +123,7 @@ export type HostCompletionWire =
   | { readonly version: typeof HOST_PROTOCOL_VERSION; readonly requestId: string; readonly kind: "failure"; readonly error: HostFailureWire };
 
 export interface HostProtocolLimits {
+  readonly attachments?: readonly Uint8Array[];
   /** Maximum JSON document length in Unicode scalar values. */
   readonly maxJsonChars?: number;
   readonly maxBinaryBytes?: number;
@@ -130,6 +132,7 @@ export interface HostProtocolLimits {
 }
 
 interface RequiredLimits {
+  readonly attachments?: readonly Uint8Array[];
   readonly maxJsonChars: number;
   readonly maxBinaryBytes: number;
   readonly maxTextScalars: number;
@@ -157,6 +160,7 @@ function positive(value: number | undefined, fallback: number, label: string): n
 
 function resolveLimits(options: HostProtocolLimits): RequiredLimits {
   return {
+    ...(options.attachments === undefined ? {} : {attachments: options.attachments}),
     maxJsonChars: positive(options.maxJsonChars, DEFAULT_HOST_JSON_LIMIT, "maxJsonChars"),
     maxBinaryBytes: positive(options.maxBinaryBytes, DEFAULT_HOST_BINARY_LIMIT, "maxBinaryBytes"),
     maxTextScalars: positive(options.maxTextScalars, 1024 * 1024, "maxTextScalars"),
@@ -353,8 +357,7 @@ function fetchBody(value: unknown, options: RequiredLimits): HostFetchBodyWire {
   const kind = (value as Record<string, unknown>).kind;
   if (kind === "buffered") {
     const input = record(value, label, ["kind", "bytes"]);
-    const bytes = text(input.bytes, `${label}.bytes`, Math.ceil(options.maxBinaryBytes * 4 / 3));
-    decodeBase64Url(bytes, `${label}.bytes`, options.maxBinaryBytes);
+    const bytes = binaryValue(input.bytes, `${label}.bytes`, options);
     return Object.freeze({ kind, bytes });
   }
   if (kind === "stream") {
@@ -385,7 +388,7 @@ function fetchRequest(value: unknown, options: RequiredLimits): HostFetchRequest
     headerBytes: positiveSafeDecimal(limitsInput.headerBytes, `${label}.limits.headerBytes`),
   });
   const body = fetchBody(input.body, options);
-  if (body.kind === "buffered" && BigInt(decodeBase64Url(body.bytes).byteLength) > BigInt(limits.requestBytes)) {
+  if (body.kind === "buffered" && BigInt(body.bytes.byteLength) > BigInt(limits.requestBytes)) {
     throw new HostProtocolError(`${label}.body exceeds the request byte limit`);
   }
   if (body.kind === "stream" && body.expectedBytes !== null && BigInt(body.expectedBytes) > BigInt(limits.requestBytes)) {
@@ -447,8 +450,7 @@ function decodeOperation(value: unknown, options: RequiredLimits): HostOperation
     }
     case "fetchWrite": {
       const input = record(value, "host request operation", ["kind", "transaction", "chunk"]);
-      const chunk = text(input.chunk, "host request operation.chunk", Math.ceil(options.maxBinaryBytes * 4 / 3));
-      decodeBase64Url(chunk, "host request operation.chunk", options.maxBinaryBytes);
+      const chunk = binaryValue(input.chunk, "host request operation.chunk", options);
       return Object.freeze({ kind, transaction: handle(input.transaction, "host request operation.transaction"), chunk });
     }
     case "fetchFinish":
@@ -468,9 +470,10 @@ function decodeOperation(value: unknown, options: RequiredLimits): HostOperation
       const input = record(value, "host request operation", ["kind", "socket", "data"]);
       const data = record(input.data, "WebSocket data", ["kind", "value"]);
       if (data.kind !== "text" && data.kind !== "bytes") throw new HostProtocolError("WebSocket data kind is invalid");
-      const payload = text(data.value, "WebSocket data", data.kind === "bytes" ? Math.ceil(options.maxBinaryBytes * 4 / 3) : options.maxTextScalars);
-      if (data.kind === "bytes") decodeBase64Url(payload, "WebSocket bytes", options.maxBinaryBytes);
-      return Object.freeze({kind, socket: handle(input.socket, "WebSocket handle"), data: Object.freeze({kind: data.kind, value: payload})});
+      const payload = data.kind === "bytes"
+        ? {kind: "bytes" as const, value: binaryValue(data.value, "WebSocket bytes", options)}
+        : {kind: "text" as const, value: text(data.value, "WebSocket data", options.maxTextScalars)};
+      return Object.freeze({kind, socket: handle(input.socket, "WebSocket handle"), data: Object.freeze(payload)});
     }
     case "webSocketClose": {
       const input = record(value, "host request operation", ["kind", "socket", "code", "reason"]);
@@ -499,8 +502,7 @@ function decodeOperation(value: unknown, options: RequiredLimits): HostOperation
     }
     case "workerCall": {
       const input = record(value, "host request operation", ["kind", "worker", "payload"]);
-      const payload = text(input.payload, "host request operation.payload", Math.ceil(options.maxBinaryBytes * 4 / 3));
-      decodeBase64Url(payload, "host request operation.payload", options.maxBinaryBytes);
+      const payload = binaryValue(input.payload, "host request operation.payload", options);
       return Object.freeze({ kind, worker: handle(input.worker, "host request operation.worker"), payload });
     }
     case "readFile": { const input = record(value, "host request operation", ["kind", "path"]); return Object.freeze({ kind, path: text(input.path, "host request operation.path", 4096, false) }); }
@@ -517,8 +519,7 @@ function decodeOperation(value: unknown, options: RequiredLimits): HostOperation
     }
     case "writeFile": {
       const input = record(value, "host request operation", ["kind", "path", "contents"]);
-      const contents = text(input.contents, "host request operation.contents", Math.ceil(options.maxBinaryBytes * 4 / 3));
-      decodeBase64Url(contents, "host request operation.contents", options.maxBinaryBytes);
+      const contents = binaryValue(input.contents, "host request operation.contents", options);
       return Object.freeze({ kind, path: text(input.path, "host request operation.path", 4096, false), contents });
     }
     case "removeFile": { const input = record(value, "host request operation", ["kind", "path"]); return Object.freeze({ kind, path: text(input.path, "host request operation.path", 4096, false) }); }
@@ -615,9 +616,8 @@ function fetchResponseHead(value: unknown, options: RequiredLimits, body: boolea
 function fetchResponse(value: unknown, options: RequiredLimits): HostFetchResponseWire {
   const head = fetchResponseHead(value, options, true);
   const input = value as Record<string, unknown>;
-  const body = text(input.body, "host completion fetch response.body", Math.ceil(options.maxBinaryBytes * 4 / 3));
-  decodeBase64Url(body, "host completion fetch response.body", options.maxBinaryBytes);
-  if ((head.responseType === "error" || head.responseType === "opaque" || head.responseType === "opaqueredirect") && body !== "") {
+  const body = binaryValue(input.body, "host completion fetch response.body", options);
+  if ((head.responseType === "error" || head.responseType === "opaque" || head.responseType === "opaqueredirect") && body.byteLength !== 0) {
     throw new HostProtocolError("host completion filtered fetch response exposes a body");
   }
   return Object.freeze({ ...head, body });
@@ -634,8 +634,7 @@ function decodeHostValue(value: unknown, options: RequiredLimits): HostValueWire
     }
     case "bytes": {
       const input = record(value, "host completion value", ["kind", "value"]);
-      const body = text(input.value, "host completion value.value", Math.ceil(options.maxBinaryBytes * 4 / 3));
-      decodeBase64Url(body, "host completion value.value", options.maxBinaryBytes);
+      const body = binaryValue(input.value, "host completion value.value", options);
       return Object.freeze({ kind, value: body });
     }
     case "timestamp": {
@@ -689,7 +688,7 @@ export function decodeHostCompletion(value: unknown, optionsInput: HostProtocolL
 }
 
 export function encodeHostRequest(value: HostRequestWire, options: HostProtocolLimits = {}): string {
-  const encoded = JSON.stringify(decodeHostRequest(value, options));
+  const encoded = stringifyText(decodeHostRequest(value, options));
   const maximum = resolveLimits(options).maxJsonChars;
   if (scalarLength(encoded, "host request") > maximum) {
     throw new HostProtocolError(`host request exceeds ${maximum} Unicode scalar values`);
@@ -698,7 +697,7 @@ export function encodeHostRequest(value: HostRequestWire, options: HostProtocolL
 }
 
 export function encodeHostCompletion(value: HostCompletionWire, options: HostProtocolLimits = {}): string {
-  const encoded = JSON.stringify(decodeHostCompletion(value, options));
+  const encoded = stringifyText(decodeHostCompletion(value, options));
   const maximum = resolveLimits(options).maxJsonChars;
   if (scalarLength(encoded, "host completion") > maximum) {
     throw new HostProtocolError(`host completion exceeds ${maximum} Unicode scalar values`);
@@ -722,4 +721,23 @@ export function tryReadRequestId(value: unknown, maxJsonChars = DEFAULT_HOST_JSO
   } catch {
     return undefined;
   }
+}
+
+function binaryValue(value: unknown, label: string, options: RequiredLimits): Uint8Array {
+  if (options.attachments !== undefined) {
+    try { return packetBytes(value, options.attachments, options.maxBinaryBytes); }
+    catch (error) { throw new HostProtocolError(`${label} is not a valid packet byte field`, error); }
+  }
+  if (value instanceof Uint8Array) {
+    if (value.byteLength > options.maxBinaryBytes) throw new HostProtocolError(`${label} exceeds its byte limit`);
+    return value;
+  }
+  return decodeBase64Url(value, label, options.maxBinaryBytes);
+}
+
+/** Text-dispatcher compatibility encoding. New applications use binary packets. */
+export function stringifyText(value: unknown): string {
+  const encoded = JSON.stringify(value, (_key, item: unknown) => item instanceof Uint8Array ? encodeBase64Url(item) : item);
+  if (encoded === undefined) throw new TypeError("value is not JSON serializable");
+  return encoded;
 }

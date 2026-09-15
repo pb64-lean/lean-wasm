@@ -276,11 +276,17 @@ export class LeanApplicationWorkerConnection {
   get closed(): boolean { return this.#disposal !== undefined || this.#client.closed; }
 
   invokeText(source: string): Promise<string> {
+    if (this.manifest.dispatchType === "bytes") return Promise.reject(new WasmAbiError("call", "invokeText requires a text dispatcher"));
     if (typeof source !== "string") return Promise.reject(new TypeError("application worker input must be text"));
     if (hasUnpairedUtf16Surrogate(source)) {
       return Promise.reject(new WasmAbiError("call", "Lean call input contains an unpaired UTF-16 surrogate"));
     }
     return this.#client.call("invoke", encoder.encode(source)).then(bytes => decoder.decode(bytes));
+  }
+
+  invokeBytes(source: Uint8Array): Promise<Uint8Array> {
+    if (!(source instanceof Uint8Array)) return Promise.reject(new TypeError("worker input must be Uint8Array"));
+    return this.#client.call("invoke", source);
   }
 
   createClient<View = unknown, Output = unknown>(
@@ -291,7 +297,8 @@ export class LeanApplicationWorkerConnection {
       throw new WorkerProtocolError("application-created", "application worker accepts one resident application client");
     }
     this.#applicationCreated = true;
-    const application = new LeanApplicationClient<View, Output>(source => this.invokeText(source), provider, options);
+    const application = new LeanApplicationClient<View, Output>(this.manifest.dispatchType === "bytes"
+      ? {invokeBytes: source => this.invokeBytes(source)} : source => this.invokeText(source), provider, options);
     this.#application = application;
     return application;
   }

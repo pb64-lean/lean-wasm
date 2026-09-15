@@ -5,8 +5,8 @@ import Std.Data.HashMap
 import Std.Data.HashSet
 
 /-!
-Models, continuations, and event decoders remain in Lean behind a versioned `String → IO String`
-boundary.
+Models, continuations, and event decoders remain resident in Lean. Applications use binary
+packets; a text dispatcher is available for existing integrations.
 -/
 
 namespace LeanWasm.Application
@@ -16,8 +16,25 @@ def protocolVersion : UInt32 := 2
 structure Codec (α : Type) where
   encode : α → String
   decode : String → Except String α
+  encodeBinary : α → StateT (Array ByteArray) (Except String) String := fun value => do
+    let parsed ← LeanWasm.Json.Parser.parse (encode value)
+    return (LeanWasm.Packet.escapeJson parsed).encode
+  decodeBinary : String → Array ByteArray → Except String α := fun source _ => do
+    decode (← LeanWasm.Packet.plainJson (← LeanWasm.Json.Parser.parse source)).encode
 
 namespace Codec
+
+/-- Select binary decoding when the transport supplied an attachment table. -/
+def decodePayload (codec : Codec α) (source : String) (attachments : Option (Array ByteArray)) : Except String α :=
+  match attachments with
+  | none => codec.decode source
+  | some bytes => codec.decodeBinary source bytes
+
+/-- Both transports use the same typed codec; only packets retain byte attachments. -/
+def encodePayload (codec : Codec α) (value : α) (binary : Bool) :
+    StateT (Array ByteArray) (Except String) String :=
+  if binary then codec.encodeBinary value else pure (codec.encode value)
+
 
 def unit : Codec Unit where
   encode _ := "null"
@@ -38,6 +55,65 @@ def rawJson : Codec String where
   decode source := do
     let _ ← LeanWasm.Json.Parser.parse source
     pure source
+
+/-- Raw attachments in binary packets; canonical base64url in the explicit text transport. -/
+def bytes (maximumBytes : Nat := 64 * 1024 * 1024) : Codec ByteArray where
+  encode value := LeanWasm.Wire.jsonString (LeanWasm.Browser.Wire.base64Url value)
+  decode source := do
+    let .string value ← LeanWasm.Json.Parser.parse source | throw "Expected byte string"
+    LeanWasm.Browser.Wire.decodeBase64Url value maximumBytes
+  encodeBinary value := do
+    if value.size > maximumBytes then throw "Byte value exceeds its codec limit"
+    let attachments ← get
+    set (attachments.push value)
+    pure (LeanWasm.Packet.reference attachments.size)
+  decodeBinary source attachments := do
+    LeanWasm.Packet.bytes (← LeanWasm.Json.Parser.parse source) attachments maximumBytes
+
+/-- Adapt a codec to a domain type while retaining its binary representation. -/
+def map (codec : Codec α) (decode : α → Except String β) (encode : β → α) : Codec β where
+  encode value := codec.encode (encode value)
+  decode source := codec.decode source >>= decode
+  encodeBinary value := codec.encodeBinary (encode value)
+  decodeBinary source attachments := codec.decodeBinary source attachments >>= decode
+
+def array (element : Codec α) : Codec (Array α) where
+  encode values := "[" ++ String.intercalate "," (values.toList.map element.encode) ++ "]"
+  decode source := do
+    let .array values ← LeanWasm.Json.Parser.parse source | throw "Expected array"
+    values.mapM fun value => element.decode value.encode
+  encodeBinary values := do
+    let encoded ← values.mapM element.encodeBinary
+    return "[" ++ String.intercalate "," encoded.toList ++ "]"
+  decodeBinary source attachments := do
+    let .array values ← LeanWasm.Json.Parser.parse source | throw "Expected array"
+    values.mapM fun value => element.decodeBinary value.encode attachments
+
+def list (element : Codec α) : Codec (List α) :=
+  (array element).map (fun values => pure values.toList) List.toArray
+
+/-- Options are zero- or one-element arrays, preserving `some` even for nullable values. -/
+def option (element : Codec α) : Codec (Option α) :=
+  (array element).map (fun values => match values.toList with
+    | [] => pure none
+    | [value] => pure (some value)
+    | _ => throw "Expected zero or one option element")
+    (fun value => value.elim #[] (fun item => #[item]))
+
+def pair (left : Codec α) (right : Codec β) : Codec (α × β) where
+  encode value := "[" ++ left.encode value.1 ++ "," ++ right.encode value.2 ++ "]"
+  decode source := do
+    let .array values ← LeanWasm.Json.Parser.parse source | throw "Expected pair"
+    let [a, b] := values.toList | throw "Expected two pair elements"
+    pure (← left.decode a.encode, ← right.decode b.encode)
+  encodeBinary value := do
+    let a ← left.encodeBinary value.1
+    let b ← right.encodeBinary value.2
+    pure ("[" ++ a ++ "," ++ b ++ "]")
+  decodeBinary source attachments := do
+    let .array values ← LeanWasm.Json.Parser.parse source | throw "Expected pair"
+    let [a, b] := values.toList | throw "Expected two pair elements"
+    pure (← left.decodeBinary a.encode attachments, ← right.decodeBinary b.encode attachments)
 
 end Codec
 
@@ -116,11 +192,15 @@ def SubscriptionSource.encode : SubscriptionSource → String
   | .extension name payload => "{\"kind\":\"extension\",\"name\":" ++ LeanWasm.Wire.jsonString name ++
       ",\"payload\":" ++ LeanWasm.Wire.jsonString payload ++ "}"
 
+structure EventPayload where
+  source : String
+  attachments : Option (Array ByteArray) := none
+
 structure Subscription (Msg : Type) where
   key : String
   source : SubscriptionSource
   resourceScope : Option String := none
-  decode : Except LeanWasm.Browser.HostError String → Except String Msg
+  decode : Except LeanWasm.Browser.HostError EventPayload → Except String Msg
 
 namespace Subscription
 
@@ -185,6 +265,8 @@ structure Description (Model Init Msg View Output : Type) where
   maxSubscriptions : Nat := 4096
   maxRetainedBindings : Nat := 16384
   maxOutputsPerFrame : Nat := 1024
+  maxInputBytes : Nat := 64 * 1024 * 1024
+  maxFrameBytes : Nat := 64 * 1024 * 1024
   maxInputChars : Nat := 16 * 1024 * 1024
   maxFrameChars : Nat := 16 * 1024 * 1024
 
@@ -279,7 +361,8 @@ private def version (input : Members) : Except String Unit := do
   if received != protocolVersion.toNat then
     throw s!"unsupported application protocol version {received}"
 
-def Command.decode (source : String) (maxBindingIds : Nat) : Except String Command := do
+def Command.decode (source : String) (maxBindingIds : Nat)
+    (attachments : Option (Array ByteArray) := none) : Except String Command := do
   let value ← LeanWasm.Json.Parser.parse source
   let preliminary ← members value "application command"
   let kind ← text (← field preliminary "application command" "kind")
@@ -323,7 +406,7 @@ def Command.decode (source : String) (maxBindingIds : Nat) : Except String Comma
       "application command.bindingIds" maxBindingIds))
   | "complete" =>
     let encoded := (← field input "application command" "completion").encode
-    pure (.complete session (← LeanWasm.Browser.Wire.HostCompletion.decode encoded))
+    pure (.complete session (← LeanWasm.Browser.Wire.HostCompletion.decode encoded { attachments }))
   | "dispose" => pure (.dispose session)
   | _ => throw "unreachable application command kind"
 
@@ -350,7 +433,7 @@ private structure Binding (Msg : Type) where
   lifetimeId : UInt64
   key : String
   once : Bool
-  decode : Except LeanWasm.Browser.HostError String → Except String Msg
+  decode : Except LeanWasm.Browser.HostError EventPayload → Except String Msg
 
 private structure SubscriptionLifetime where
   key : String
@@ -399,7 +482,7 @@ private def completionId : LeanWasm.Browser.HostCompletion → UInt64
 
 private structure Prepared (Model Msg : Type) where
   live : Live Model Msg
-  encoded : String
+  encoded : LeanWasm.Packet.Payload
 
 private def boolJson (value : Bool) : String := if value then "true" else "false"
 
@@ -453,7 +536,7 @@ private def encodeResourceScope (scope : ResourceScope) : String :=
     ",\"parent\":" ++ optionalKeyJson scope.parent ++ "}"
 
 private def prepare (description : Description Model Init Msg View Output)
-    (previous : Live Model Msg) (transition : Transition Model Msg Output) : Except String
+    (previous : Live Model Msg) (transition : Transition Model Msg Output) (binary : Bool := false) : Except String
     (Prepared Model Msg) := do
   if transition.outputs.size > description.maxOutputsPerFrame then
     throw s!"transition exceeds {description.maxOutputsPerFrame} outputs"
@@ -474,6 +557,7 @@ private def prepare (description : Description Model Init Msg View Output)
 
   let mut nextRequestId := previous.nextRequestId
   let mut requests : Array String := #[]
+  let mut attachments : Array ByteArray := #[]
   let mut seenEffects : Array String := #[]
   for effect in transition.effects do
     if effect.key.isEmpty || effect.key.length > 256 then throw "effect key has an invalid length"
@@ -488,12 +572,14 @@ private def prepare (description : Description Model Init Msg View Output)
       throw s!"application exceeds {description.maxPendingEffects} pending effects"
     let requestId := nextRequestId
     nextRequestId ← nextId nextRequestId "effect request ID"
-    let request ← LeanWasm.Browser.Wire.HostRequest.encode {
-      requestId
-      scope := previous.scope
-      call := effect.call
-    }
-    requests := requests.push ((request.dropEnd 1).toString ++
+    let hostRequest : LeanWasm.Browser.HostRequest := {requestId, scope := previous.scope, call := effect.call}
+    let request ← if binary then do
+      let packet ← LeanWasm.Browser.Wire.HostRequest.encodePacket hostRequest attachments
+      pure packet
+    else do
+      pure { source := ← LeanWasm.Browser.Wire.HostRequest.encode hostRequest }
+    attachments := request.attachments
+    requests := requests.push ((request.source.dropEnd 1).toString ++
       ",\"resourceScope\":" ++ optionalKeyJson effect.resourceScope ++ "}")
     pending := pending.push {
       requestId, key := effect.key, resourceScope := effect.resourceScope, resume := effect.resume
@@ -536,11 +622,13 @@ private def prepare (description : Description Model Init Msg View Output)
   if bindings.size > description.maxRetainedBindings then
     throw s!"application exceeds {description.maxRetainedBindings} retained event bindings"
 
-  let view := description.viewCodec.encode (← description.view transition.model)
+  let (view, viewAttachments) ← (description.viewCodec.encodePayload (← description.view transition.model) binary).run attachments
+  attachments := viewAttachments
   validateJson view "application view"
   let mut outputs : Array String := #[]
   for output in transition.outputs do
-    let encoded := description.outputCodec.encode output
+    let (encoded, outputAttachments) ← (description.outputCodec.encodePayload output binary).run attachments
+    attachments := outputAttachments
     validateJson encoded "application output"
     outputs := outputs.push encoded
 
@@ -558,6 +646,11 @@ private def prepare (description : Description Model Init Msg View Output)
       ",\"outputs\":[" ++ String.intercalate "," outputs.toList ++ "]}"
   if encoded.length > description.maxFrameChars then
     throw s!"application frame exceeds {description.maxFrameChars} Unicode scalar values"
+  let packetSize := 12 + attachments.size * 4 + encoded.utf8ByteSize +
+    attachments.foldl (fun size bytes => size + bytes.size) 0
+  if binary && attachments.size > 4096 then throw "application frame exceeds its attachment limit"
+  if binary && (packetSize > description.maxFrameBytes || packetSize > 4294967295) then
+    throw "application frame exceeds its binary packet limit"
   pure {
     live := {
       previous with
@@ -571,15 +664,15 @@ private def prepare (description : Description Model Init Msg View Output)
       currentBindingIds
       subscriptions := lifetimes
     }
-    encoded
+    encoded := { source := encoded, attachments }
   }
 
 private def requireSession (live : Live Model Msg) (received : String) : Except String Unit :=
   if live.session == received then pure () else throw "application session does not match"
 
 private def updateAndPrepare (runtime : Runtime Model Init Msg View Output)
-    (live : Live Model Msg) (message : Msg) : Except String (Prepared Model Msg) := do
-  prepare runtime.description live (← runtime.description.update live.model message)
+    (live : Live Model Msg) (message : Msg) (binary : Bool) : Except String (Prepared Model Msg) := do
+  prepare runtime.description live (← runtime.description.update live.model message) binary
 
 private def disposedFrame (live : Live Model Msg) : String :=
   let cancellations := live.pending.toList.map
@@ -589,28 +682,29 @@ private def disposedFrame (live : Live Model Msg) : String :=
     ",\"cancellations\":[" ++ String.intercalate "," cancellations ++ "]}"
 
 private def Runtime.process (runtime : Runtime Model Init Msg View Output)
-    (command : Wire.Command) : IO (Except String String) := do
+    (command : Wire.Command) (attachments : Option (Array ByteArray) := none) : IO (Except String LeanWasm.Packet.Payload) := do
+  let binary := attachments.isSome
   let state ← runtime.state.get
   match command, state with
   | .initialize session scope payload, .empty nextRequestId nextBindingId =>
-    match runtime.description.initCodec.decode payload.encode >>= runtime.description.init with
+    match runtime.description.initCodec.decodePayload payload.encode attachments >>= runtime.description.init with
     | .error message => pure (.error message)
     | .ok transition =>
       let base : Live Model Msg := {
         session, scope, model := transition.model, revision := 0,
         nextRequestId, nextBindingId
       }
-      match prepare runtime.description base transition with
+      match prepare runtime.description base transition binary with
       | .error message => pure (.error message)
       | .ok prepared =>
         runtime.state.set (.live prepared.live)
         pure (.ok prepared.encoded)
   | .initialize _ _ _, .live _ => pure (.error "application is already initialized")
   | .dispatch session payload, .live live =>
-    match requireSession live session >>= fun _ => runtime.description.messageCodec.decode payload.encode with
+    match requireSession live session >>= fun _ => runtime.description.messageCodec.decodePayload payload.encode attachments with
     | .error message => pure (.error message)
     | .ok message =>
-      match updateAndPrepare runtime live message with
+      match updateAndPrepare runtime live message binary with
       | .error message => pure (.error message)
       | .ok prepared =>
         runtime.state.set (.live prepared.live)
@@ -632,12 +726,12 @@ private def Runtime.process (runtime : Runtime Model Init Msg View Output)
               if lifetime.id == binding.lifetimeId then { lifetime with consumed := true }
               else lifetime }
         else live
-        match binding.decode (payload.map LeanWasm.Json.Value.encode) with
+        match binding.decode (payload.map fun value => {source := value.encode, attachments}) with
         | .error message =>
           if binding.once then runtime.state.set (.live live)
           pure (.error message)
         | .ok message =>
-          match updateAndPrepare runtime live message with
+          match updateAndPrepare runtime live message binary with
           | .error message =>
             if binding.once then runtime.state.set (.live live)
             pure (.error message)
@@ -656,7 +750,7 @@ private def Runtime.process (runtime : Runtime Model Init Msg View Output)
         runtime.state.set (.live {
           live with bindings := live.bindings.filter (fun binding => !bindingIds.contains binding.bindingId)
         })
-        pure (.ok (Wire.released live.session))
+        pure (.ok {source := Wire.released live.session})
   | .complete session completion, .live live =>
     match requireSession live session with
     | .error message => pure (.error message)
@@ -673,7 +767,7 @@ private def Runtime.process (runtime : Runtime Model Init Msg View Output)
           runtime.state.set (.live consumed)
           pure (.error message)
         | .ok message =>
-          match updateAndPrepare runtime consumed message with
+          match updateAndPrepare runtime consumed message binary with
           | .error message =>
             runtime.state.set (.live consumed)
             pure (.error message)
@@ -687,7 +781,7 @@ private def Runtime.process (runtime : Runtime Model Init Msg View Output)
       -- IDs remain monotone across sessions, preventing delayed events or completions from a
       -- disposed session from colliding even if a caller reuses its opaque session string.
       runtime.state.set (.empty live.nextRequestId live.nextBindingId)
-      pure (.ok (disposedFrame live))
+      pure (.ok {source := disposedFrame live})
   | .dispatch _ _, .empty _ _ | .event _ _ _ _, .empty _ _ | .release _ _, .empty _ _ |
       .complete _ _, .empty _ _ | .dispose _, .empty _ _ =>
     pure (.error "application is not initialized")
@@ -701,15 +795,34 @@ def Runtime.dispatch (runtime : Runtime Model Init Msg View Output) (input : Str
     | .error message => pure (Wire.error "protocol" message)
     | .ok command =>
       match ← runtime.process command with
-      | .ok response => pure response
+      | .ok response => pure response.source
       | .error message => pure (Wire.error "application" message)
+
+/-- Process a packet without converting its binary attachments to text. -/
+def Runtime.dispatchBytes (runtime : Runtime Model Init Msg View Output) (input : ByteArray) : IO ByteArray := do
+  let response ← match LeanWasm.Packet.decode input runtime.description.maxInputBytes with
+    | .error message => pure {source := Wire.error "protocol" message}
+    | .ok packet =>
+      if packet.source.length > runtime.description.maxInputChars then
+        pure {source := Wire.error "limit" "application command exceeds its metadata limit"}
+      else
+        match Wire.Command.decode packet.source runtime.description.maxSubscriptions (some packet.attachments) with
+        | .error message => pure {source := Wire.error "protocol" message}
+        | .ok command =>
+          match ← runtime.process command (some packet.attachments) with
+          | .ok response => pure response
+          | .error message => pure {source := Wire.error "application" message}
+  match LeanWasm.Packet.encode response runtime.description.maxFrameBytes with
+  | .ok bytes => pure bytes
+  | .error message => throw (IO.userError message)
 
 /-- A type-erased entry point suitable for a generated Wasm export. -/
 structure Dispatcher where
   dispatch : String → IO String
+  dispatchBytes : ByteArray → IO ByteArray
 
 def Runtime.createDispatcher (description : Description Model Init Msg View Output) : IO Dispatcher := do
   let runtime ← Runtime.create description
-  pure { dispatch := runtime.dispatch }
+  pure { dispatch := runtime.dispatch, dispatchBytes := runtime.dispatchBytes }
 
 end LeanWasm.Application

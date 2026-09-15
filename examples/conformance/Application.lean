@@ -27,3 +27,75 @@ def dispatch (source : String) : IO String := do
   current.dispatch source
 
 end LeanWasm.Conformance.Application
+
+namespace LeanWasm.Conformance.Application
+
+@[export lean_wasm_application_conformance_bytes]
+def dispatchBytes (source : ByteArray) : IO ByteArray := do
+  let some current ← dispatcher.get | throw (IO.userError "The application runtime is unavailable")
+  current.dispatchBytes source
+
+@[export lean_wasm_byte_array_echo]
+def echoBytes (source : ByteArray) : ByteArray := source
+
+private def binaryDescription : LeanWasm.Application.Description Nat Unit ByteArray Nat Unit where
+  initCodec := .unit
+  messageCodec := {encode := fun _ => "null", decode := fun _ => .error "Use the typed completion"}
+  viewCodec := .json Nat
+  outputCodec := .unit
+  init _ := .ok {model := 0, effects := #[{
+    key := "read"
+    call := .randomBytes (1024 * 1024)
+    resume := fun completion => match completion with
+      | .success _ (.bytes bytes) => .ok bytes
+      | _ => .error "Expected random bytes"
+  }]}
+  update model bytes := if bytes.isEmpty then .ok (.pure model) else .ok {
+    model := bytes.size
+    effects := #[{
+      key := "write"
+      call := .writeFile "/bytes.bin" bytes
+      resume := fun completion => match completion with
+        | .success _ .unit => .ok ByteArray.empty
+        | _ => .error "Expected file write completion"
+    }]
+  }
+  view := .ok
+
+initialize binaryDispatcher : IO.Ref (Option LeanWasm.Application.Dispatcher) ← IO.mkRef none
+initialize binaryDispatcherReady : Unit ← do
+  binaryDispatcher.set (some (← LeanWasm.Application.Runtime.createDispatcher binaryDescription))
+
+@[export lean_wasm_binary_application_dispatch]
+def dispatchBinaryApplication (source : ByteArray) : IO ByteArray := do
+  let some current ← binaryDispatcher.get | throw (IO.userError "The binary application runtime is unavailable")
+  current.dispatchBytes source
+
+private structure Payload where
+  chunks : Array (Option (ByteArray × String))
+  metadata : String
+
+private def payloadCodec : LeanWasm.Application.Codec Payload :=
+  (LeanWasm.Application.Codec.pair
+    (.array (.option (.pair .bytes (.json String)))) .rawJson).map
+    (fun value => pure ⟨value.1, value.2⟩) (fun value => (value.chunks, value.metadata))
+
+private def codecDescription : LeanWasm.Application.Description Payload Payload Payload Payload Payload where
+  initCodec := payloadCodec
+  messageCodec := payloadCodec
+  viewCodec := payloadCodec
+  outputCodec := payloadCodec
+  init value := .ok {model := value, outputs := #[value]}
+  update _ value := .ok {model := value, outputs := #[value]}
+  view := .ok
+
+initialize codecDispatcher : IO.Ref (Option LeanWasm.Application.Dispatcher) ← IO.mkRef none
+initialize codecDispatcherReady : Unit ← do
+  codecDispatcher.set (some (← LeanWasm.Application.Runtime.createDispatcher codecDescription))
+
+@[export lean_wasm_codec_application_dispatch]
+def dispatchCodecApplication (source : ByteArray) : IO ByteArray := do
+  let some current ← codecDispatcher.get | throw (IO.userError "The codec application runtime is unavailable")
+  current.dispatchBytes source
+
+end LeanWasm.Conformance.Application

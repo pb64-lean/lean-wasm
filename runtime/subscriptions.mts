@@ -1,5 +1,4 @@
 import { CapabilityError, HandleError } from "./errors.mjs";
-import { encodeBase64Url } from "./host-protocol.mjs";
 import type { HostFailureWire } from "./host-protocol.mjs";
 import type { OpaqueHandle, OpaqueHandleTable } from "./handles.mjs";
 import { ResourceScope } from "./scope.mjs";
@@ -140,7 +139,7 @@ export function startBrowserSubscription(
               const data = event.data instanceof Blob ? await event.data.arrayBuffer() : event.data;
               if (!(data instanceof ArrayBuffer)) throw new TypeError("WebSocket message is not text or binary data");
               if (data.byteLength > maximumBytes) throw new CapabilityError("websocket", "limit", "WebSocket message exceeds its byte limit");
-              send({ kind: "message", data: { kind: "bytes", value: encodeBase64Url(new Uint8Array(data)) } });
+              send({ kind: "message", data: { kind: "bytes", value: new Uint8Array(data) } });
             }
           }).catch(error => failed({ code: error instanceof CapabilityError && error.code === "limit" ? "limit" : "hostException", message: String(error) }));
         };

@@ -178,10 +178,50 @@ lean_wasm_binary(
     uses_lean_api = False,
 )
 
+lean_wasm_binary(
+    name = "application_bytes_wasm",
+    lean = ":application",
+    entry_module = "Application",
+    dispatch_function = "lean_wasm_application_conformance_bytes",
+    dispatch_mode = "io",
+    dispatch_type = "bytes",
+    uses_lean_api = False,
+)
+
+lean_wasm_binary(
+    name = "byte_echo_wasm",
+    lean = ":application",
+    entry_module = "Application",
+    dispatch_function = "lean_wasm_byte_array_echo",
+    dispatch_mode = "pure",
+    dispatch_type = "bytes",
+    uses_lean_api = False,
+)
+
+lean_wasm_binary(
+    name = "binary_application_wasm",
+    lean = ":application",
+    entry_module = "Application",
+    dispatch_function = "lean_wasm_binary_application_dispatch",
+    dispatch_mode = "io",
+    dispatch_type = "bytes",
+    uses_lean_api = False,
+)
+
+lean_wasm_binary(
+    name = "codec_application_wasm",
+    lean = ":application",
+    entry_module = "Application",
+    dispatch_function = "lean_wasm_codec_application_dispatch",
+    dispatch_mode = "io",
+    dispatch_type = "bytes",
+    uses_lean_api = False,
+)
+
 ts_project(
     name = "application_browser_test_ts",
     testonly = True,
-    srcs = ["application.browser.test.mts", "application-worker.mts"],
+    srcs = ["application.browser.test.mts", "application-worker.mts", "binary.browser.test.mts"],
     declaration = True,
     extends = "//:tsconfig",
     transpiler = "tsc",
@@ -203,6 +243,23 @@ browser_test(
         "async-timer.html",
         ":application_browser_test_ts",
         ":application_wasm",
+        "//runtime",
+        "//testing:browser",
+        "//testing:static_server",
+    ],
+)
+
+browser_test(
+    name = "binary_browser_test",
+    size = "medium",
+    src = "binary.browser.test.mjs",
+    data = [
+        "async-timer.html",
+        ":application_browser_test_ts",
+        ":application_bytes_wasm",
+        ":byte_echo_wasm",
+        ":binary_application_wasm",
+        ":codec_application_wasm",
         "//runtime",
         "//testing:browser",
         "//testing:static_server",

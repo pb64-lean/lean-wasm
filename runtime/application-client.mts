@@ -1,3 +1,5 @@
+import { decodePacket, encodeJsonPacket } from "./packet.mjs";
+import { stringifyText } from "./host-protocol.mjs";
 import type { ResourceScope } from "./scope.mjs";
 import type { SubscriptionEnvironment } from "./subscriptions.mjs";
 import { snapshotBrowserEvent } from "./event-snapshot.mjs";
@@ -26,7 +28,9 @@ import type {
   ApplicationSubscriptionWire,
 } from "./application-protocol.mjs";
 
-export type ApplicationInvoke = (request: string) => Promise<string>;
+export type ApplicationInvoke = ((request: string) => Promise<string>) | {
+  invokeBytes(request: Uint8Array): Uint8Array | Promise<Uint8Array>;
+};
 
 export interface LeanApplicationClientOptions<View = unknown, Output = unknown>
     extends ApplicationProtocolLimits {
@@ -94,6 +98,7 @@ export function snapshotApplicationEvent(event: Event, target?: Element): Browse
  */
 export class LeanApplicationClient<View = unknown, Output = unknown> {
   readonly #invoke: ApplicationInvoke;
+  readonly #encode: (value: unknown) => string | Uint8Array;
   readonly #provider: BrowserEffectProvider;
   readonly #options: LeanApplicationClientOptions<View, Output>;
   readonly #session: string;
@@ -121,7 +126,9 @@ export class LeanApplicationClient<View = unknown, Output = unknown> {
     provider: BrowserEffectProvider,
     options: LeanApplicationClientOptions<View, Output> = {},
   ) {
-    if (typeof invoke !== "function") throw new TypeError("application invoke must be a function");
+    if (typeof invoke !== "function" && (invoke === null || typeof invoke !== "object" || typeof invoke.invokeBytes !== "function")) {
+      throw new TypeError("application invoke must be a text function or a byte dispatcher");
+    }
     this.#maxQueuedCommands = options.maxQueuedCommands ?? 1024;
     this.#maxWaitingCompletions = options.maxWaitingCompletions ?? 1024;
     if (!Number.isSafeInteger(this.#maxQueuedCommands) || this.#maxQueuedCommands <= 0) {
@@ -131,6 +138,7 @@ export class LeanApplicationClient<View = unknown, Output = unknown> {
       throw new RangeError("maxWaitingCompletions must be a positive safe integer");
     }
     this.#invoke = invoke;
+    this.#encode = typeof invoke === "function" ? stringifyText : encodeJsonPacket;
     this.#provider = provider;
     this.#options = options;
     this.#session = options.session ?? newSession();
@@ -157,9 +165,12 @@ export class LeanApplicationClient<View = unknown, Output = unknown> {
     if (this.#initialized || this.#disposing || this.#disposed) {
       return Promise.reject(new ApplicationQueueError("disposed", "application cannot be initialized in its current state"));
     }
+    let command: string | Uint8Array;
+    try { command = encodeInitializeCommand(this.#session, this.#scope, payload, this.#encode); }
+    catch (error) { return Promise.reject(error); }
     return this.#enqueue(async () => {
       if (this.#initialized) throw new ApplicationProtocolError("malformed", "application is already initialized");
-      const response = await this.#call(encodeInitializeCommand(this.#session, this.#scope, payload));
+      const response = await this.#call(command);
       if (response.kind !== "frame") throw new ApplicationProtocolError("malformed", "initialize did not return a frame");
       if (this.#disposing || this.#disposed) throw new ApplicationQueueError("disposed", "application was disposed");
       this.#initialized = true;
@@ -172,8 +183,11 @@ export class LeanApplicationClient<View = unknown, Output = unknown> {
     if (!this.#initialized || this.#disposing || this.#disposed) {
       return Promise.reject(new ApplicationQueueError("disposed", "application is not accepting messages"));
     }
+    let command: string | Uint8Array;
+    try { command = encodeDispatchCommand(this.#session, payload, this.#encode); }
+    catch (error) { return Promise.reject(error); }
     return this.#enqueue(async () => {
-      const response = await this.#call(encodeDispatchCommand(this.#session, payload));
+      const response = await this.#call(command);
       if (response.kind !== "frame") throw new ApplicationProtocolError("malformed", "dispatch did not return a frame");
       await this.#acceptFrame(response);
       return response;
@@ -193,7 +207,7 @@ export class LeanApplicationClient<View = unknown, Output = unknown> {
     try {
       if (this.#initialized) {
         await this.#enqueue(async () => {
-          const response = await this.#call(encodeDisposeCommand(this.#session));
+          const response = await this.#call(encodeDisposeCommand(this.#session, this.#encode));
           if (response.kind !== "disposed") {
             throw new ApplicationProtocolError("malformed", "dispose did not return a disposed response");
           }
@@ -263,9 +277,20 @@ export class LeanApplicationClient<View = unknown, Output = unknown> {
     });
   }
 
-  async #call(request: string): Promise<ApplicationResponse<View, Output>> {
-    const source = await this.#invoke(request);
-    const response = decodeApplicationResponse<View, Output>(source, this.#options);
+  async #call(request: string | Uint8Array): Promise<ApplicationResponse<View, Output>> {
+    let source: string;
+    let attachments: readonly Uint8Array[] | undefined;
+    if (typeof this.#invoke === "function") {
+      if (typeof request !== "string") throw new TypeError("text application received a binary command");
+      source = await this.#invoke(request);
+    } else {
+      if (!(request instanceof Uint8Array)) throw new TypeError("binary application received a text command");
+      const packet = decodePacket(await this.#invoke.invokeBytes(request));
+      source = packet.metadata;
+      attachments = packet.attachments;
+    }
+    const response = decodeApplicationResponse<View, Output>(source, {...this.#options,
+      ...(attachments === undefined ? {} : {attachments})});
     if (response.kind === "error") {
       throw new ApplicationProtocolError("remote", `${response.code}: ${response.message}`);
     }
@@ -375,7 +400,7 @@ export class LeanApplicationClient<View = unknown, Output = unknown> {
       if (this.#effects.get(requestId) !== token || this.#disposing || this.#disposed) return;
       this.#effects.delete(requestId);
       this.#effectScopes.delete(requestId);
-      const response = await this.#call(encodeCompletionCommand(this.#session, completion));
+      const response = await this.#call(encodeCompletionCommand(this.#session, completion, this.#encode));
       if (response.kind !== "frame") throw new ApplicationProtocolError("malformed", "completion did not return a frame");
       await this.#acceptFrame(response);
     }, true);
@@ -384,7 +409,7 @@ export class LeanApplicationClient<View = unknown, Output = unknown> {
   #releaseBindings(bindingIds: readonly string[]): void {
     if (bindingIds.length === 0 || this.#disposing || this.#disposed) return;
     void this.#enqueue(async () => {
-      const response = await this.#call(encodeReleaseCommand(this.#session, bindingIds));
+      const response = await this.#call(encodeReleaseCommand(this.#session, bindingIds, this.#encode));
       if (response.kind !== "released") {
         throw new ApplicationProtocolError("malformed", "binding release did not return an acknowledgement");
       }
@@ -476,7 +501,7 @@ export class LeanApplicationClient<View = unknown, Output = unknown> {
         }
         void this.#enqueue(async () => {
           const response = await this.#call(encodeEventCommand(
-            this.#session, source.bindingId, source.generation, snapshot,
+            this.#session, source.bindingId, source.generation, snapshot, this.#encode,
           ));
           if (response.kind !== "frame") throw new ApplicationProtocolError("malformed", "event did not return a frame");
           await this.#acceptFrame(response);
@@ -521,8 +546,8 @@ export class LeanApplicationClient<View = unknown, Output = unknown> {
   }
 
   #subscriptionEvent(source: ApplicationSubscriptionWire, payload: unknown): void {
-    let command: string;
-    try { command = encodeEventCommand(this.#session, source.bindingId, source.generation, payload); }
+    let command: string | Uint8Array;
+    try { command = encodeEventCommand(this.#session, source.bindingId, source.generation, payload, this.#encode); }
     catch (error) { this.#subscriptionError(source, error); return; }
     void this.#enqueue(async () => {
       const response = await this.#call(command);
@@ -538,6 +563,7 @@ export class LeanApplicationClient<View = unknown, Output = unknown> {
         error !== null && typeof error === "object" && "code" in error && "message" in error
           ? error as import("./host-protocol.mjs").HostFailureWire
           : { code: "unavailable", message: error instanceof Error ? error.message : String(error) },
+        this.#encode,
       ));
       if (response.kind !== "frame") throw new ApplicationProtocolError("malformed", "subscription failure did not return a frame");
       await this.#acceptFrame(response);

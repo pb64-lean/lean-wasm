@@ -7,6 +7,7 @@ lean_library(
     srcs = [
         "Browser.lean",
         "Json.lean",
+        "Packet.lean",
         "Protocol.lean",
     ],
     strip_module_prefix = "lean",

@@ -6,7 +6,7 @@ import { createDomCapability } from "./dom.mjs";
 import { BrowserEffectProvider, combineBrowserHostModules } from "./effect-provider.mjs";
 import type { HostExtension } from "./effect-provider.mjs";
 import { CapabilityError } from "./errors.mjs";
-import { decodeBase64Url, decodeHostCompletion, encodeBase64Url } from "./host-protocol.mjs";
+import { decodeHostCompletion } from "./host-protocol.mjs";
 import type { HostFetchPolicyWire, HostFetchRequestWire, HostOperationWire, HostRequestWire } from "./host-protocol.mjs";
 
 function request(scope: HostRequestWire["scope"], requestId: string, operation: HostOperationWire): HostRequestWire {
@@ -23,7 +23,7 @@ function fetchRequest(changes: Partial<HostFetchRequestWire> = {}): HostFetchReq
     method: "GET",
     version: "HTTP/1.1",
     headers: [],
-    body: { kind: "buffered", bytes: "" },
+    body: { kind: "buffered", bytes: new Uint8Array() },
     authentication: { kind: "anonymous" },
     credentials: "omit",
     redirect: "error",
@@ -160,7 +160,7 @@ test("the effect provider executes a binary fetch and returns a typed completion
       url: "https://example.test/start",
       method: "POST",
       headers: [{ name: "content-type", value: "application/octet-stream" }],
-      body: { kind: "buffered", bytes: encodeBase64Url(Uint8Array.of(72, 105)) },
+      body: { kind: "buffered", bytes: Uint8Array.of(72, 105) },
     }),
   }));
   assert.deepEqual(receivedBody, Uint8Array.of(72, 105));
@@ -169,7 +169,7 @@ test("the effect provider executes a binary fetch and returns a typed completion
     assert.equal(completion.value.kind, "fetchResponse");
     if (completion.value.kind === "fetchResponse") {
       assert.equal(completion.value.value.status, 201);
-      assert.deepEqual(decodeBase64Url(completion.value.value.body), Uint8Array.of(0, 1, 254, 255));
+      assert.deepEqual(completion.value.value.body, Uint8Array.of(0, 1, 254, 255));
     }
   }
   const json = await provider.handleJson(JSON.stringify(request(scope, "2", { kind: "fetch", request: fetchRequest({
@@ -221,7 +221,7 @@ test("Fetch transactions expose backpressured chunks and release scope-owned han
   const transaction = opened.value.value;
 
   assert.equal((await provider.handle(request(scope, "51", {
-    kind: "fetchWrite", transaction, chunk: encodeBase64Url(Uint8Array.of(1, 2, 3)),
+    kind: "fetchWrite", transaction, chunk: Uint8Array.of(1, 2, 3),
   }))).kind, "success");
   assert.deepEqual(writes, [Uint8Array.of(1, 2, 3)]);
   const finished = await provider.handle(request(scope, "52", { kind: "fetchFinish", transaction }));
@@ -236,12 +236,12 @@ test("Fetch transactions expose backpressured chunks and release scope-owned han
   const first = await provider.handle(request(scope, "53", { kind: "fetchRead", transaction, maximumBytes: "2" }));
   assert.equal(first.kind, "success");
   if (first.kind === "success" && first.value.kind === "bytes") {
-    assert.deepEqual(decodeBase64Url(first.value.value), Uint8Array.of(5, 6));
+    assert.deepEqual(first.value.value, Uint8Array.of(5, 6));
   }
   const second = await provider.handle(request(scope, "54", { kind: "fetchRead", transaction, maximumBytes: "2" }));
   assert.equal(second.kind, "success");
   if (second.kind === "success" && second.value.kind === "bytes") {
-    assert.deepEqual(decodeBase64Url(second.value.value), Uint8Array.of(7));
+    assert.deepEqual(second.value.value, Uint8Array.of(7));
   }
   assert.deepEqual(await provider.handle(request(scope, "55", { kind: "fetchRead", transaction, maximumBytes: "2" })), {
     version: 2, requestId: "55", kind: "success", value: { kind: "unit" },
@@ -300,7 +300,7 @@ test("the effect provider sends GET without a body and rejects a nonempty GET bo
   assert.equal(get.kind, "success");
   assert.equal(receivedBody, undefined);
   const invalid = await provider.handle(request(scope, "4", { kind: "fetch", request: fetchRequest({
-    url: "https://example.test/get", method: "GET", body: { kind: "buffered", bytes: "AQ" },
+    url: "https://example.test/get", method: "GET", body: { kind: "buffered", bytes: Uint8Array.of(1) },
   }) }));
   assert.equal(invalid.kind, "failure");
   if (invalid.kind === "failure") assert.equal(invalid.error.code, "malformed");
@@ -371,7 +371,7 @@ test("Fetch policy retries a response body transport failure", async () => {
   assert.equal(attempts, 2);
   assert.equal(completion.kind, "success");
   if (completion.kind === "success" && completion.value.kind === "fetchResponse") {
-    assert.deepEqual(decodeBase64Url(completion.value.value.body), new Uint8Array([7, 8, 9]));
+    assert.deepEqual(completion.value.value.body, new Uint8Array([7, 8, 9]));
   }
   await provider.dispose();
 });
@@ -566,7 +566,7 @@ test("storage removal and virtual-file mutations return unit and preserve bytes"
     kind: "storageRemove", area: "session", key: "draft",
   }));
   const wroteFile = await provider.handle(request(scope, "12", {
-    kind: "writeFile", path: "/draft.bin", contents: encodeBase64Url(Uint8Array.of(0, 1, 254, 255)),
+    kind: "writeFile", path: "/draft.bin", contents: Uint8Array.of(0, 1, 254, 255),
   }));
   const removedFile = await provider.handle(request(scope, "13", {
     kind: "removeFile", path: "/draft.bin",
@@ -776,10 +776,43 @@ test("host modules configure browser authentication without replacing Fetch", as
   }) }));
   assert.equal(completion.kind, "success");
   if (completion.kind === "success" && completion.value.kind === "fetchResponse") {
-    assert.equal(new TextDecoder().decode(decodeBase64Url(completion.value.value.body)), "Bearer read");
+    assert.equal(new TextDecoder().decode(completion.value.value.body), "Bearer read");
   } else assert.fail("expected Fetch response");
   await provider.dispose();
   assert.throws(() => combineBrowserHostModules([
     { browserOptions: { maxFetchBytes: 1 } }, { browserOptions: { maxFetchBytes: 2 } },
   ]), /duplicate browser option/);
+});
+
+
+test("host byte results and asynchronous inputs have independent ownership", async () => {
+  const shared = new Uint8Array(1);
+  let sequence = 0;
+  let continueWrite!: () => void;
+  let observed: Uint8Array | undefined;
+  const waiting = new Promise<void>(resolve => { continueWrite = resolve; });
+  const provider = new BrowserEffectProvider({
+    random: {bytes: () => { shared[0] = ++sequence; return shared; }},
+    virtualFileSystem: {
+      readFile: async () => shared,
+      writeFile: async (_path, bytes) => { await waiting; observed = bytes.slice(); },
+      removeFile: async () => {},
+    },
+  }, {allowedCapabilities: ["random", "virtual-filesystem"]});
+  const scope = provider.openScope();
+  const completions = await Promise.all(["1", "2"].map(id =>
+    provider.handle(request(scope, id, {kind: "randomBytes", count: "1"}))));
+  shared[0] = 99;
+  assert.deepEqual(completions.map(completion => {
+    assert.equal(completion.kind, "success");
+    if (completion.kind !== "success" || completion.value.kind !== "bytes") throw Error("missing bytes");
+    return [...completion.value.value];
+  }), [[1], [2]]);
+  const input = new Uint8Array([7]);
+  const written = provider.handle(request(scope, "3", {kind: "writeFile", path: "/bytes", contents: input}));
+  input[0] = 42;
+  continueWrite();
+  assert.equal((await written).kind, "success");
+  assert.deepEqual(observed, new Uint8Array([7]));
+  await provider.dispose();
 });

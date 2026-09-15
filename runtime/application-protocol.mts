@@ -1,6 +1,7 @@
+import {restorePacketValue} from "./packet.mjs";
 import type { SubscriptionSource } from "./subscriptions.mjs";
 import type { OpaqueHandle } from "./handles.mjs";
-import { decodeHostCompletion, decodeHostRequest, parseUInt64 } from "./host-protocol.mjs";
+import { decodeHostCompletion, decodeHostRequest, parseUInt64, stringifyText } from "./host-protocol.mjs";
 import type { HostCompletionWire, HostFailureWire, HostRequestWire } from "./host-protocol.mjs";
 import { parseStrictJson } from "./strict-json.mjs";
 
@@ -83,6 +84,7 @@ export type ApplicationResponse<View = unknown, Output = unknown> =
   | ApplicationRemoteError;
 
 export interface ApplicationProtocolLimits {
+  readonly attachments?: readonly Uint8Array[];
   readonly maxJsonChars?: number;
   readonly maxSubscriptions?: number;
   readonly maxResourceScopes?: number;
@@ -328,7 +330,7 @@ export function decodeApplicationResponse<View = unknown, Output = unknown>(
     if (key !== null && !scopeKeys.has(key)) {
       throw new ApplicationProtocolError("malformed", `effect refers to unknown resource scope ${key}`);
     }
-    const decoded = decodeHostRequest(request);
+    const decoded = decodeHostRequest(request, options.attachments === undefined ? {} : {attachments: options.attachments});
     if (effectIds.has(decoded.requestId)) {
       throw new ApplicationProtocolError("malformed", `application frame.effects contains duplicate request ${decoded.requestId}`);
     }
@@ -358,50 +360,50 @@ export function decodeApplicationResponse<View = unknown, Output = unknown>(
     session: text(input.session, "application frame.session", 256, false),
     revision: uint64(input.revision, "application frame.revision"),
     generation: uint64(input.generation, "application frame.generation"),
-    view: input.view as View,
+    view: (options.attachments === undefined ? input.view : restorePacketValue(input.view, options.attachments)) as View,
     resourceScopes: declaredScopes,
     effects,
     cancellations: stringArray(input.cancellations, "application frame.cancellations", resolved.maxEffects),
     subscriptions,
-    outputs: Object.freeze([...input.outputs]) as readonly Output[],
+    outputs: Object.freeze(input.outputs.map(value => options.attachments === undefined ? value : restorePacketValue(value, options.attachments))) as readonly Output[],
   });
 }
 
-function encode(kind: string, session: string, fields: Record<string, unknown> = {}): string {
+export type CommandEncoder<Encoded = string> = (value: unknown) => Encoded;
+const textCommand = stringifyText;
+
+function encode<Encoded>(kind: string, session: string, fields: Record<string, unknown>,
+    serialize: CommandEncoder<Encoded>): Encoded {
   if (typeof session !== "string" || session.length === 0 || session.length > 256) {
     throw new TypeError("application session must contain between 1 and 256 characters");
   }
-  const result = JSON.stringify({ version: APPLICATION_PROTOCOL_VERSION, kind, session, ...fields });
-  if (result === undefined) throw new TypeError("application command is not JSON serializable");
-  return result;
+  return serialize({version: APPLICATION_PROTOCOL_VERSION, kind, session, ...fields});
 }
 
-export function encodeInitializeCommand(session: string, scope: OpaqueHandle, payload: unknown): string {
-  return encode("initialize", session, { scope, payload });
+export function encodeInitializeCommand<Encoded = string>(session: string, scope: OpaqueHandle, payload: unknown,
+    serialize: CommandEncoder<Encoded> = textCommand as CommandEncoder<Encoded>): Encoded {
+  return encode("initialize", session, {scope, payload}, serialize);
 }
-
-export function encodeDispatchCommand(session: string, payload: unknown): string {
-  return encode("dispatch", session, { payload });
+export function encodeDispatchCommand<Encoded = string>(session: string, payload: unknown,
+    serialize: CommandEncoder<Encoded> = textCommand as CommandEncoder<Encoded>): Encoded {
+  return encode("dispatch", session, {payload}, serialize);
 }
-
-export function encodeEventCommand(
-  session: string,
-  bindingId: string,
-  generation: string,
-  payload: unknown,
-): string {
+export function encodeEventCommand<Encoded = string>(session: string, bindingId: string, generation: string, payload: unknown,
+    serialize: CommandEncoder<Encoded> = textCommand as CommandEncoder<Encoded>): Encoded {
   parseUInt64(bindingId, "bindingId");
   parseUInt64(generation, "generation");
-  return encode("event", session, { bindingId, generation, payload });
+  return encode("event", session, {bindingId, generation, payload}, serialize);
 }
-
-export function encodeCompletionCommand(session: string, completion: HostCompletionWire): string {
-  return encode("complete", session, { completion });
+export function encodeCompletionCommand<Encoded = string>(session: string, completion: HostCompletionWire,
+    serialize: CommandEncoder<Encoded> = textCommand as CommandEncoder<Encoded>): Encoded {
+  return encode("complete", session, {completion}, serialize);
 }
-
-export function encodeDisposeCommand(session: string): string { return encode("dispose", session); }
-
-export function encodeReleaseCommand(session: string, bindingIds: readonly string[]): string {
+export function encodeDisposeCommand<Encoded = string>(session: string,
+    serialize: CommandEncoder<Encoded> = textCommand as CommandEncoder<Encoded>): Encoded {
+  return encode("dispose", session, {}, serialize);
+}
+export function encodeReleaseCommand<Encoded = string>(session: string, bindingIds: readonly string[],
+    serialize: CommandEncoder<Encoded> = textCommand as CommandEncoder<Encoded>): Encoded {
   const seen = new Set<string>();
   const encoded = bindingIds.map((value, index) => {
     const bindingId = parseUInt64(value, `bindingIds[${index}]`).toString();
@@ -409,13 +411,13 @@ export function encodeReleaseCommand(session: string, bindingIds: readonly strin
     seen.add(bindingId);
     return bindingId;
   });
-  return encode("release", session, { bindingIds: encoded });
+  return encode("release", session, {bindingIds: encoded}, serialize);
 }
-
-export function encodeSubscriptionErrorCommand(session: string, bindingId: string, generation: string, error: HostFailureWire): string {
+export function encodeSubscriptionErrorCommand<Encoded = string>(session: string, bindingId: string, generation: string, error: HostFailureWire,
+    serialize: CommandEncoder<Encoded> = textCommand as CommandEncoder<Encoded>): Encoded {
   parseUInt64(bindingId, "bindingId");
   parseUInt64(generation, "generation");
-  const checked = decodeHostCompletion({ version: 2, requestId: "0", kind: "failure", error });
+  const checked = decodeHostCompletion({version: 2, requestId: "0", kind: "failure", error});
   if (checked.kind !== "failure") throw new TypeError("subscription error must be a host failure");
-  return encode("subscriptionError", session, { bindingId, generation, error: checked.error });
+  return encode("subscriptionError", session, {bindingId, generation, error: checked.error}, serialize);
 }

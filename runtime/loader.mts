@@ -1,6 +1,6 @@
 import { abortReason, ManifestError, WasmAbiError, WasmCallError } from "./errors.mjs";
 import { RUNTIME_ABI_VERSION, validateManifest } from "./manifest.mjs";
-import type { LeanWasmManifest, ManifestExpectations } from "./manifest.mjs";
+import type { DispatchType, LeanWasmManifest, ManifestExpectations } from "./manifest.mjs";
 import { sha256HexAsync } from "./sha256.mjs";
 import { hasUnpairedUtf16Surrogate, parseStrictJson, StrictJsonError } from "./strict-json.mjs";
 
@@ -24,6 +24,7 @@ export interface EmscriptenModuleOptions {
 export interface EmscriptenLeanWasmModule {
   readonly HEAPU8: Uint8Array;
   readonly _lean_wasm_abi_version: () => number;
+  readonly _lean_wasm_dispatch_type?: () => number;
   readonly _lean_wasm_initialize: () => number;
   readonly _lean_wasm_alloc: (size: number) => number;
   readonly _lean_wasm_free: (pointer: number) => void;
@@ -54,6 +55,7 @@ export interface EmscriptenInstantiateOptions extends RuntimeLimits {
   readonly moduleOptions?: Omit<EmscriptenModuleOptions, "noInitialRun">;
   readonly requiredExports?: readonly string[];
   readonly sharedMemory?: boolean;
+  readonly dispatchType?: DispatchType;
   /** Release module resources after shutdown, including partially failed initialization. */
   readonly onDispose?: () => void;
   /** Populate a virtual filesystem or register bindings before Lean module initialization. */
@@ -101,6 +103,7 @@ export interface LoadedLeanWasmManifest {
 interface RuntimeAdapter {
   readonly heap: () => Uint8Array;
   readonly abiVersion: () => number;
+  readonly dispatchType: () => number;
   readonly initialize: () => number;
   readonly alloc: (size: number) => number;
   readonly free: (pointer: number) => void;
@@ -167,6 +170,7 @@ function rawRuntimeAdapter(instance: WebAssembly.Instance): RuntimeAdapter {
   return {
     heap: () => new Uint8Array(memory.buffer),
     abiVersion: functionExport(exports, "lean_wasm_abi_version") as () => number,
+    dispatchType: exports.lean_wasm_dispatch_type === undefined ? () => 0 : functionExport(exports, "lean_wasm_dispatch_type") as () => number,
     initialize: functionExport(exports, "lean_wasm_initialize") as () => number,
     alloc: functionExport(exports, "lean_wasm_alloc") as (size: number) => number,
     free: functionExport(exports, "lean_wasm_free") as (pointer: number) => void,
@@ -193,6 +197,7 @@ function emscriptenRuntimeAdapter(module: EmscriptenLeanWasmModule): RuntimeAdap
   return {
     heap,
     abiVersion: moduleFunction(module, "_lean_wasm_abi_version") as () => number,
+    dispatchType: module._lean_wasm_dispatch_type === undefined ? () => 0 : moduleFunction(module, "_lean_wasm_dispatch_type") as () => number,
     initialize: moduleFunction(module, "_lean_wasm_initialize") as () => number,
     alloc: moduleFunction(module, "_lean_wasm_alloc") as (size: number) => number,
     free: moduleFunction(module, "_lean_wasm_free") as (pointer: number) => void,
@@ -250,6 +255,7 @@ async function instantiateRawSource(source: WasmSource, options: RawInstantiateO
 }
 
 export class LeanWasmRuntime {
+  readonly dispatchType: DispatchType;
   readonly #adapter: RuntimeAdapter;
   readonly #maxInputBytes: number;
   readonly #maxOutputBytes: number;
@@ -260,6 +266,9 @@ export class LeanWasmRuntime {
     this.#adapter = adapter;
     this.#maxInputBytes = positiveLimit(limits.maxInputBytes, defaultLimit, "maxInputBytes");
     this.#maxOutputBytes = positiveLimit(limits.maxOutputBytes, defaultLimit, "maxOutputBytes");
+    const dispatchType = u32(this.#adapter.dispatchType(), "lean_wasm_dispatch_type");
+    if (dispatchType > 1) throw new WasmAbiError("instantiation", "unsupported Lean dispatcher type");
+    this.dispatchType = dispatchType === 1 ? "bytes" : "text";
     const version = u32(this.#adapter.abiVersion(), "lean_wasm_abi_version");
     if (version !== RUNTIME_ABI_VERSION) {
       throw new WasmAbiError("instantiation", `runtime ABI mismatch: expected ${RUNTIME_ABI_VERSION}, received ${version}`);
@@ -292,6 +301,10 @@ export class LeanWasmRuntime {
         }
         await options.prepareModule?.(module);
         const runtime = new LeanWasmRuntime(emscriptenRuntimeAdapter(module), options);
+        if (options.dispatchType !== undefined && runtime.dispatchType !== options.dispatchType) {
+          runtime.dispose();
+          throw new WasmAbiError("instantiation", "Lean dispatcher type does not match the manifest");
+        }
         runtime.#onDispose = options.onDispose;
         return runtime;
       } catch (error) {
@@ -331,7 +344,7 @@ export class LeanWasmRuntime {
   }
   get closed(): boolean { return this.#closed; }
 
-  /** Invoke the Lean `String → String` dispatcher with strict UTF-8 encoded bytes. */
+  /** Invoke the selected Lean dispatcher; text dispatchers require strict UTF-8 input. */
   invokeBytes(input: Uint8Array): Uint8Array {
     if (this.#closed) throw new WasmAbiError("call", "the Lean WebAssembly runtime is closed");
     if (!(input instanceof Uint8Array)) throw new TypeError("input must be a Uint8Array");
@@ -341,7 +354,7 @@ export class LeanWasmRuntime {
     const request = Uint8Array.from(input);
     // The generated C adapter constructs a Lean String. Validate before crossing the ABI so invalid
     // byte sequences cannot be replaced with U+FFFD by Lean's recovery-oriented constructor.
-    this.#decode(request, "Lean call input");
+    if (this.dispatchType === "text") this.#decode(request, "Lean call input");
     const allocationSize = Math.max(1, request.byteLength);
     const pointer = u32(this.#adapter.alloc(allocationSize), "lean_wasm_alloc");
     if (pointer === 0) throw new WasmAbiError("memory", `could not allocate ${allocationSize} bytes in WebAssembly memory`);
@@ -358,6 +371,7 @@ export class LeanWasmRuntime {
 
   /** Invoke the dispatcher without TextEncoder's lossy replacement of lone UTF-16 surrogates. */
   invokeText(input: string): string {
+    if (this.dispatchType !== "text") throw new WasmAbiError("call", "invokeText requires a text dispatcher");
     if (typeof input !== "string") throw new TypeError("input must be a string");
     requireWellFormedUtf16(input, "Lean call input");
     return this.#decode(this.invokeBytes(encoder.encode(input)), "Lean call result");
@@ -637,6 +651,7 @@ export async function loadLeanWasm(source: ManifestSource, options: LoadOptions 
     maxOutputBytes: options.maxOutputBytes,
     requiredExports: manifest.exports,
     sharedMemory: manifest.features.threads,
+    dispatchType: manifest.dispatchType ?? "text",
     onDispose: releaseThreadScript,
     prepareModule: options.prepareModule,
     moduleOptions: {

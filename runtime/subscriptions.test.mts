@@ -123,7 +123,7 @@ test("WebSocket subscriptions exchange bounded text and bytes and close with the
   socket.dispatchEvent(new MessageEvent("message", {data: "hello"}));
   socket.dispatchEvent(new MessageEvent("message", {data: new Uint8Array([0, 255]).buffer}));
   await turn();
-  assert.deepEqual(f.events.slice(1), [{kind: "message", data: {kind: "text", value: "hello"}}, {kind: "message", data: {kind: "bytes", value: "AP8"}}]);
+  assert.deepEqual(f.events.slice(1), [{kind: "message", data: {kind: "text", value: "hello"}}, {kind: "message", data: {kind: "bytes", value: Uint8Array.of(0, 255)}}]);
   socket.bufferedAmount = 1024;
   assert.throws(() => sendWebSocket(f.handles, task, handle, "x", 1024), /buffer limit/);
   assert.throws(() => closeWebSocket(f.handles, task, handle, 1001, "bye"), /close code/);

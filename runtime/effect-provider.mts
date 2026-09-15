@@ -20,10 +20,8 @@ import type { HandleCleanup, OpaqueHandle } from "./handles.mjs";
 import {
   DEFAULT_HOST_BINARY_LIMIT,
   HOST_PROTOCOL_VERSION,
-  decodeBase64Url,
   decodeHostCompletion,
   decodeHostRequest,
-  encodeBase64Url,
   encodeHostCompletion,
   parseDecimal,
   parseUInt64,
@@ -359,7 +357,7 @@ export class BrowserEffectProvider implements ScopedResource {
       case "fetch": {
         this.#requireAllowed("fetch");
         if (operation.request.body.kind !== "buffered") throw new HostProtocolError("buffered Fetch requires a buffered request body");
-        const body = decodeBase64Url(operation.request.body.bytes, "fetch request body", this.#limits.maxBinaryBytes);
+        const body = Uint8Array.from(operation.request.body.bytes);
         const bodyForbidden = operation.request.method === "GET" || operation.request.method === "HEAD";
         if (bodyForbidden && body.byteLength !== 0) {
           throw new HostProtocolError(`${operation.request.method} requests cannot contain a body`);
@@ -377,7 +375,7 @@ export class BrowserEffectProvider implements ScopedResource {
       case "fetchOpen": {
         this.#requireAllowed("fetch");
         const input = operation.request.body.kind === "buffered"
-          ? decodeBase64Url(operation.request.body.bytes, "fetch request body", this.#limits.maxBinaryBytes)
+          ? Uint8Array.from(operation.request.body.bytes)
           : { kind: "stream" as const, ...(operation.request.body.expectedBytes === null
             ? {}
             : { expectedBytes: Number(BigInt(operation.request.body.expectedBytes)) }) };
@@ -387,7 +385,7 @@ export class BrowserEffectProvider implements ScopedResource {
       case "fetchWrite": {
         this.#requireAllowed("fetch");
         const retained = this.#handles.get<RetainedFetchTransaction>(operation.transaction, "fetch");
-        const chunk = decodeBase64Url(operation.chunk, "fetch upload chunk", this.#limits.maxBinaryBytes);
+        const chunk = Uint8Array.from(operation.chunk);
         await this.#fetchTransactionCall(retained, context, transactionContext =>
           retained.transaction.write(chunk, transactionContext));
         return { kind: "unit" };
@@ -414,7 +412,7 @@ export class BrowserEffectProvider implements ScopedResource {
       }
       case "webSocketSend": {
         this.#requireAllowed("websocket");
-        const data = operation.data.kind === "text" ? operation.data.value : decodeBase64Url(operation.data.value, "WebSocket bytes", this.#maxBinaryBytes);
+        const data = operation.data.kind === "text" ? operation.data.value : operation.data.value;
         sendWebSocket(this.#handles, context.scope, operation.socket, data, this.#maxBinaryBytes);
         return {kind: "unit"};
       }
@@ -448,7 +446,7 @@ export class BrowserEffectProvider implements ScopedResource {
       case "workerCall": {
         this.#requireAllowed("worker");
         const worker = this.#handles.get<WorkerCapability>(operation.worker, "worker");
-        const result = await worker.call("invoke", decodeBase64Url(operation.payload, "worker payload", this.#limits.maxBinaryBytes), context);
+        const result = await worker.call("invoke", Uint8Array.from(operation.payload), context);
         return { kind: "bytes", value: this.#encodeBytes(result, "worker result") };
       }
       case "fileRead": {
@@ -470,7 +468,7 @@ export class BrowserEffectProvider implements ScopedResource {
       }
       case "writeFile": {
         this.#requireAllowed("virtual-filesystem");
-        const contents = decodeBase64Url(operation.contents, "file contents", this.#limits.maxBinaryBytes);
+        const contents = Uint8Array.from(operation.contents);
         await this.#required("virtual-filesystem", this.#capabilities.virtualFileSystem).writeFile(operation.path, contents, context);
         return { kind: "unit" };
       }
@@ -726,10 +724,10 @@ export class BrowserEffectProvider implements ScopedResource {
     return failure(requestId, "hostException", this.#message(error));
   }
 
-  #encodeBytes(value: Uint8Array, label: string): string {
+  #encodeBytes(value: Uint8Array, label: string): Uint8Array {
     if (!(value instanceof Uint8Array)) throw new CapabilityError(label, "failed", `${label} must be a Uint8Array`);
     if (value.byteLength > this.#maxBinaryBytes) throw new CapabilityError(label, "limit", `${label} exceeds ${this.#maxBinaryBytes} bytes`);
-    return encodeBase64Url(value);
+    return Uint8Array.from(value);
   }
 
   #message(error: unknown): string {

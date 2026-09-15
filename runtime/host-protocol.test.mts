@@ -17,7 +17,7 @@ const fetchRequest = (changes: Partial<HostFetchRequestWire> = {}): HostFetchReq
   method: "POST",
   version: "HTTP/1.1",
   headers: [{ name: "content-type", value: "application/octet-stream" }],
-  body: { kind: "buffered", bytes: "AP-BgA" },
+  body: { kind: "buffered", bytes: Uint8Array.of(0, 255, 129, 128) },
   authentication: { kind: "anonymous" },
   credentials: "omit",
   redirect: "error",
@@ -45,7 +45,7 @@ test("host wire codecs preserve UInt64 identifiers and canonical base64url bytes
   assert.equal(decoded.requestId, "18446744073709551615");
   assert.equal(decoded.operation.kind, "fetch");
   if (decoded.operation.kind === "fetch" && decoded.operation.request.body.kind === "buffered") {
-    assert.deepEqual(decodeBase64Url(decoded.operation.request.body.bytes), bytes);
+    assert.deepEqual(decoded.operation.request.body.bytes, bytes);
   }
 });
 
@@ -134,8 +134,8 @@ test("storage, file, and DOM allocation requests decode to strict typed operatio
   }).operation, { kind: "storageRemove", area: "local", key: "counter" });
   assert.deepEqual(decodeHostRequest({
     ...request(),
-    operation: { kind: "writeFile", path: "/state.bin", contents: "AP-BgA" },
-  }).operation, { kind: "writeFile", path: "/state.bin", contents: "AP-BgA" });
+    operation: { kind: "writeFile", path: "/state.bin", contents: Uint8Array.of(0, 255, 129, 128) },
+  }).operation, { kind: "writeFile", path: "/state.bin", contents: Uint8Array.of(0, 255, 129, 128) });
   assert.deepEqual(decodeHostRequest({
     ...request(),
     operation: { kind: "removeFile", path: "/state.bin" },
@@ -242,7 +242,7 @@ test("success and typed failure completions round-trip strictly", () => {
         statusText: "OK",
         responseType: "basic" as const,
         headers: [{ name: "content-type", value: "application/wasm" }],
-        body: "AAE",
+        body: Uint8Array.of(0, 1),
       },
     },
   };

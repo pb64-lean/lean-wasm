@@ -156,7 +156,54 @@ private def resourceScopeChecks : IO Unit := do
   let _ ← changed.dispatch initializeCommand
   check (contains (← changed.dispatch increment) "changed parent") "A live scope changed parent"
 
+private def rejected {α : Type} : Except String α → Bool
+  | .error _ => true
+  | .ok _ => false
+
+private def codecChecks : IO Unit := do
+  let codec := Codec.pair (Codec.array (Codec.option (Codec.pair Codec.bytes (Codec.json String)))) Codec.rawJson
+  let value := (#[none, some (ByteArray.mk #[0, 255, 128], "λ"), some (ByteArray.empty, "")],
+    "{\"$object\":{\"$binary\":0}}")
+  let (encoded, attachments) ← IO.ofExcept ((codec.encodeBinary value).run #[])
+  check (attachments.size == 2) "Nested byte codecs lost attachments"
+  let decoded ← IO.ofExcept (codec.decodeBinary encoded attachments)
+  check (decoded == value) "Binary codecs did not preserve nested bytes or ordinary marker-shaped JSON"
+  check ((← IO.ofExcept (codec.decode (codec.encode value))) == value) "Text byte compatibility did not round-trip"
+  check (rejected (Codec.rawJson.decodeBinary "{\"$binary\":0}" attachments))
+    "A JSON-only codec silently discarded a byte attachment"
+  check (rejected (Codec.bytes.decodeBinary "{\"$binary\":2}" attachments))
+    "An out-of-range attachment was accepted"
+  let bounded := Codec.bytes 1
+  check (rejected ((bounded.encodeBinary (ByteArray.mk #[0, 1])).run #[]))
+    "A byte codec ignored its size limit"
+  let someUnit := Codec.option Codec.unit
+  check ((← IO.ofExcept (someUnit.decode (someUnit.encode (some ())))) == some ())
+    "An optional null value collapsed to none"
+
+private def binaryFrameChecks : IO Unit := do
+  let description : Application.Description Nat Unit Bool Nat ByteArray := {
+    initCodec := .unit, messageCodec := .json Bool, viewCodec := .json Nat, outputCodec := .bytes
+    init := fun _ => pure (.pure 0)
+    update := fun model large => pure {
+      model := model + 1
+      outputs := if large then Array.replicate 4097 ByteArray.empty else #[] }
+    view := .ok
+    maxOutputsPerFrame := 5000
+  }
+  let runtime ← Application.Runtime.create description
+  let call := fun source => do
+    let input ← IO.ofExcept (LeanWasm.Packet.encode {source})
+    let output ← runtime.dispatchBytes input
+    IO.ofExcept (LeanWasm.Packet.decode output)
+  let _ ← call "{\"version\":2,\"kind\":\"initialize\",\"session\":\"binary-limit\",\"scope\":{\"slot\":1,\"generation\":1},\"payload\":null}"
+  let failed ← call "{\"version\":2,\"kind\":\"dispatch\",\"session\":\"binary-limit\",\"payload\":true}"
+  check (contains failed.source "attachment limit") "Oversized attachment table was not rejected"
+  let next ← call "{\"version\":2,\"kind\":\"dispatch\",\"session\":\"binary-limit\",\"payload\":false}"
+  check (contains next.source "\"view\":1,") "Rejected binary frame changed resident state"
+
 def testMain : IO Unit := do
+  codecChecks
+  binaryFrameChecks
   transitionChecks
   subscriptionChecks
   resourceScopeChecks

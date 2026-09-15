@@ -4,6 +4,7 @@ import { hasUnpairedUtf16Surrogate } from "./strict-json.mjs";
 export const MANIFEST_SCHEMA_VERSION = 1 as const;
 export const RUNTIME_ABI_VERSION = 1 as const;
 
+export type DispatchType = "text" | "bytes";
 export type DeploymentProfile = "application" | "dynamic" | "development";
 export type BrowserCapabilityName =
   | "console"
@@ -28,6 +29,7 @@ export interface LeanWasmManifest {
   readonly target: "wasm32-emscripten";
   readonly wordBits: 32;
   readonly profile: DeploymentProfile;
+  readonly dispatchType?: DispatchType;
   readonly emscriptenVersion?: string;
   readonly checksOleanRevision?: boolean;
   readonly useGmp?: boolean;
@@ -117,7 +119,7 @@ export function validateManifest(value: unknown, expected: ManifestExpectations 
   const input = exactObject(value, "manifest", [
     "schemaVersion", "runtimeAbi", "id", "leanVersion", "leanRevision", "target", "wordBits",
     "profile", "files", "sha256", "features", "capabilities", "entryModule", "modules", "exports",
-    "moduleData", "emscriptenVersion", "checksOleanRevision", "useGmp",
+    "moduleData", "emscriptenVersion", "checksOleanRevision", "useGmp", "dispatchType",
   ]);
   if (input.schemaVersion !== MANIFEST_SCHEMA_VERSION) {
     throw new ManifestError(`unsupported manifest schema ${String(input.schemaVersion)}`);
@@ -136,6 +138,8 @@ export function validateManifest(value: unknown, expected: ManifestExpectations 
     throw new ManifestError(`unsupported deployment profile ${String(input.profile)}`);
   }
   const profile = input.profile as DeploymentProfile;
+  if (input.dispatchType !== undefined && input.dispatchType !== "text" && input.dispatchType !== "bytes") throw new ManifestError("manifest.dispatchType must be text or bytes");
+  const dispatchType = input.dispatchType as DispatchType | undefined;
   const emscriptenVersion = input.emscriptenVersion === undefined ? undefined : string(input.emscriptenVersion, "manifest.emscriptenVersion");
   const checksOleanRevision = input.checksOleanRevision === undefined ? undefined : boolean(input.checksOleanRevision, "manifest.checksOleanRevision");
   const useGmp = input.useGmp === undefined ? undefined : boolean(input.useGmp, "manifest.useGmp");
@@ -220,6 +224,7 @@ export function validateManifest(value: unknown, expected: ManifestExpectations 
     target: "wasm32-emscripten",
     wordBits: 32,
     profile,
+    ...(dispatchType === undefined ? {} : { dispatchType }),
     ...(emscriptenVersion === undefined ? {} : { emscriptenVersion }),
     ...(checksOleanRevision === undefined ? {} : { checksOleanRevision }),
     ...(useGmp === undefined ? {} : { useGmp }),
