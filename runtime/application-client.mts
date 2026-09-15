@@ -13,6 +13,7 @@ import {
   decodeApplicationResponse,
   encodeCompletionCommand,
   encodeDispatchCommand,
+  encodeQueryCommand,
   encodeDisposeCommand,
   encodeEventCommand,
   encodeSubscriptionErrorCommand,
@@ -30,6 +31,7 @@ import type {
 
 export type ApplicationInvoke = ((request: string) => Promise<string>) | {
   invokeBytes(request: Uint8Array): Uint8Array | Promise<Uint8Array>;
+  invokeBytesSync?(request: Uint8Array): Uint8Array;
 };
 
 export interface LeanApplicationClientOptions<View = unknown, Output = unknown>
@@ -154,6 +156,25 @@ export class LeanApplicationClient<View = unknown, Output = unknown> {
   get queuedCommands(): number { return this.#queue.length; }
   get activeEffects(): number { return this.#effects.size; }
   get canRetainFiles(): boolean { return this.#provider.allows("files"); }
+  get canQuerySync(): boolean { return typeof this.#invoke !== "function" && typeof this.#invoke.invokeBytesSync === "function"; }
+
+  querySync(payload: unknown): unknown {
+    if (!this.#initialized || this.#disposing || this.#disposed) {
+      throw new ApplicationQueueError("disposed", "application cannot be queried in its current state");
+    }
+    if (typeof this.#invoke === "function" || typeof this.#invoke.invokeBytesSync !== "function") {
+      throw new ApplicationProtocolError("malformed", "synchronous application queries are unavailable for this transport");
+    }
+    const request = encodeQueryCommand(this.#session, payload, encodeJsonPacket);
+    if (decodePacket(request).attachments.length) throw new ApplicationProtocolError("malformed", "application queries do not accept binary attachments");
+    const packet = decodePacket(this.#invoke.invokeBytesSync(request));
+    const response = decodeApplicationResponse(packet.metadata, {...this.#options, attachments: packet.attachments});
+    if (response.kind === "error") throw new ApplicationProtocolError("remote", `${response.code}: ${response.message}`);
+    if (response.kind !== "query" || response.session !== this.#session) {
+      throw new ApplicationProtocolError("malformed", "Lean returned an incompatible application query response");
+    }
+    return response.payload;
+  }
 
   retainFile(file: File, resourceScope?: string | null): OpaqueHandle {
     const scope = resourceScope == null ? this.#scope : this.#resourceScopes.get(resourceScope)?.handle;

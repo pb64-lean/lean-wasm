@@ -278,6 +278,8 @@ structure Description (Model Init Msg View Output : Type) where
   init : Init → Except String (Transition Model Msg Output)
   update : Model → Msg → Except String (Transition Model Msg Output)
   view : Model → Except String View
+  query : Model → LeanWasm.Json.Value → Except String LeanWasm.Json.Value :=
+    fun _ _ => .error "application queries are unsupported"
   subscriptions : Model → Array (Subscription Msg) := fun _ => #[]
   resourceScopes : Model → Array ResourceScope := fun _ => #[]
   maxResourceScopes : Nat := 4096
@@ -296,6 +298,7 @@ inductive Command where
   | initialize (session : String) (scope : LeanWasm.Browser.Scope)
       (payload : LeanWasm.Json.Value)
   | dispatch (session : String) (payload : LeanWasm.Json.Value)
+  | query (session : String) (payload : LeanWasm.Json.Value)
   | event (session : String) (bindingId generation : UInt64)
       (payload : Except LeanWasm.Browser.HostError LeanWasm.Json.Value)
   | release (session : String) (bindingIds : Array UInt64)
@@ -389,7 +392,7 @@ def Command.decode (source : String) (maxBindingIds : Nat)
     "application command.kind" 32 false
   let fields ← match kind with
     | "initialize" => pure #["version", "kind", "session", "scope", "payload"]
-    | "dispatch" => pure #["version", "kind", "session", "payload"]
+    | "dispatch" | "query" => pure #["version", "kind", "session", "payload"]
     | "event" => pure #["version", "kind", "session", "bindingId", "generation", "payload"]
     | "subscriptionError" => pure #["version", "kind", "session", "bindingId", "generation", "error"]
     | "release" => pure #["version", "kind", "session", "bindingIds"]
@@ -405,6 +408,10 @@ def Command.decode (source : String) (maxBindingIds : Nat)
     pure (.initialize session (← scope (← field input "application command" "scope"))
       (← field input "application command" "payload"))
   | "dispatch" => pure (.dispatch session (← field input "application command" "payload"))
+  | "query" =>
+    if attachments.any (!·.isEmpty) then throw "application queries do not accept binary attachments"
+    let payload ← field input "application command" "payload"
+    pure (.query session (← if attachments.isSome then LeanWasm.Packet.plainJson payload else pure payload))
   | "event" =>
     pure (.event session
       (← decimal (← field input "application command" "bindingId")
@@ -438,6 +445,11 @@ def error (code message : String) : String :=
 def released (session : String) : String :=
   "{\"version\":" ++ toString protocolVersion ++
     ",\"kind\":\"released\",\"session\":" ++ LeanWasm.Wire.jsonString session ++ "}"
+
+def queryResponse (session : String) (payload : LeanWasm.Json.Value) : String :=
+  "{\"version\":" ++ toString protocolVersion ++
+    ",\"kind\":\"query\",\"session\":" ++ LeanWasm.Wire.jsonString session ++
+    ",\"payload\":" ++ payload.encode ++ "}"
 
 end Wire
 
@@ -720,6 +732,13 @@ private def Runtime.process (runtime : Runtime Model Init Msg View Output)
         runtime.state.set (.live prepared.live)
         pure (.ok prepared.encoded)
   | .initialize _ _ _, .live _ => pure (.error "application is already initialized")
+  | .query session payload, .live live =>
+    pure do
+      requireSession live session
+      let result ← runtime.description.query live.model payload
+      let source := Wire.queryResponse session (if binary then LeanWasm.Packet.escapeJson result else result)
+      if source.length > runtime.description.maxFrameChars then throw "application query exceeds its output limit"
+      pure {source}
   | .dispatch session payload, .live live =>
     match requireSession live session >>= fun _ => runtime.description.messageCodec.decodePayload payload.encode attachments with
     | .error message => pure (.error message)
@@ -802,7 +821,7 @@ private def Runtime.process (runtime : Runtime Model Init Msg View Output)
       -- disposed session from colliding even if a caller reuses its opaque session string.
       runtime.state.set (.empty live.nextRequestId live.nextBindingId)
       pure (.ok {source := disposedFrame live})
-  | .dispatch _ _, .empty _ _ | .event _ _ _ _, .empty _ _ | .release _ _, .empty _ _ |
+  | .dispatch _ _, .empty _ _ | .query _ _, .empty _ _ | .event _ _ _ _, .empty _ _ | .release _ _, .empty _ _ |
       .complete _ _, .empty _ _ | .dispose _, .empty _ _ =>
     pure (.error "application is not initialized")
 

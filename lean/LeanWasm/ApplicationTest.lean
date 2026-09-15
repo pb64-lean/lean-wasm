@@ -201,7 +201,58 @@ private def binaryFrameChecks : IO Unit := do
   let next ← call "{\"version\":2,\"kind\":\"dispatch\",\"session\":\"binary-limit\",\"payload\":false}"
   check (contains next.source "\"view\":1,") "Rejected binary frame changed resident state"
 
+private def queryChecks : IO Unit := do
+  let queryDescription := {description with
+    query := fun model payload => pure (.object #[("count", .string (toString model)), ("input", payload)])
+  }
+  let runtime ← Application.Runtime.create queryDescription
+  let query := "{\"version\":2,\"kind\":\"query\",\"session\":\"query\",\"payload\":{\"$binary\":3}}"
+  check (contains (← runtime.dispatch query) "not initialized") "Uninitialized query was accepted"
+  let initialized ← runtime.dispatch (
+    "{\"version\":2,\"kind\":\"initialize\",\"session\":\"query\","
+      ++ "\"scope\":{\"slot\":1,\"generation\":1},\"payload\":\"4\"}")
+  check (contains initialized "\"requestId\":\"1\"") "Query fixture did not retain its effect"
+  let expected := "{\"version\":2,\"kind\":\"query\",\"session\":\"query\",\"payload\":{\"count\":\"4\",\"input\":{\"$binary\":3}}}"
+  check ((← runtime.dispatch query) == expected && (← runtime.dispatch query) == expected)
+    "Queries changed the model or reserved JSON object"
+  let stale ← runtime.dispatch "{\"version\":2,\"kind\":\"query\",\"session\":\"stale\",\"payload\":null}"
+  check (contains stale "session") "Query accepted a different session"
+  let encoded ← IO.ofExcept (LeanWasm.Packet.encode {source :=
+    "{\"version\":2,\"kind\":\"query\",\"session\":\"query\",\"payload\":{\"$object\":{\"$binary\":3}}}"})
+  let packet ← IO.ofExcept (LeanWasm.Packet.decode (← runtime.dispatchBytes encoded))
+  let plain ← IO.ofExcept (LeanWasm.Packet.plainJson (← IO.ofExcept (LeanWasm.Json.Parser.parse packet.source)))
+  check (plain.encode == expected && packet.attachments.isEmpty) "Binary query changed its ordinary JSON payload"
+  let binaryInput ← IO.ofExcept (LeanWasm.Packet.encode {source := query, attachments := #["bytes".toUTF8]})
+  let rejected ← IO.ofExcept (LeanWasm.Packet.decode (← runtime.dispatchBytes binaryInput))
+  check (contains rejected.source "do not accept binary attachments") "Query accepted raw attachments"
+  let completed ← runtime.dispatch (
+    "{\"version\":2,\"kind\":\"complete\",\"session\":\"query\",\"completion\":"
+      ++ "{\"version\":2,\"requestId\":\"1\",\"kind\":\"success\",\"value\":{\"kind\":\"timestamp\",\"nanoseconds\":\"7\"}}}")
+  check (contains completed "\"revision\":\"2\"" && contains completed "\"count\":\"7\"")
+    "Query consumed an effect or advanced the revision"
+  let clicked ← runtime.dispatch (
+    "{\"version\":2,\"kind\":\"event\",\"session\":\"query\","
+      ++ "\"bindingId\":\"1\",\"generation\":\"1\",\"payload\":{}}")
+  check (contains clicked "\"count\":\"8\"") "Query invalidated retained event bindings"
+  check (contains (← runtime.dispatch query) "\"count\":\"8\"") "Query did not observe the current model"
+  let _ ← runtime.dispatch "{\"version\":2,\"kind\":\"dispose\",\"session\":\"query\"}"
+  check (contains (← runtime.dispatch query) "not initialized") "Disposed query was accepted"
+  let unsupported ← Application.Runtime.create description
+  let _ ← unsupported.dispatch (
+    "{\"version\":2,\"kind\":\"initialize\",\"session\":\"query\","
+      ++ "\"scope\":{\"slot\":1,\"generation\":1},\"payload\":\"4\"}")
+  check (contains (← unsupported.dispatch query) "queries are unsupported") "Missing query handler was accepted"
+  let limited ← Application.Runtime.create {queryDescription with maxFrameChars := 1024}
+  let _ ← limited.dispatch (
+    "{\"version\":2,\"kind\":\"initialize\",\"session\":\"query\","
+      ++ "\"scope\":{\"slot\":1,\"generation\":1},\"payload\":\"4\"}")
+  let largeQuery := "{\"version\":2,\"kind\":\"query\",\"session\":\"query\",\"payload\":" ++
+    LeanWasm.Wire.jsonString (String.ofList (List.replicate 2048 'x')) ++ "}"
+  check (contains (← limited.dispatch largeQuery) "output limit") "Query output exceeded its configured limit"
+  check ((← limited.dispatch query) == expected) "Failed query changed the model"
+
 def testMain : IO Unit := do
+  queryChecks
   codecChecks
   binaryFrameChecks
   transitionChecks

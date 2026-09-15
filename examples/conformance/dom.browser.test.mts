@@ -44,7 +44,8 @@ test("Lean DOM effects and event reads work in main and worker applications", {t
             let close: () => Promise<void>;
             if (mode === "main") {
               const loaded = await loadLeanWasm(new URL("./dom_application_wasm.manifest.json", location.href));
-              client = new LeanApplicationClient({invokeBytes: bytes => loaded.runtime.invokeBytes(bytes)}, provider, options);
+              client = new LeanApplicationClient({invokeBytes: bytes => loaded.runtime.invokeBytes(bytes),
+                invokeBytesSync: bytes => loaded.runtime.invokeBytes(bytes)}, provider, options);
               close = async () => {await client.dispose(); loaded.runtime.dispose();};
             } else {
               const loaded = await connectLeanApplicationWorker(new Worker("./application-worker.mjs", {type: "module"}), new URL("./dom_application_wasm.manifest.json", location.href));
@@ -54,6 +55,12 @@ test("Lean DOM effects and event reads work in main and worker applications", {t
             await client.initialize(editable);
             await done;
             const properties = view.slice();
+            let query: unknown;
+            if (client.canQuerySync) query = client.querySync({$binary: 3});
+            else {
+              try { client.querySync(null); query = "accepted"; }
+              catch { query = "unavailable"; }
+            }
             const detail = {selected: {id: "row-7", labels: ["λ", "🙂"]}};
             element.scrollTop = 55;
             element.dispatchEvent(new CustomEvent("state-change", {detail}));
@@ -62,13 +69,14 @@ test("Lean DOM effects and event reads work in main and worker applications", {t
             const snapshot = JSON.parse(view[11] ?? "null");
             await close();
             await provider.dispose();
-            results.push({mode, editable, properties, event: snapshot?.properties, errors, handles: dom.handles.size});
+            results.push({mode, editable, properties, query, event: snapshot?.properties, errors, handles: dom.handles.size});
             element.remove();
           }
           return results;
         });
         for (const result of results) {
           assert.deepEqual(result.errors, [], `${engine.name()} ${result.mode}`);
+          assert.deepEqual(result.query, result.mode === "main" ? {count: 11, input: {$binary: 3}} : "unavailable");
           assert.deepEqual(JSON.parse(result.properties[3]!), {enabled: true, names: ["λ", "🙂"]});
           assert.deepEqual(JSON.parse(result.properties[5]!), {anchor: {path: result.editable ? [0] : [], offset: 4}, focus: {path: result.editable ? [0] : [], offset: 1}});
           assert.equal(JSON.parse(result.properties[7]!), 120);

@@ -13,6 +13,60 @@ import { OpaqueHandleTable } from "./handles.mjs";
 import type { OpaqueHandle } from "./handles.mjs";
 
 class FakeElement extends EventTarget { value = "5"; }
+
+test("synchronous queries read resident state without queuing frames or using async transports", async () => {
+  const provider = new BrowserEffectProvider({}, {allowedCapabilities: []});
+  const commands: string[] = [];
+  let syncCalls = 0;
+  const views: unknown[] = [];
+  const invokeBytes = (bytes: Uint8Array): Uint8Array => {
+    const packet = decodePacket(bytes);
+    const command = restorePacketValue(JSON.parse(packet.metadata), packet.attachments) as {kind: string; session: string; payload: unknown};
+    commands.push(command.kind);
+    if (command.kind === "dispose") return encodeJsonPacket({version: 2, kind: "disposed", session: command.session, cancellations: []});
+    return encodeJsonPacket(JSON.parse(frame(command.session, {slot: 1, generation: 1}, 1)));
+  };
+  let response: unknown;
+  const client = new LeanApplicationClient({invokeBytes, invokeBytesSync(bytes) {
+    syncCalls++;
+    const packet = decodePacket(bytes);
+    const command = restorePacketValue(JSON.parse(packet.metadata), packet.attachments) as {kind: string; session: string; payload: unknown};
+    assert.equal(command.kind, "query");
+    return encodeJsonPacket(response ?? {version: 2, kind: "query", session: command.session, payload: {count: 7, input: command.payload}});
+  }}, provider, {onFrame: frame => {views.push(frame.view);}});
+  assert.equal(client.canQuerySync, true);
+  assert.throws(() => client.querySync(null), /current state/);
+  assert.equal(syncCalls, 0);
+  await client.initialize(null);
+  assert.deepEqual(client.querySync({$binary: 3}), {count: 7, input: {$binary: 3}});
+  assert.equal(client.queuedCommands, 0);
+  assert.deepEqual(commands, ["initialize"]);
+  assert.deepEqual(views, [{revision: 1}]);
+  assert.throws(() => client.querySync(new Uint8Array([1])), /binary attachments/);
+  assert.equal(syncCalls, 1);
+  response = {version: 2, kind: "query", session: "wrong-session", payload: null};
+  assert.throws(() => client.querySync(null), /incompatible/);
+  response = JSON.parse(frame(client.session, {slot: 1, generation: 1}, 2));
+  assert.throws(() => client.querySync(null), /incompatible/);
+  response = {version: 2, kind: "query", session: client.session, payload: new Uint8Array([2])};
+  assert.throws(() => client.querySync(null), /binary attachments/);
+  response = {version: 2, kind: "error", code: "application", message: "unsupported query"};
+  assert.throws(() => client.querySync(null), /unsupported query/);
+  assert.deepEqual(views, [{revision: 1}]);
+  await client.dispose();
+  const finalCalls = syncCalls;
+  assert.throws(() => client.querySync(null), /current state/);
+  assert.equal(syncCalls, finalCalls);
+
+  const worker = new LeanApplicationClient({invokeBytes: async bytes => invokeBytes(bytes)}, provider);
+  await worker.initialize(null);
+  const asyncCalls = commands.length;
+  assert.equal(worker.canQuerySync, false);
+  assert.throws(() => worker.querySync(null), /unavailable/);
+  assert.equal(commands.length, asyncCalls);
+  await worker.dispose();
+  await provider.dispose();
+});
 class FakeRoot {
   constructor(readonly element: FakeElement) {}
   querySelector(selector: string): Element | null {

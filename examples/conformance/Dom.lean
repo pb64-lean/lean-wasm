@@ -52,6 +52,7 @@ private def description : Description Model Bool HostCompletion (Array String) U
         key := "dom", call := .domCall target operation, resume := .ok
       }]}
   view model := pure model.results
+  query model payload := pure (.object #[("count", .number (toString model.results.size)), ("input", payload)])
   subscriptions model := #[{
     key := "state", source := .dom (selector model.editable) "state-change" {reads := #[
       {name := "scroll", path := #["target", "scrollTop"]},
