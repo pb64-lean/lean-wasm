@@ -30,6 +30,8 @@ def main : IO Unit := do
           (LeanWasm.Wire.jsonString expected)).encode)
         s!"dynamic prefix dispatch failed on pass {pass} for {repr input}"
   let report := LeanWasm.Conformance.run
+  for value in ["", "abc", "λ🙂𐐷", "a\u0000b", String.ofList (List.replicate 4096 'x')] do
+    check (LeanWasm.Conformance.byteArrayCases value) "ByteArray copy, append, or sharing changed"
   check report.passed s!"conformance report failed: {repr report}"
   check (report.natExact == 1208925819614629174718521) "Nat lost precision"
   check (report.intExact == -1208925819614629174760497) "Int lost precision"

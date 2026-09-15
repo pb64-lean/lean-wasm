@@ -12,6 +12,26 @@ def utf8Sample : String := "Lean λ🙂𐐷"
 def dropLayoutPrefix (value : String) : String :=
   String.ofList (value.toList.drop 7)
 
+@[noinline]
+def byteArrayCases (value : String) : Bool :=
+  let source := value.toUTF8.push 0 |>.push 255
+  let original := source
+  let doubled := source ++ source
+  let target := ByteArray.mk #[3, 5, 8]
+  let copied := source.copySlice 0 source source.size source.size false
+  doubled.data == original.data ++ original.data &&
+    copied == doubled && original == (value.toUTF8.push 0 |>.push 255) &&
+    (original ++ ByteArray.empty) == original &&
+    (ByteArray.empty ++ original) == original &&
+    original.extract 0 original.size == original &&
+    original.copySlice 0 ByteArray.empty 0 original.size true == original &&
+    original.copySlice 0 ByteArray.empty 0 (original.size + 10) false == original &&
+    original.copySlice (original.size - 1) target 1 10 true == ByteArray.mk #[3, 255, 8] &&
+    original.copySlice (original.size - 1) target 100 1 false == ByteArray.mk #[3, 5, 8, 255] &&
+    original.copySlice (original.size + 1) target 0 10 false == target &&
+    original.copySlice 0 target 0 0 true == target &&
+    target == ByteArray.mk #[3, 5, 8]
+
 initialize verifyIoExceptionHandling : Unit ← do
   let caught : Bool ←
     try
@@ -273,6 +293,8 @@ def dispatchRequest (request : Wire.Request) : Wire.Response :=
 def dispatch (operation : String) : String :=
   if operation.startsWith "layout:" then
     (Wire.success 0 (Wire.jsonString (Conformance.dropLayoutPrefix operation))).encode
+  else if operation.startsWith "bytes:" then
+    (Wire.success 0 (if Conformance.byteArrayCases operation then "true" else "false")).encode
   else
     (dispatchRequest { requestId := 0, operation }).encode
 

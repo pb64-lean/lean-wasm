@@ -20,4 +20,5 @@ exports_files([
     "patches/0005-wasm-erased-argument-abi.patch",
     "patches/0006-32bit-boxed-values.patch",
     "patches/0007-emscripten-async-timers.patch",
+    "patches/0008-byte-array-copy-bool-abi.patch",
 ])

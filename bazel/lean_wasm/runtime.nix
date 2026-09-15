@@ -56,6 +56,7 @@ let
     ${pkgs.lib.optionalString patchedRuntime ''
       patch -d source -p1 < ${./patches/0006-32bit-boxed-values.patch}
       patch -d source -p1 < ${./patches/0007-emscripten-async-timers.patch}
+      patch -d source -p1 < ${./patches/0008-byte-array-copy-bool-abi.patch}
     ''}${pkgs.lib.optionalString compiler ''
       substituteInPlace source/src/CMakeLists.txt \
         --replace-fail 'set(GIT_SHA1 "")' 'set(GIT_SHA1 "${leanRevision}")'

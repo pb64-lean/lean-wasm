@@ -62,6 +62,11 @@ test("the AOT Wasm runtime preserves Lean values under repeated allocation press
       }
     }
     for (let pass = 0; pass < 4; pass += 1) {
+      for (const source of ["", "abc", "λ🙂𐐷", "a\0b", "x".repeat(4096)]) {
+        const bytes = JSON.parse(invoke(module, "bytes:" + source));
+        assert.equal(bytes.ok, true);
+        assert.equal(bytes.payload, true, "ByteArray copy, append, and sharing");
+      }
       const response = JSON.parse(invoke(module, "lean-wasm.v1/conformance")) as {
         readonly ok?: unknown;
         readonly payload?: unknown;

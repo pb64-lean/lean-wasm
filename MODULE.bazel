@@ -46,6 +46,7 @@ wasm_runtime.runtime(
         "//bazel/lean_wasm:patches/0005-wasm-erased-argument-abi.patch",
         "//bazel/lean_wasm:patches/0006-32bit-boxed-values.patch",
         "//bazel/lean_wasm:patches/0007-emscripten-async-timers.patch",
+        "//bazel/lean_wasm:patches/0008-byte-array-copy-bool-abi.patch",
     ],
 )
 use_repo(wasm_runtime, "lean_wasm_runtime")
@@ -63,6 +64,7 @@ wasm_runtime.runtime(
         "//bazel/lean_wasm:patches/0005-wasm-erased-argument-abi.patch",
         "//bazel/lean_wasm:patches/0006-32bit-boxed-values.patch",
         "//bazel/lean_wasm:patches/0007-emscripten-async-timers.patch",
+        "//bazel/lean_wasm:patches/0008-byte-array-copy-bool-abi.patch",
     ],
     profile = "threaded",
 )
@@ -81,6 +83,7 @@ wasm_runtime.runtime(
         "//bazel/lean_wasm:patches/0005-wasm-erased-argument-abi.patch",
         "//bazel/lean_wasm:patches/0006-32bit-boxed-values.patch",
         "//bazel/lean_wasm:patches/0007-emscripten-async-timers.patch",
+        "//bazel/lean_wasm:patches/0008-byte-array-copy-bool-abi.patch",
     ],
     profile = "compiler",
 )
