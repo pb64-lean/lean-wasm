@@ -1,4 +1,9 @@
 import Std.Async.Timer
+import Std.Internal.UV.DNS
+import Std.Internal.UV.TCP
+import Std.Internal.UV.UDP
+import Std.Internal.UV.Signal
+import Std.Internal.UV.System
 
 open Std
 
@@ -61,6 +66,52 @@ private def parseDuration (marker input : String) : Except String Nat := do
   | some milliseconds => .ok milliseconds
   | none => .error s!"invalid duration: {value}"
 
+private def nativeErrors : IO String := do
+  let operations : Array (String × IO Unit) := #[
+    ("tcp", discard Internal.UV.TCP.Socket.new),
+    ("udp", discard Internal.UV.UDP.Socket.new),
+    ("dns", discard <| Internal.UV.DNS.getAddrInfo "localhost" "80" 0),
+    ("dns-reverse", discard <| Internal.UV.DNS.getNameInfo
+      (.v4 ⟨Net.IPv4Addr.ofParts 127 0 0 1, 80⟩)),
+    ("signal", discard <| Internal.UV.Signal.mk 15 false),
+    ("signal-repeating", discard <| Internal.UV.Signal.mk 15 true),
+    ("title", discard Internal.UV.System.getProcessTitle),
+    ("set-title", Internal.UV.System.setProcessTitle "conformance"),
+    ("uptime", discard Internal.UV.System.uptime),
+    ("pid", discard Internal.UV.System.osGetPid),
+    ("ppid", discard Internal.UV.System.osGetPpid),
+    ("cpus", discard Internal.UV.System.cpuInfo),
+    ("cwd", discard Internal.UV.System.cwd),
+    ("chdir", Internal.UV.System.chdir "/"),
+    ("home", discard Internal.UV.System.osHomedir),
+    ("temp", discard Internal.UV.System.osTmpdir),
+    ("passwd", discard Internal.UV.System.osGetPasswd),
+    ("group", discard <| Internal.UV.System.osGetGroup 0),
+    ("environ", discard Internal.UV.System.osEnviron),
+    ("getenv", discard <| Internal.UV.System.osGetenv "LEAN_WASM_TEST"),
+    ("setenv", Internal.UV.System.osSetenv "LEAN_WASM_TEST" "1"),
+    ("unsetenv", Internal.UV.System.osUnsetenv "LEAN_WASM_TEST"),
+    ("hostname", discard Internal.UV.System.osGetHostname),
+    ("priority", discard <| Internal.UV.System.osGetPriority 0),
+    ("set-priority", Internal.UV.System.osSetPriority 0 0),
+    ("uname", discard Internal.UV.System.osUname),
+    ("hrtime", discard Internal.UV.System.hrtime),
+    ("random", discard <| Internal.UV.System.random 8),
+    ("rusage", discard Internal.UV.System.getrusage),
+    ("exepath", discard Internal.UV.System.exePath),
+    ("free-memory", discard Internal.UV.System.freeMemory),
+    ("total-memory", discard Internal.UV.System.totalMemory),
+    ("constrained-memory", discard Internal.UV.System.constrainedMemory),
+    ("available-memory", discard Internal.UV.System.availableMemory)
+  ]
+  let results ← operations.mapM fun (name, operation) => do
+    try
+      operation
+      return s!"{name}:unexpected success"
+    catch error =>
+      return s!"{name}:{error}"
+  return String.intercalate "\n" results.toList
+
 @[export lean_wasm_async_timer_dispatch]
 def dispatch (input : String) : IO String :=
   if input.startsWith "sleep:" then
@@ -81,5 +132,7 @@ def dispatch (input : String) : IO String :=
     startInterval
   else if input == "interval-status" then
     intervalStatus
+  else if input == "native-errors" then
+    nativeErrors
   else
     throw (IO.userError s!"unsupported timer operation: {input}")

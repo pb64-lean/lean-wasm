@@ -61,6 +61,11 @@ test("Std.Async timers run in supported browsers", { timeout: 120000 }, async ()
 
           const initialized = consume(module._lean_wasm_initialize());
           try {
+            const nativeErrors = invoke("native-errors").split("\n");
+            if (nativeErrors.length !== 34 || nativeErrors.some(result =>
+              !/^[a-z-]+:native (TCP sockets|UDP sockets|DNS operations|process signals|system operations) are unavailable in the browser$/.test(result))) {
+              throw new Error(`native IO errors did not remain recoverable: ${nativeErrors.join("; ")}`);
+            }
             const sleepStart = invoke("sleep:200");
             const sleepImmediate = invoke("sleep-status");
             await delay(10);

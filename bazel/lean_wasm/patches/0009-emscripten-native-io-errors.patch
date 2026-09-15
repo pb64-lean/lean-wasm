@@ -1,0 +1,490 @@
+diff --git a/src/runtime/uv/dns.cpp b/src/runtime/uv/dns.cpp
+--- a/src/runtime/uv/dns.cpp
++++ b/src/runtime/uv/dns.cpp
+@@ -174,16 +174,12 @@
+ 
+ // Std.Internal.IO.Async.DNS.getAddrInfo (host service : @& String) (family : UInt8) : IO (IO.Promise (Except IO.Error (Array IPAddr)))
+ extern "C" LEAN_EXPORT lean_obj_res lean_uv_dns_get_info(b_obj_arg name, b_obj_arg service, uint8_t family) {
+-    lean_always_assert(
+-        false && ("Please build a version of Lean4 with libuv to invoke this.")
+-    );
++    return io_result_mk_error("native DNS operations are unavailable in the browser");
+ }
+ 
+ // Std.Internal.IO.Async.DNS.getNameInfo (host : @& SocketAddress) : IO (IO.Promise (Except IO.Error (String × String)))
+ extern "C" LEAN_EXPORT lean_obj_res lean_uv_dns_get_name(b_obj_arg ip_addr) {
+-    lean_always_assert(
+-        false && ("Please build a version of Lean4 with libuv to invoke this.")
+-    );
++    return io_result_mk_error("native DNS operations are unavailable in the browser");
+ }
+ 
+ #endif
+diff --git a/src/runtime/uv/tcp.cpp b/src/runtime/uv/tcp.cpp
+--- a/src/runtime/uv/tcp.cpp
++++ b/src/runtime/uv/tcp.cpp
+@@ -718,57 +718,40 @@
+ // TCP Socket Operations
+ 
+ extern "C" LEAN_EXPORT lean_obj_res lean_uv_tcp_new() {
+-    lean_always_assert(
+-        false && ("Please build a version of Lean4 with libuv to invoke this.")
+-    );
++    return io_result_mk_error("native TCP sockets are unavailable in the browser");
+ }
+ 
+ extern "C" LEAN_EXPORT lean_obj_res lean_uv_tcp_connect(b_obj_arg socket, b_obj_arg addr) {
+-    lean_always_assert(
+-        false && ("Please build a version of Lean4 with libuv to invoke this.")
+-    );
++    return io_result_mk_error("native TCP sockets are unavailable in the browser");
+ }
+ 
+ extern "C" LEAN_EXPORT lean_obj_res lean_uv_tcp_send(b_obj_arg socket, obj_arg data) {
+-    lean_always_assert(
+-        false && ("Please build a version of Lean4 with libuv to invoke this.")
+-    );
++    lean_dec(data);
++    return io_result_mk_error("native TCP sockets are unavailable in the browser");
+ }
+ 
+ extern "C" LEAN_EXPORT lean_obj_res lean_uv_tcp_recv(b_obj_arg socket, uint64_t buffer_size) {
+-    lean_always_assert(
+-        false && ("Please build a version of Lean4 with libuv to invoke this.")
+-    );
++    return io_result_mk_error("native TCP sockets are unavailable in the browser");
+ }
+ 
+ extern "C" LEAN_EXPORT lean_obj_res lean_uv_tcp_bind(b_obj_arg socket, b_obj_arg addr) {
+-    lean_always_assert(
+-        false && ("Please build a version of Lean4 with libuv to invoke this.")
+-    );
++    return io_result_mk_error("native TCP sockets are unavailable in the browser");
+ }
+ 
+ extern "C" LEAN_EXPORT lean_obj_res lean_uv_tcp_listen(b_obj_arg socket, int32_t backlog) {
+-    lean_always_assert(
+-        false && ("Please build a version of Lean4 with libuv to invoke this.")
+-    );
++    return io_result_mk_error("native TCP sockets are unavailable in the browser");
+ }
+ 
+ extern "C" LEAN_EXPORT lean_obj_res lean_uv_tcp_cancel_accept(b_obj_arg socket) {
+-    lean_always_assert(
+-        false && ("Please build a version of Lean4 with libuv to invoke this.")
+-    );
++    return io_result_mk_error("native TCP sockets are unavailable in the browser");
+ }
+ 
+ extern "C" LEAN_EXPORT lean_obj_res lean_uv_tcp_accept(b_obj_arg socket) {
+-    lean_always_assert(
+-        false && ("Please build a version of Lean4 with libuv to invoke this.")
+-    );
++    return io_result_mk_error("native TCP sockets are unavailable in the browser");
+ }
+ 
+ extern "C" LEAN_EXPORT lean_obj_res lean_uv_tcp_shutdown(b_obj_arg socket) {
+-    lean_always_assert(
+-        false && ("Please build a version of Lean4 with libuv to invoke this.")
+-    );
++    return io_result_mk_error("native TCP sockets are unavailable in the browser");
+ }
+ 
+ 
+@@ -776,27 +759,19 @@
+ // TCP Socket Utility Functions
+ 
+ extern "C" LEAN_EXPORT lean_obj_res lean_uv_tcp_getpeername(b_obj_arg socket) {
+-    lean_always_assert(
+-        false && ("Please build a version of Lean4 with libuv to invoke this.")
+-    );
++    return io_result_mk_error("native TCP sockets are unavailable in the browser");
+ }
+ 
+ extern "C" LEAN_EXPORT lean_obj_res lean_uv_tcp_getsockname(b_obj_arg socket) {
+-    lean_always_assert(
+-        false && ("Please build a version of Lean4 with libuv to invoke this.")
+-    );
++    return io_result_mk_error("native TCP sockets are unavailable in the browser");
+ }
+ 
+ extern "C" LEAN_EXPORT lean_obj_res lean_uv_tcp_nodelay(b_obj_arg socket) {
+-    lean_always_assert(
+-        false && ("Please build a version of Lean4 with libuv to invoke this.")
+-    );
++    return io_result_mk_error("native TCP sockets are unavailable in the browser");
+ }
+ 
+ extern "C" LEAN_EXPORT lean_obj_res lean_uv_tcp_keepalive(b_obj_arg socket, int32_t enable, uint32_t delay) {
+-    lean_always_assert(
+-        false && ("Please build a version of Lean4 with libuv to invoke this.")
+-    );
++    return io_result_mk_error("native TCP sockets are unavailable in the browser");
+ }
+ 
+ #endif
+diff --git a/src/runtime/uv/udp.cpp b/src/runtime/uv/udp.cpp
+--- a/src/runtime/uv/udp.cpp
++++ b/src/runtime/uv/udp.cpp
+@@ -545,84 +545,59 @@
+ #else
+ 
+ extern "C" LEAN_EXPORT lean_obj_res lean_uv_udp_new() {
+-    lean_always_assert(
+-        false && ("Please build a version of Lean4 with libuv to invoke this.")
+-    );
++    return io_result_mk_error("native UDP sockets are unavailable in the browser");
+ }
+ 
+ extern "C" LEAN_EXPORT lean_obj_res lean_uv_udp_bind(b_obj_arg socket, b_obj_arg addr) {
+-    lean_always_assert(
+-        false && ("Please build a version of Lean4 with libuv to invoke this.")
+-    );
++    return io_result_mk_error("native UDP sockets are unavailable in the browser");
+ }
+ 
+ extern "C" LEAN_EXPORT lean_obj_res lean_uv_udp_connect(b_obj_arg socket, b_obj_arg addr) {
+-    lean_always_assert(
+-        false && ("Please build a version of Lean4 with libuv to invoke this.")
+-    );
++    return io_result_mk_error("native UDP sockets are unavailable in the browser");
+ }
+ 
+ extern "C" LEAN_EXPORT lean_obj_res lean_uv_udp_send(b_obj_arg socket, obj_arg data, b_obj_arg opt_addr) {
+-    lean_always_assert(
+-        false && ("Please build a version of Lean4 with libuv to invoke this.")
+-    );
++    lean_dec(data);
++    return io_result_mk_error("native UDP sockets are unavailable in the browser");
+ }
+ 
+ extern "C" LEAN_EXPORT lean_obj_res lean_uv_udp_recv(b_obj_arg socket, uint64_t buffer_size) {
+-    lean_always_assert(
+-        false && ("Please build a version of Lean4 with libuv to invoke this.")
+-    );
++    return io_result_mk_error("native UDP sockets are unavailable in the browser");
+ }
+ 
+ // =======================================
+ // UDP Socket Utility Functions
+ 
+ extern "C" LEAN_EXPORT lean_obj_res lean_uv_udp_getpeername(b_obj_arg socket) {
+-    lean_always_assert(
+-        false && ("Please build a version of Lean4 with libuv to invoke this.")
+-    );
++    return io_result_mk_error("native UDP sockets are unavailable in the browser");
+ }
+ 
+ extern "C" LEAN_EXPORT lean_obj_res lean_uv_udp_getsockname(b_obj_arg socket) {
+-    lean_always_assert(
+-        false && ("Please build a version of Lean4 with libuv to invoke this.")
+-    );
++    return io_result_mk_error("native UDP sockets are unavailable in the browser");
+ }
+ 
+ extern "C" LEAN_EXPORT lean_obj_res lean_uv_udp_set_broadcast(b_obj_arg socket, uint8_t enable) {
+-    lean_always_assert(
+-        false && ("Please build a version of Lean4 with libuv to invoke this.")
+-    );
++    return io_result_mk_error("native UDP sockets are unavailable in the browser");
+ }
+ 
+ extern "C" LEAN_EXPORT lean_obj_res lean_uv_udp_set_multicast_loop(b_obj_arg socket, uint8_t enable) {
+-    lean_always_assert(
+-        false && ("Please build a version of Lean4 with libuv to invoke this.")
+-    );
++    return io_result_mk_error("native UDP sockets are unavailable in the browser");
+ }
+ 
+ extern "C" LEAN_EXPORT lean_obj_res lean_uv_udp_set_multicast_ttl(b_obj_arg socket, uint32_t ttl) {
+-    lean_always_assert(
+-        false && ("Please build a version of Lean4 with libuv to invoke this.")
+-    );
++    return io_result_mk_error("native UDP sockets are unavailable in the browser");
+ }
+ 
+ extern "C" LEAN_EXPORT lean_obj_res lean_uv_udp_set_membership(b_obj_arg socket, b_obj_arg multicast_addr, b_obj_arg interface_addr, uint8_t membership) {
+-    lean_always_assert(
+-        false && ("Please build a version of Lean4 with libuv to invoke this.")
+-    );
++    return io_result_mk_error("native UDP sockets are unavailable in the browser");
+ }
+ 
+ extern "C" LEAN_EXPORT lean_obj_res lean_uv_udp_set_multicast_interface(b_obj_arg socket, b_obj_arg interface_addr) {
+-    lean_always_assert(
+-        false && ("Please build a version of Lean4 with libuv to invoke this.")
+-    );
++    return io_result_mk_error("native UDP sockets are unavailable in the browser");
+ }
+ 
+ extern "C" LEAN_EXPORT lean_obj_res lean_uv_udp_set_ttl(b_obj_arg socket, uint32_t ttl) {
+-    lean_always_assert(
+-        false && ("Please build a version of Lean4 with libuv to invoke this.")
+-    );
++    return io_result_mk_error("native UDP sockets are unavailable in the browser");
+ }
+ 
+ #endif
+diff --git a/src/runtime/uv/signal.cpp b/src/runtime/uv/signal.cpp
+--- a/src/runtime/uv/signal.cpp
++++ b/src/runtime/uv/signal.cpp
+@@ -274,30 +274,22 @@
+ 
+ /* Std.Internal.UV.Signal.mk (signum : Int32) (repeating : Bool) : IO Signal */
+ extern "C" LEAN_EXPORT lean_obj_res lean_uv_signal_mk(uint32_t signum_obj, uint8_t repeating) {
+-    lean_always_assert(
+-        false && ("Please build a version of Lean4 with libuv to invoke this.")
+-    );
++    return io_result_mk_error("native process signals are unavailable in the browser");
+ }
+ 
+ /* Std.Internal.UV.Signal.next (signal : @& Signal) : IO (IO.Promise Int) */
+ extern "C" LEAN_EXPORT lean_obj_res lean_uv_signal_next(b_obj_arg signal) {
+-    lean_always_assert(
+-        false && ("Please build a version of Lean4 with libuv to invoke this.")
+-    );
++    return io_result_mk_error("native process signals are unavailable in the browser");
+ }
+ 
+ /* Std.Internal.UV.Signal.stop (signal : @& Signal) : IO Unit */
+ extern "C" LEAN_EXPORT lean_obj_res lean_uv_signal_stop(b_obj_arg signal) {
+-    lean_always_assert(
+-        false && ("Please build a version of Lean4 with libuv to invoke this.")
+-    );
++    return io_result_mk_error("native process signals are unavailable in the browser");
+ }
+ 
+ /* Std.Internal.UV.Signal.cancel (signal : @& Signal) : IO Unit */
+ extern "C" LEAN_EXPORT lean_obj_res lean_uv_signal_cancel(b_obj_arg obj) {
+-    lean_always_assert(
+-        false && ("Please build a version of Lean4 with libuv to invoke this.")
+-    );
++    return io_result_mk_error("native process signals are unavailable in the browser");
+ }
+ 
+ #endif
+diff --git a/src/runtime/uv/system.cpp b/src/runtime/uv/system.cpp
+--- a/src/runtime/uv/system.cpp
++++ b/src/runtime/uv/system.cpp
+@@ -552,193 +552,137 @@
+ 
+ // Std.Internal.UV.System.getProcessTitle : IO String
+ extern "C" LEAN_EXPORT lean_obj_res lean_uv_get_process_title() {
+-    lean_always_assert(
+-        false && ("Please build a version of Lean4 with libuv to invoke this.")
+-    );
++    return io_result_mk_error("native system operations are unavailable in the browser");
+ }
+ 
+ // Std.Internal.UV.System.setProcessTitle : @& String → IO Unit
+ extern "C" LEAN_EXPORT lean_obj_res lean_uv_set_process_title(b_obj_arg title) {
+-    lean_always_assert(
+-        false && ("Please build a version of Lean4 with libuv to invoke this.")
+-    );
++    return io_result_mk_error("native system operations are unavailable in the browser");
+ }
+ 
+ // Std.Internal.UV.System.uptime : IO UInt64
+ extern "C" LEAN_EXPORT lean_obj_res lean_uv_uptime() {
+-    lean_always_assert(
+-        false && ("Please build a version of Lean4 with libuv to invoke this.")
+-    );
++    return io_result_mk_error("native system operations are unavailable in the browser");
+ }
+ 
+ // Std.Internal.UV.System.osGetPid : IO UInt64
+ extern "C" LEAN_EXPORT lean_obj_res lean_uv_os_getpid() {
+-    lean_always_assert(
+-        false && ("Please build a version of Lean4 with libuv to invoke this.")
+-    );
++    return io_result_mk_error("native system operations are unavailable in the browser");
+ }
+ 
+ // Std.Internal.UV.System.osGetPpid : IO UInt64
+ extern "C" LEAN_EXPORT lean_obj_res lean_uv_os_getppid() {
+-    lean_always_assert(
+-        false && ("Please build a version of Lean4 with libuv to invoke this.")
+-    );
++    return io_result_mk_error("native system operations are unavailable in the browser");
+ }
+ 
+ // Std.Internal.UV.System.cpuInfo : IO (Array CPUInfo)
+ extern "C" LEAN_EXPORT lean_obj_res lean_uv_cpu_info() {
+-    lean_always_assert(
+-        false && ("Please build a version of Lean4 with libuv to invoke this.")
+-    );
++    return io_result_mk_error("native system operations are unavailable in the browser");
+ }
+ 
+ // Std.Internal.UV.System.cwd : IO String
+ extern "C" LEAN_EXPORT lean_obj_res lean_uv_cwd() {
+-    lean_always_assert(
+-        false && ("Please build a version of Lean4 with libuv to invoke this.")
+-    );
++    return io_result_mk_error("native system operations are unavailable in the browser");
+ }
+ 
+ // Std.Internal.UV.System.chdir : String → IO Unit
+ extern "C" LEAN_EXPORT lean_obj_res lean_uv_chdir(b_obj_arg path) {
+-    lean_always_assert(
+-        false && ("Please build a version of Lean4 with libuv to invoke this.")
+-    );
++    return io_result_mk_error("native system operations are unavailable in the browser");
+ }
+ 
+ // Std.Internal.UV.System.osHomedir : IO String
+ extern "C" LEAN_EXPORT lean_obj_res lean_uv_os_homedir() {
+-    lean_always_assert(
+-        false && ("Please build a version of Lean4 with libuv to invoke this.")
+-    );
++    return io_result_mk_error("native system operations are unavailable in the browser");
+ }
+ 
+ // Std.Internal.UV.System.osTmpdir : IO String
+ extern "C" LEAN_EXPORT lean_obj_res lean_uv_os_tmpdir() {
+-    lean_always_assert(
+-        false && ("Please build a version of Lean4 with libuv to invoke this.")
+-    );
++    return io_result_mk_error("native system operations are unavailable in the browser");
+ }
+ 
+ // Std.Internal.UV.System.osGetPasswd : IO PasswdInfo
+ extern "C" LEAN_EXPORT lean_obj_res lean_uv_os_get_passwd() {
+-    lean_always_assert(
+-        false && ("Please build a version of Lean4 with libuv to invoke this.")
+-    );
++    return io_result_mk_error("native system operations are unavailable in the browser");
+ }
+ 
+ // Std.Internal.UV.System.osGetGroup : IO (Option GroupInfo)
+ extern "C" LEAN_EXPORT lean_obj_res lean_uv_os_get_group(uint64_t gid) {
+-    lean_always_assert(
+-        false && ("Please build a version of Lean4 with libuv to invoke this.")
+-    );
++    return io_result_mk_error("native system operations are unavailable in the browser");
+ }
+ 
+ // Std.Internal.UV.System.osEnviron : IO (Array (String × String))
+ extern "C" LEAN_EXPORT lean_obj_res lean_uv_os_environ() {
+-    lean_always_assert(
+-        false && ("Please build a version of Lean4 with libuv to invoke this.")
+-    );
++    return io_result_mk_error("native system operations are unavailable in the browser");
+ }
+ 
+ // Std.Internal.UV.System.osGetenv : @& String → IO (Option String)
+ extern "C" LEAN_EXPORT lean_obj_res lean_uv_os_getenv(b_obj_arg name) {
+-    lean_always_assert(
+-        false && ("Please build a version of Lean4 with libuv to invoke this.")
+-    );
++    return io_result_mk_error("native system operations are unavailable in the browser");
+ }
+ 
+ // Std.Internal.UV.System.osSetenv : @& String → @& String → IO Unit
+ extern "C" LEAN_EXPORT lean_obj_res lean_uv_os_setenv(b_obj_arg name, b_obj_arg value) {
+-    lean_always_assert(
+-        false && ("Please build a version of Lean4 with libuv to invoke this.")
+-    );
++    return io_result_mk_error("native system operations are unavailable in the browser");
+ }
+ 
+ // Std.Internal.UV.System.osUnsetenv : @& String → IO Unit
+ extern "C" LEAN_EXPORT lean_obj_res lean_uv_os_unsetenv(b_obj_arg name) {
+-    lean_always_assert(
+-        false && ("Please build a version of Lean4 with libuv to invoke this.")
+-    );
++    return io_result_mk_error("native system operations are unavailable in the browser");
+ }
+ 
+ // Std.Internal.UV.System.osGetHostname : IO String
+ extern "C" LEAN_EXPORT lean_obj_res lean_uv_os_gethostname() {
+-    lean_always_assert(
+-        false && ("Please build a version of Lean4 with libuv to invoke this.")
+-    );
++    return io_result_mk_error("native system operations are unavailable in the browser");
+ }
+ 
+ // Std.Internal.UV.System.osGetPriority : UInt64 → IO Int
+ extern "C" LEAN_EXPORT lean_obj_res lean_uv_os_getpriority(uint64_t pid) {
+-    lean_always_assert(
+-        false && ("Please build a version of Lean4 with libuv to invoke this.")
+-    );
++    return io_result_mk_error("native system operations are unavailable in the browser");
+ }
+ 
+ // Std.Internal.UV.System.osSetPriority : UInt64 → Int → IO Unit
+ extern "C" LEAN_EXPORT lean_obj_res lean_uv_os_setpriority(uint64_t pid, int64_t priority) {
+-    lean_always_assert(
+-        false && ("Please build a version of Lean4 with libuv to invoke this.")
+-    );
++    return io_result_mk_error("native system operations are unavailable in the browser");
+ }
+ 
+ // Std.Internal.UV.System.osUname : IO UnameInfo
+ extern "C" LEAN_EXPORT lean_obj_res lean_uv_os_uname() {
+-    lean_always_assert(
+-        false && ("Please build a version of Lean4 with libuv to invoke this.")
+-    );
++    return io_result_mk_error("native system operations are unavailable in the browser");
+ }
+ 
+ // Std.Internal.UV.System.hrtime : IO UInt64
+ extern "C" LEAN_EXPORT lean_obj_res lean_uv_hrtime() {
+-    lean_always_assert(
+-        false && ("Please build a version of Lean4 with libuv to invoke this.")
+-    );
++    return io_result_mk_error("native system operations are unavailable in the browser");
+ }
+ 
+ // Std.Internal.UV.System.random : UInt64 → IO (IO.Promise (Except IO.Error (Array UInt8)))
+ extern "C" LEAN_EXPORT lean_obj_res lean_uv_random(uint64_t size) {
+-    lean_always_assert(
+-        false && ("Please build a version of Lean4 with libuv to invoke this.")
+-    );
++    return io_result_mk_error("native system operations are unavailable in the browser");
+ }
+ 
+ // Std.Internal.UV.System.getrusage : IO RUsage
+ extern "C" LEAN_EXPORT lean_obj_res lean_uv_getrusage() {
+-    lean_always_assert(
+-        false && ("Please build a version of Lean4 with libuv to invoke this.")
+-    );
++    return io_result_mk_error("native system operations are unavailable in the browser");
+ }
+ // Std.Internal.UV.System.exePath : IO String
+ extern "C" LEAN_EXPORT lean_obj_res lean_uv_exepath() {
+-    lean_always_assert(
+-        false && ("Please build a version of Lean4 with libuv to invoke this.")
+-    );
++    return io_result_mk_error("native system operations are unavailable in the browser");
+ }
+ // Std.Internal.UV.System.freeMemory : IO UInt64
+ extern "C" LEAN_EXPORT lean_obj_res lean_uv_get_free_memory() {
+-    lean_always_assert(
+-        false && ("Please build a version of Lean4 with libuv to invoke this.")
+-    );
++    return io_result_mk_error("native system operations are unavailable in the browser");
+ }
+ // Std.Internal.UV.System.totalMemory : IO UInt64
+ extern "C" LEAN_EXPORT lean_obj_res lean_uv_get_total_memory() {
+-    lean_always_assert(
+-        false && ("Please build a version of Lean4 with libuv to invoke this.")
+-    );
++    return io_result_mk_error("native system operations are unavailable in the browser");
+ }
+ // Std.Internal.UV.System.constrainedMemory : IO UInt64
+ extern "C" LEAN_EXPORT lean_obj_res lean_uv_get_constrained_memory() {
+-    lean_always_assert(
+-        false && ("Please build a version of Lean4 with libuv to invoke this.")
+-    );
++    return io_result_mk_error("native system operations are unavailable in the browser");
+ }
+ // Std.Internal.UV.System.availableMemory : IO UInt64
+ extern "C" LEAN_EXPORT lean_obj_res lean_uv_get_available_memory() {
+-    lean_always_assert(
+-        false && ("Please build a version of Lean4 with libuv to invoke this.")
+-    );
++    return io_result_mk_error("native system operations are unavailable in the browser");
+ }
+ 
+ #endif

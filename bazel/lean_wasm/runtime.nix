@@ -57,6 +57,7 @@ let
       patch -d source -p1 < ${./patches/0006-32bit-boxed-values.patch}
       patch -d source -p1 < ${./patches/0007-emscripten-async-timers.patch}
       patch -d source -p1 < ${./patches/0008-byte-array-copy-bool-abi.patch}
+      patch -d source -p1 < ${./patches/0009-emscripten-native-io-errors.patch}
     ''}${pkgs.lib.optionalString compiler ''
       substituteInPlace source/src/CMakeLists.txt \
         --replace-fail 'set(GIT_SHA1 "")' 'set(GIT_SHA1 "${leanRevision}")'
@@ -151,7 +152,7 @@ if [[ -z "''${EM_CACHE:-}" ]]; then
 else
   mkdir -p "$EM_CACHE"
 fi
-exec ${pkgs.emscripten}/bin/emcc "$@"
+${pkgs.emscripten}/bin/emcc "$@"
 EOF
     chmod +x "$out/bin/emcc"
     printf '%s\n' '${pkgs.emscripten.version}' > "$out/emscripten-version"

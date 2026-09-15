@@ -50,6 +50,11 @@ test("Std.Async timers resolve and stop in the browser-compatible Wasm runtime",
   const module = await createLeanWasmModule({ noInitialRun: true, wasmBinary });
   assert.deepEqual(consume(module, module._lean_wasm_initialize()), { status: 0, body: "" });
   try {
+    const nativeErrors = invoke(module, "native-errors").split("\n");
+    assert.equal(nativeErrors.length, 34);
+    for (const result of nativeErrors) {
+      assert.match(result, /^[a-z-]+:native (TCP sockets|UDP sockets|DNS operations|process signals|system operations) are unavailable in the browser$/);
+    }
     assert.equal(invoke(module, "sleep:200"), "started");
     assert.equal(invoke(module, "sleep-status"), "pending");
     await delay(10);

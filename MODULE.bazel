@@ -47,6 +47,7 @@ wasm_runtime.runtime(
         "//bazel/lean_wasm:patches/0006-32bit-boxed-values.patch",
         "//bazel/lean_wasm:patches/0007-emscripten-async-timers.patch",
         "//bazel/lean_wasm:patches/0008-byte-array-copy-bool-abi.patch",
+        "//bazel/lean_wasm:patches/0009-emscripten-native-io-errors.patch",
     ],
 )
 use_repo(wasm_runtime, "lean_wasm_runtime")
@@ -65,6 +66,7 @@ wasm_runtime.runtime(
         "//bazel/lean_wasm:patches/0006-32bit-boxed-values.patch",
         "//bazel/lean_wasm:patches/0007-emscripten-async-timers.patch",
         "//bazel/lean_wasm:patches/0008-byte-array-copy-bool-abi.patch",
+        "//bazel/lean_wasm:patches/0009-emscripten-native-io-errors.patch",
     ],
     profile = "threaded",
 )
@@ -84,6 +86,7 @@ wasm_runtime.runtime(
         "//bazel/lean_wasm:patches/0006-32bit-boxed-values.patch",
         "//bazel/lean_wasm:patches/0007-emscripten-async-timers.patch",
         "//bazel/lean_wasm:patches/0008-byte-array-copy-bool-abi.patch",
+        "//bazel/lean_wasm:patches/0009-emscripten-native-io-errors.patch",
     ],
     profile = "compiler",
 )
