@@ -108,7 +108,7 @@ export class LeanApplicationClient<View = unknown, Output = unknown> {
   readonly #queue: QueueJob[] = [];
   readonly #waitingCompletions: QueueJob[] = [];
   readonly #effects = new Map<string, symbol>();
-  readonly #effectScopes = new Map<string, string | null>();
+  readonly #effectScopes = new Map<string, { readonly key: string | null; readonly handle: OpaqueHandle }>();
   readonly #resourceScopes = new Map<string, { readonly parent: string | null; readonly handle: OpaqueHandle }>();
   readonly #hostSubscriptions = new Map<string, { source: ApplicationSubscriptionWire; scope: ResourceScope; targets: readonly (Element | null)[] }>();
   readonly #subscriptions = new Map<string, InstalledSubscription>();
@@ -309,11 +309,9 @@ export class LeanApplicationClient<View = unknown, Output = unknown> {
       }
     }
     const removed = new Set([...this.#resourceScopes.keys()].filter(key => !declared.has(key)));
-    for (const [requestId, key] of this.#effectScopes) {
+    for (const [requestId, {key}] of this.#effectScopes) {
       if (key !== null && removed.has(key)) {
-        this.#effects.delete(requestId);
-        this.#effectScopes.delete(requestId);
-        this.#provider.cancel(requestId);
+        this.#cancelEffect(requestId);
       }
     }
     const owners = [...removed].map(key => this.#resourceScopes.get(key)!)
@@ -354,9 +352,7 @@ export class LeanApplicationClient<View = unknown, Output = unknown> {
     this.#revision = revision;
 
     for (const requestId of frame.cancellations) {
-      this.#effects.delete(requestId);
-      this.#effectScopes.delete(requestId);
-      this.#provider.cancel(requestId);
+      this.#cancelEffect(requestId);
     }
     const retiredBindings = this.#removeSubscriptions(frame.subscriptions);
     try {
@@ -376,9 +372,9 @@ export class LeanApplicationClient<View = unknown, Output = unknown> {
       }
       const token = Symbol(effect.requestId);
       this.#effects.set(effect.requestId, token);
-      this.#effectScopes.set(effect.requestId, effect.resourceScope);
       const { resourceScope, ...request } = effect;
       const scope = resourceScope === null ? this.#scope : this.#resourceScopes.get(resourceScope)!.handle;
+      this.#effectScopes.set(effect.requestId, {key: resourceScope, handle: scope});
       void this.#provider.handle({ ...request, scope }).then(completion => this.#completeEffect(effect.requestId, token, completion))
         .catch(error => this.#report(error));
     }
@@ -387,11 +383,16 @@ export class LeanApplicationClient<View = unknown, Output = unknown> {
 
   #acceptDisposed(response: ApplicationDisposed, reason: unknown): void {
     for (const requestId of response.cancellations) {
-      this.#effects.delete(requestId);
-      this.#effectScopes.delete(requestId);
-      this.#provider.cancel(requestId, reason);
+      this.#cancelEffect(requestId, reason);
     }
     this.#removeSubscriptions();
+  }
+
+  #cancelEffect(requestId: string, reason?: unknown): void {
+    const scope = this.#effectScopes.get(requestId);
+    this.#effects.delete(requestId);
+    this.#effectScopes.delete(requestId);
+    if (scope !== undefined) this.#provider.cancel(scope.handle, requestId, reason);
   }
 
   async #completeEffect(requestId: string, token: symbol, completion: HostCompletionWire): Promise<void> {

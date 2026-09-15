@@ -68,8 +68,9 @@ test("named computations preserve raw bytes, declared capabilities, and request 
   if (failure.kind === "failure") assert.equal(failure.error.code, "unavailable");
   await denied.dispose();
   const provider = new BrowserEffectProvider({}, {allowedCapabilities: ["computation:example.work"], computations: modules.computations});
-  const pending = provider.handle({...call, scope: provider.openScope()});
-  provider.cancel("1");
+  const scope = provider.openScope();
+  const pending = provider.handle({...call, scope});
+  provider.cancel(scope, "1");
   const completion = await pending;
   assert.equal(completion.kind, "failure");
   if (completion.kind === "failure") assert.equal(completion.error.code, "cancelled");

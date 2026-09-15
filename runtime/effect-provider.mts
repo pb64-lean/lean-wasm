@@ -139,6 +139,10 @@ function failure(requestId: string, code: HostErrorCode, message: string): HostC
   return Object.freeze({ version: HOST_PROTOCOL_VERSION, requestId, kind: "failure", error: Object.freeze({ code, message }) });
 }
 
+function requestKey(scope: OpaqueHandle, requestId: string): string {
+  return `${scope.slot}:${scope.generation}:${requestId}`;
+}
+
 function message(error: unknown): string {
   if (error instanceof Error) return error.message.slice(0, 1024 * 1024);
   return String(error).slice(0, 1024 * 1024);
@@ -275,10 +279,11 @@ export class BrowserEffectProvider implements ScopedResource {
     return this.#handles.retain(resourceScope, "worker", worker, cleanup);
   }
 
-  /** Abort a pending request and suppress any later completion. */
-  cancel(requestId: string, reason: unknown = abortError("host request was cancelled")): boolean {
+  /** Abort a request in its owning scope; request IDs may repeat in other scopes. */
+  cancel(scope: OpaqueHandle, requestId: string, reason: unknown = abortError("host request was cancelled")): boolean {
     parseUInt64(requestId, "requestId");
-    const pending = this.#pending.get(requestId);
+    if (!this.#scopeHandles.has(scope, "host-object")) return false;
+    const pending = this.#pending.get(requestKey(scope, requestId));
     if (pending === undefined) return false;
     pending.controller.abort(reason);
     return true;
@@ -306,17 +311,18 @@ export class BrowserEffectProvider implements ScopedResource {
 
   async #execute(request: HostRequestWire): Promise<HostCompletionWire> {
     if (this.#closed) return failure(request.requestId, "disposed", "effect provider is disposed");
-    if (this.#pending.has(request.requestId)) return failure(request.requestId, "malformed", "requestId is already pending");
     let scope: ResourceScope;
     try { scope = this.#scopeHandles.get<ResourceScope>(request.scope, "host-object"); }
     catch (error) { return this.#failureFor(request.requestId, error); }
     if (!scope.active) return failure(request.requestId, "disposed", "host scope is disposed");
+    const key = requestKey(request.scope, request.requestId);
+    if (this.#pending.has(key)) return failure(request.requestId, "malformed", "requestId is already pending in this scope");
 
     const controller = new AbortController();
     const scopeAborted = () => controller.abort(scope.signal.reason ?? abortError("host scope was disposed"));
     scope.signal.addEventListener("abort", scopeAborted, { once: true });
     const removeScopeAbort = () => scope.signal.removeEventListener("abort", scopeAborted);
-    this.#pending.set(request.requestId, { controller, scope, removeScopeAbort });
+    this.#pending.set(key, { controller, scope, removeScopeAbort });
     let rejectAborted!: (reason: unknown) => void;
     const aborted = new Promise<never>((_resolve, reject) => { rejectAborted = reject; });
     const onAbort = () => rejectAborted(abortReason(controller.signal));
@@ -334,7 +340,7 @@ export class BrowserEffectProvider implements ScopedResource {
     } finally {
       controller.signal.removeEventListener("abort", onAbort);
       removeScopeAbort();
-      this.#pending.delete(request.requestId);
+      this.#pending.delete(key);
     }
   }
 

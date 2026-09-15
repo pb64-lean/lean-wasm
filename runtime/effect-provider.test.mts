@@ -71,9 +71,10 @@ test("host extension cancellation reaches its abort signal", async () => {
   const provider = new BrowserEffectProvider({}, {
     allowedCapabilities: ["extension:example.wait"], extensions: new Map([["example.wait", wait]]),
   });
-  const pending = provider.handle(request(provider.openScope(), "1", { kind: "extension", name: "example.wait", payload: "" }));
+  const scope = provider.openScope();
+  const pending = provider.handle(request(scope, "1", { kind: "extension", name: "example.wait", payload: "" }));
   await ready;
-  provider.cancel("1");
+  provider.cancel(scope, "1");
   const result = await pending;
   assert.equal(aborted, true);
   assert.equal(result.kind, "failure");
@@ -99,7 +100,7 @@ test("uncooperative extensions settle when their request or owner is cancelled",
     const pending = provider.handle(request(scope, "1", { kind: "extension", name: "example.wait", payload: "" }));
     await ready;
     assert.equal(provider.pending, 1);
-    if (action === "cancel") assert.equal(provider.cancel("1"), true);
+    if (action === "cancel") assert.equal(provider.cancel(scope, "1"), true);
     else if (action === "scope") await provider.closeScope(scope);
     else await provider.dispose();
     const completion = await pending;
@@ -111,6 +112,57 @@ test("uncooperative extensions settle when their request or owner is cancelled",
     assert.equal(await pending, completion);
     await provider.dispose();
   }
+});
+
+test("request IDs, cancellation, and recycled handles remain isolated across host scopes", async () => {
+  const calls = new Map<string, {signal: AbortSignal; finish: (value: string) => void}>();
+  const provider = new BrowserEffectProvider({}, {
+    allowedCapabilities: ["extension:example.wait"],
+    extensions: new Map([["example.wait", (payload, {signal}) => new Promise<string>(resolve => {
+      calls.set(payload, {signal: signal!, finish: resolve});
+    })]]),
+  });
+  const firstScope = provider.openScope();
+  const secondScope = provider.openScope();
+  const childScope = provider.openScope(firstScope);
+  const start = (scope: HostRequestWire["scope"], payload: string) => provider.handle(request(scope, "1", {
+    kind: "extension", name: "example.wait", payload,
+  }));
+  const first = start(firstScope, "first");
+  const second = start(secondScope, "second");
+  const child = start(childScope, "child");
+  assert.equal(provider.pending, 3);
+  const duplicate = await start(firstScope, "duplicate");
+  assert.equal(duplicate.kind, "failure");
+  if (duplicate.kind === "failure") assert.equal(duplicate.error.code, "malformed");
+  assert.equal(calls.has("duplicate"), false);
+
+  assert.equal(provider.cancel(childScope, "1"), true);
+  const cancelled = await child;
+  assert.equal(cancelled.kind, "failure");
+  if (cancelled.kind === "failure") assert.equal(cancelled.error.code, "cancelled");
+  assert.equal(calls.get("first")!.signal.aborted, false);
+  assert.equal(calls.get("second")!.signal.aborted, false);
+  assert.equal(provider.pending, 2);
+
+  await provider.closeScope(firstScope);
+  const disposed = await first;
+  assert.equal(disposed.kind, "failure");
+  if (disposed.kind === "failure") assert.equal(disposed.error.code, "disposed");
+  assert.equal(calls.get("second")!.signal.aborted, false);
+  const replacementScope = provider.openScope();
+  assert.equal(replacementScope.slot, firstScope.slot);
+  assert.notEqual(replacementScope.generation, firstScope.generation);
+  const replacement = start(replacementScope, "replacement");
+  assert.equal(provider.cancel(firstScope, "1"), false);
+  assert.equal(calls.get("replacement")!.signal.aborted, false);
+
+  calls.get("second")!.finish("second result");
+  calls.get("replacement")!.finish("replacement result");
+  assert.deepEqual(await second, {version: 2, requestId: "1", kind: "success", value: {kind: "text", value: "second result"}});
+  assert.deepEqual(await replacement, {version: 2, requestId: "1", kind: "success", value: {kind: "text", value: "replacement result"}});
+  assert.equal(provider.pending, 0);
+  await provider.dispose();
 });
 
 test("Lean can release a queried DOM handle without deleting the element", async () => {
@@ -487,7 +539,7 @@ test("Fetch cancellation stops the active attempt without retrying", async () =>
     policy: fetchPolicy({ retry: "read", attempts: 3 }),
   }) }));
   await active;
-  assert.equal(provider.cancel("33"), true);
+  assert.equal(provider.cancel(scope, "33"), true);
   const completion = await pending;
   assert.equal(attempts, 1);
   assert.equal(completion.kind, "failure");
@@ -515,11 +567,11 @@ test("sleep supports request-id cancellation and scope disposal", async () => {
   const pending = provider.handle(request(scope, "41", { kind: "sleep", milliseconds: "5000" }));
   await nextStarted;
   assert.equal(provider.pending, 1);
-  assert.equal(provider.cancel("41"), true);
+  assert.equal(provider.cancel(scope, "41"), true);
   const cancelled = await pending;
   assert.equal(cancelled.kind, "failure");
   if (cancelled.kind === "failure") assert.equal(cancelled.error.code, "cancelled");
-  assert.equal(provider.cancel("41"), false);
+  assert.equal(provider.cancel(scope, "41"), false);
 
   nextStarted = started();
   const disposedPending = provider.handle(request(scope, "42", { kind: "sleep", milliseconds: "5000" }));
@@ -749,9 +801,10 @@ test("cancelled fetch open disposes a late transaction without retaining it", as
     request: async () => { throw new Error("unexpected buffered request"); },
     open: () => { started(); return new Promise(resolve => { resolveOpen = resolve; }); },
   } }, { allowedCapabilities: ["fetch"] });
-  const pending = provider.handle(request(provider.openScope(), "1", { kind: "fetchOpen", request: fetchRequest() }));
+  const scope = provider.openScope();
+  const pending = provider.handle(request(scope, "1", { kind: "fetchOpen", request: fetchRequest() }));
   await ready;
-  provider.cancel("1");
+  provider.cancel(scope, "1");
   const completion = await pending;
   assert.equal(completion.kind, "failure");
   if (completion.kind === "failure") assert.equal(completion.error.code, "cancelled");

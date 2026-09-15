@@ -104,6 +104,64 @@ test("the application client binds events and cancels scoped effects through gen
   await provider.dispose();
 });
 
+test("applications sharing a provider isolate effects, cancellation, and disposal", async () => {
+  for (const resourceScope of [null, "component"] as const) {
+    for (const action of ["cancel", "dispose", ...(resourceScope === null ? [] : ["remove"])] as const) {
+      const calls: {signal: AbortSignal; finish: () => void}[] = [];
+      const errors: unknown[] = [];
+      const completions: string[] = [];
+      const provider = new BrowserEffectProvider({timer: {
+        sleep(_milliseconds, context = {}) {
+          return new Promise<void>(resolve => { calls.push({signal: context.signal!, finish: resolve}); });
+        },
+      }}, {allowedCapabilities: ["timer"]});
+      const create = (session: string) => {
+        let scope!: OpaqueHandle;
+        let revision = 0;
+        return new LeanApplicationClient(async source => {
+          const command = JSON.parse(source);
+          if (command.kind === "initialize") scope = command.scope;
+          if (command.kind === "dispose") return JSON.stringify({
+            version: 2, kind: "disposed", session, cancellations: ["1"],
+          });
+          if (command.kind === "complete") {
+            assert.equal(command.completion.kind, "success");
+            completions.push(session);
+          }
+          const response = JSON.parse(frame(session, scope, ++revision, {
+            effect: command.kind === "initialize", cancel: command.payload === "cancel",
+          }));
+          if (resourceScope !== null) {
+            response.resourceScopes = command.payload === "remove" ? [] : [{key: resourceScope, parent: null}];
+            for (const effect of response.effects) effect.resourceScope = resourceScope;
+          }
+          return JSON.stringify(response);
+        }, provider, {session, onError: error => errors.push(error)});
+      };
+      const first = create("first");
+      const second = create("second");
+      await first.initialize(null);
+      await second.initialize(null);
+      assert.equal(calls.length, 2);
+      assert.equal(provider.pending, 2);
+      if (action === "dispose") await first.dispose();
+      else await first.dispatch(action);
+      assert.equal(calls[0]!.signal.aborted, true, `${resourceScope}/${action} cancels its effect`);
+      assert.equal(calls[1]!.signal.aborted, false, `${resourceScope}/${action} preserves the other application`);
+      assert.equal(first.activeEffects, 0);
+      assert.equal(second.activeEffects, 1);
+      calls[0]!.finish();
+      calls[1]!.finish();
+      await eventually(() => completions.length === 1);
+      assert.deepEqual(completions, ["second"]);
+      assert.deepEqual(errors, []);
+      await first.dispose();
+      await second.dispose();
+      await provider.dispose();
+    }
+  }
+});
+
 test("application subscriptions can target the owning document and window", async () => {
   const provider = new BrowserEffectProvider({}, { allowedCapabilities: [] });
   const window = new EventTarget();
