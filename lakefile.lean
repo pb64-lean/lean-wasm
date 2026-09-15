@@ -26,6 +26,10 @@ lean_exe application_test where
   srcDir := "lean"
   root := `LeanWasm.ApplicationTest
 
+lean_exe extension_test where
+  srcDir := "lean"
+  root := `LeanWasm.ExtensionTest
+
 lean_exe conformance where
   srcDir := "examples/conformance"
   root := `Main

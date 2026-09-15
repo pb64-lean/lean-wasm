@@ -206,6 +206,13 @@ inductive SocketData where
   | text (value : String)
   | bytes (value : ByteArray)
 
+inductive ExtensionPayload where
+  | text (value : String)
+  | bytes (value : ByteArray)
+
+instance : Coe String ExtensionPayload := ⟨ExtensionPayload.text⟩
+instance : Coe ByteArray ExtensionPayload := ⟨ExtensionPayload.bytes⟩
+
 inductive HostCall where
   | consoleWrite (level : ConsoleLevel) (message : String)
   | monotonicNanos
@@ -234,7 +241,7 @@ inductive HostCall where
   /-- Creates a detached element and returns its scope-owned `.handle`. -/
   | domCreate (tagName : String)
   | domCall (target : Handle) (operation : DomOperation)
-  | extension (name payload : String)
+  | extension (name : String) (payload : ExtensionPayload)
 
 def HostCall.capability : HostCall → Capability
   | .consoleWrite _ _ => .console
@@ -598,9 +605,12 @@ private def operationJson (binary : BinaryEncoder) (call : HostCall) : StateM (A
     return "{\"kind\":\"domCall\",\"target\":" ++ handleJson target ++
       ",\"operation\":" ++ LeanWasm.Wire.jsonString operation ++
       ",\"payload\":" ++ payload ++ "}"
-  | .extension name payload =>
+  | .extension name (.text payload) =>
     return "{\"kind\":\"extension\",\"name\":" ++ LeanWasm.Wire.jsonString name ++
       ",\"payload\":" ++ LeanWasm.Wire.jsonString payload ++ "}"
+  | .extension name (.bytes payload) =>
+    return "{\"kind\":\"extension\",\"name\":" ++ LeanWasm.Wire.jsonString name ++
+      ",\"payloadType\":\"bytes\",\"payload\":" ++ (← binary payload) ++ "}"
 
 private def validateHostRequest (request : HostRequest) : Except String Unit := do
   match request.call with

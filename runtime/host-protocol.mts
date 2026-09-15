@@ -89,6 +89,7 @@ export type HostOperationWire =
   | { readonly kind: "domQuery"; readonly selector: string }
   | { readonly kind: "domCreate"; readonly tagName: string }
   | { readonly kind: "extension"; readonly name: string; readonly payload: string }
+  | { readonly kind: "extension"; readonly name: string; readonly payloadType: "bytes"; readonly payload: Uint8Array }
   | HostDomCallWire;
 
 export interface HostRequestWire {
@@ -427,9 +428,14 @@ function decodeOperation(value: unknown, options: RequiredLimits): HostOperation
       return Object.freeze({kind, name, payload: binaryValue(input.payload, "computation input", options)});
     }
     case "extension": {
-      const input = record(value, "host request operation", ["kind", "name", "payload"]);
+      const binary = "payloadType" in value;
+      const input = record(value, "host request operation", binary ? ["kind", "name", "payloadType", "payload"] : ["kind", "name", "payload"]);
       const name = text(input.name, "host extension name", 128, false);
       if (!isHostExtensionName(name)) throw new HostProtocolError("invalid host extension name");
+      if (binary) {
+        if (input.payloadType !== "bytes") throw new HostProtocolError("host extension payloadType must be bytes");
+        return Object.freeze({kind, name, payloadType: "bytes", payload: binaryValue(input.payload, "host extension payload", options)});
+      }
       return Object.freeze({ kind, name, payload: text(input.payload, "host extension payload", options.maxTextScalars) });
     }
     case "consoleWrite": {

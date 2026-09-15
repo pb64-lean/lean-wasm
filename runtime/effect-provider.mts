@@ -61,8 +61,22 @@ export interface HostExtensionContext extends CapabilityContext {
   readonly handles: OpaqueHandleTable;
 }
 
-/** Payload and result codecs belong to the extension; transport preserves their exact text. */
-export type HostExtension = (payload: string, context: HostExtensionContext) => string | Promise<string>;
+export type TextHostExtension = (payload: string, context: HostExtensionContext) => string | Promise<string>;
+export type BinaryHostExtension = (payload: Uint8Array, context: HostExtensionContext) => Uint8Array | Promise<Uint8Array>;
+
+/** Named extensions can accept text, bytes, or both, with matching result types. */
+export type HostExtension = TextHostExtension | {
+  readonly text?: TextHostExtension;
+  readonly bytes?: BinaryHostExtension;
+};
+
+function validExtension(value: HostExtension): boolean {
+  if (typeof value === "function") return true;
+  return value !== null && typeof value === "object" &&
+    (value.text === undefined || typeof value.text === "function") &&
+    (value.bytes === undefined || typeof value.bytes === "function") &&
+    (value.text !== undefined || value.bytes !== undefined);
+}
 
 export interface BrowserHostModule {
   readonly browserOptions?: BrowserCapabilityOptions;
@@ -110,7 +124,7 @@ export function combineBrowserHostModules(modules: readonly BrowserHostModule[])
     }
     for (const [name, extension] of module.extensions ?? []) {
       if (extensions.has(name)) throw new TypeError(`duplicate host extension ${name}`);
-      if (!isHostExtensionName(name) || typeof extension !== "function") throw new TypeError(`invalid host extension ${name}`);
+      if (!isHostExtensionName(name) || !validExtension(extension)) throw new TypeError(`invalid host extension ${name}`);
       extensions.set(name, extension);
     }
   }
@@ -195,7 +209,7 @@ export class BrowserEffectProvider implements ScopedResource {
       if (!isHostExtensionName(name) || typeof handler !== "function") throw new TypeError(`invalid subscription extension ${name}`);
     }
     for (const [name, handler] of this.#extensions) {
-      if (!isHostExtensionName(name) || typeof handler !== "function") throw new TypeError(`invalid host extension ${name}`);
+      if (!isHostExtensionName(name) || !validExtension(handler)) throw new TypeError(`invalid host extension ${name}`);
     }
     this.#allowed = allowed;
     this.#limits = {
@@ -358,9 +372,18 @@ export class BrowserEffectProvider implements ScopedResource {
       }
       case "extension": {
         this.#requireAllowed(`extension:${operation.name}`);
-        const handler = this.#extensions.get(operation.name);
-        if (!handler) throw new CapabilityError(`extension:${operation.name}`, "unavailable", `host extension ${operation.name} is not installed`);
-        const value = await handler(operation.payload, { ...context, handles: this.#handles });
+        const extension = this.#extensions.get(operation.name);
+        if (!extension) throw new CapabilityError(`extension:${operation.name}`, "unavailable", `host extension ${operation.name} is not installed`);
+        const extensionContext = {...context, handles: this.#handles};
+        if ("payloadType" in operation) {
+          const handler = typeof extension === "function" ? undefined : extension.bytes;
+          if (!handler) throw new CapabilityError(`extension:${operation.name}`, "unavailable", `host extension ${operation.name} does not accept binary payloads`);
+          const bytes = await handler(Uint8Array.from(operation.payload), extensionContext);
+          return {kind: "bytes", value: this.#encodeBytes(bytes, "host extension result")};
+        }
+        const handler = typeof extension === "function" ? extension : extension.text;
+        if (!handler) throw new CapabilityError(`extension:${operation.name}`, "unavailable", `host extension ${operation.name} does not accept text payloads`);
+        const value = await handler(operation.payload, extensionContext);
         return { kind: "text", value };
       }
       case "consoleWrite": {

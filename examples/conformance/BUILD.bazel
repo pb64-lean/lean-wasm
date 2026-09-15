@@ -166,7 +166,7 @@ lean_library(
     name = "application",
     srcs = ["Application.lean"],
     strip_module_prefix = "examples/conformance",
-    deps = ["//lean/LeanWasm:Application", "//lean/LeanWasm:Computation"],
+    deps = ["//lean/LeanWasm:Application", "//lean/LeanWasm:Computation", "//lean/LeanWasm:Extension"],
 )
 
 lean_wasm_binary(
@@ -229,6 +229,17 @@ lean_wasm_binary(
 )
 
 lean_wasm_binary(
+    name = "extension_application_wasm",
+    lean = ":application",
+    entry_module = "Application",
+    dispatch_function = "lean_wasm_extension_application_dispatch",
+    dispatch_mode = "io",
+    dispatch_type = "bytes",
+    capabilities = ["extension:example.binary"],
+    uses_lean_api = False,
+)
+
+lean_wasm_binary(
     name = "computation_application_wasm",
     lean = ":application",
     entry_module = "Application",
@@ -281,6 +292,7 @@ browser_test(
         ":byte_echo_wasm",
         ":binary_application_wasm",
         ":codec_application_wasm",
+        ":extension_application_wasm",
         "//runtime",
         "//testing:browser",
         "//testing:static_server",

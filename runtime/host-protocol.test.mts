@@ -11,6 +11,21 @@ import {
   encodeHostRequest,
 } from "./host-protocol.mjs";
 import type { HostFetchRequestWire, HostRequestWire } from "./host-protocol.mjs";
+import {decodePacket, encodeJsonPacket} from "./packet.mjs";
+
+test("extension requests preserve binary discriminators in packet and text transports", () => {
+  const bytes = new Uint8Array([0, 255, 128, 192]);
+  const request: HostRequestWire = {version: 2, requestId: "1", scope: {slot: 0, generation: 1},
+    operation: {kind: "extension", name: "example.binary", payloadType: "bytes", payload: bytes}};
+  assert.deepEqual(decodeHostRequest(encodeHostRequest(request)), request);
+  const packet = decodePacket(encodeJsonPacket(request));
+  assert.deepEqual(decodeHostRequest(packet.metadata, {attachments: packet.attachments}), request);
+  assert.throws(() => decodeHostRequest({...request, operation: {...request.operation, payloadType: "unknown"}}), /payloadType/);
+  assert.throws(() => decodeHostRequest(request, {maxBinaryBytes: 3}), /byte limit/);
+  assert.throws(() => decodeHostRequest({...request, operation: {kind: "extension", name: "example.binary", payload: bytes}}), /must be text/);
+  const text = {...request, operation: {kind: "extension", name: "example.text", payload: "λ"}} as const;
+  assert.deepEqual(decodeHostRequest(encodeHostRequest(text)), text);
+});
 
 const fetchRequest = (changes: Partial<HostFetchRequestWire> = {}): HostFetchRequestWire => ({
   url: "https://example.test/λ",

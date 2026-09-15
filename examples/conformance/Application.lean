@@ -1,5 +1,6 @@
 import LeanWasm.Application
 import LeanWasm.Computation
+import LeanWasm.Extension
 
 namespace LeanWasm.Conformance.Application
 
@@ -97,6 +98,26 @@ initialize codecDispatcherReady : Unit ← do
 @[export lean_wasm_codec_application_dispatch]
 def dispatchCodecApplication (source : ByteArray) : IO ByteArray := do
   let some current ← codecDispatcher.get | throw (IO.userError "The codec application runtime is unavailable")
+  current.dispatchBytes source
+
+private def binaryExtension : LeanWasm.Extension Payload Payload := {
+  name := "example.binary", input := payloadCodec, output := payloadCodec
+}
+
+private def extensionDescription : LeanWasm.Application.Description Payload Payload Payload Payload Payload := {
+  codecDescription with
+  init := fun value => return {model := value, effects := #[{
+    key := "extension", call := ← binaryExtension.request value, resume := binaryExtension.result
+  }]}
+}
+
+initialize extensionDispatcher : IO.Ref (Option LeanWasm.Application.Dispatcher) ← IO.mkRef none
+initialize extensionDispatcherReady : Unit ← do
+  extensionDispatcher.set (some (← LeanWasm.Application.Runtime.createDispatcher extensionDescription))
+
+@[export lean_wasm_extension_application_dispatch]
+def dispatchExtensionApplication (source : ByteArray) : IO ByteArray := do
+  let some current ← extensionDispatcher.get | throw (IO.userError "The extension application runtime is unavailable")
   current.dispatchBytes source
 
 private def computation : LeanWasm.Computation Bool Nat := {

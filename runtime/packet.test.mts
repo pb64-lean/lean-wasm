@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import {decodePacket, encodeJsonPacket, encodePacket, packetBytes, restorePacketValue} from "./packet.mjs";
+import {decodeJsonPacket, decodePacket, encodeJsonPacket, encodePacket, packetBytes, restorePacketValue} from "./packet.mjs";
 
 test("binary packets preserve raw bytes and resolve only explicitly typed references", () => {
   const bytes = Uint8Array.from({length: 1024 * 1024}, (_, index) => index % 256);
@@ -37,6 +37,8 @@ test("binary packets reject malformed framing, lengths, references and metadata"
 test("packet values distinguish bytes from every reserved ordinary object shape", () => {
   const value = {nested: [{$binary: 0}, {$object: {$binary: 0}}, {$object: {$object: null}}], bytes: new Uint8Array([0, 255])};
   const packet = decodePacket(encodeJsonPacket(value));
+  assert.deepEqual(decodeJsonPacket(encodeJsonPacket(value)), value);
+  assert.throws(() => decodeJsonPacket(encodePacket({metadata: '{"duplicate":1,"duplicate":2}', attachments: []})), /duplicate/i);
   assert.deepEqual(restorePacketValue(JSON.parse(packet.metadata), packet.attachments), value);
   assert.throws(() => restorePacketValue({$binary: 1}, packet.attachments));
   assert.throws(() => restorePacketValue({$object: 1}, packet.attachments));

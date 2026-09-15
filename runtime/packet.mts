@@ -1,4 +1,4 @@
-import { hasUnpairedUtf16Surrogate } from "./strict-json.mjs";
+import { hasUnpairedUtf16Surrogate, parseStrictJson } from "./strict-json.mjs";
 
 export interface BinaryPacket {
   readonly metadata: string;
@@ -94,6 +94,11 @@ export function encodeJsonPacket(value: unknown, options: PacketLimits = {}): Ui
   const metadata = JSON.stringify(visit(value, "", 0));
   if (metadata === undefined) throw new TypeError("packet metadata must be JSON serializable");
   return encodePacket({metadata, attachments}, options);
+}
+
+export function decodeJsonPacket(input: Uint8Array, options: PacketLimits = {}): unknown {
+  const packet = decodePacket(input, options);
+  return restorePacketValue(parseStrictJson(packet.metadata), packet.attachments);
 }
 
 /** Restore application values, including nested byte arrays and escaped ordinary objects. */

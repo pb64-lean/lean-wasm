@@ -8,6 +8,7 @@ import type { HostExtension } from "./effect-provider.mjs";
 import { CapabilityError } from "./errors.mjs";
 import { decodeHostCompletion } from "./host-protocol.mjs";
 import type { HostFetchPolicyWire, HostFetchRequestWire, HostOperationWire, HostRequestWire } from "./host-protocol.mjs";
+import {decodeJsonPacket, encodeJsonPacket} from "./packet.mjs";
 
 function request(scope: HostRequestWire["scope"], requestId: string, operation: HostOperationWire): HostRequestWire {
   return { version: 2, requestId, scope, operation };
@@ -80,6 +81,51 @@ test("host extension cancellation reaches its abort signal", async () => {
   assert.equal(result.kind, "failure");
   if (result.kind === "failure") assert.equal(result.error.code, "cancelled");
   await provider.dispose();
+});
+
+test("binary host extensions retain codecs, overload text, and enforce byte limits", async () => {
+  let cleaned = false;
+  const binary: HostExtension = {
+    text: value => value,
+    bytes: (payload, context) => {
+      context.scope.defer(() => {cleaned = true;});
+      const value = decodeJsonPacket(payload) as {bytes: Uint8Array; ordinary: unknown};
+      return encodeJsonPacket({bytes: value.bytes.slice().reverse(), ordinary: value.ordinary});
+    },
+  };
+  const combined = combineBrowserHostModules([{extensions: new Map([["example.binary", binary]])}]);
+  const provider = new BrowserEffectProvider({}, {allowedCapabilities: ["extension:example.binary"], extensions: combined.extensions});
+  const scope = provider.openScope();
+  const input = {bytes: new Uint8Array([0, 255, 128, 192]), ordinary: {$object: {$binary: 3}}};
+  const payload = encodeJsonPacket(input);
+  const completion = await provider.handle(request(scope, "1", {kind: "extension", name: "example.binary", payloadType: "bytes", payload}));
+  assert.equal(completion.kind, "success");
+  if (completion.kind !== "success" || completion.value.kind !== "bytes") throw new Error("missing binary extension result");
+  assert.deepEqual(decodeJsonPacket(completion.value.value), {bytes: input.bytes.slice().reverse(), ordinary: input.ordinary});
+  assert.deepEqual(decodeJsonPacket(payload), input);
+  const text = await provider.handle(request(scope, "2", {kind: "extension", name: "example.binary", payload: "legacy λ"}));
+  assert.deepEqual(text, {version: 2, requestId: "2", kind: "success", value: {kind: "text", value: "legacy λ"}});
+  await provider.closeScope(scope);
+  assert.equal(cleaned, true);
+  await provider.dispose();
+
+  const limited = new BrowserEffectProvider({}, {allowedCapabilities: ["extension:example.binary"], maxBinaryBytes: 4,
+    extensions: new Map([["example.binary", {bytes: () => new Uint8Array(5)}]])});
+  const tooLarge = await limited.handle(request(limited.openScope(), "1", {kind: "extension", name: "example.binary", payloadType: "bytes", payload: new Uint8Array()}));
+  assert.equal(tooLarge.kind, "failure");
+  if (tooLarge.kind === "failure") assert.equal(tooLarge.error.code, "limit");
+  await limited.dispose();
+});
+
+test("binary host extensions reject undeclared capabilities and unsupported payload kinds", async () => {
+  for (const [allowed, extension] of [[false, {bytes: (value: Uint8Array) => value}], [true, (value: string) => value]] as const) {
+    const provider = new BrowserEffectProvider({}, {allowedCapabilities: allowed ? ["extension:example.echo"] : [],
+      extensions: new Map([["example.echo", extension]])});
+    const result = await provider.handle(request(provider.openScope(), "1", {kind: "extension", name: "example.echo", payloadType: "bytes", payload: new Uint8Array([255])}));
+    assert.equal(result.kind, "failure");
+    if (result.kind === "failure") assert.equal(result.error.code, "unavailable");
+    await provider.dispose();
+  }
 });
 
 test("uncooperative extensions settle when their request or owner is cancelled", { timeout: 1000 }, async () => {

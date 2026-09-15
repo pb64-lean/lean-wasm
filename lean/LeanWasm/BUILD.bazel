@@ -47,3 +47,18 @@ lean_library(
     strip_module_prefix = "lean",
     deps = [":Application"],
 )
+
+lean_library(
+    name = "Extension",
+    srcs = ["Extension.lean"],
+    strip_module_prefix = "lean",
+    deps = [":Application"],
+)
+
+lean_test(
+    name = "extension_test",
+    size = "small",
+    srcs = ["ExtensionTest.lean"],
+    strip_module_prefix = "lean",
+    deps = [":Extension"],
+)
