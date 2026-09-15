@@ -280,6 +280,8 @@ structure Description (Model Init Msg View Output : Type) where
   view : Model → Except String View
   query : Model → LeanWasm.Json.Value → Except String LeanWasm.Json.Value :=
     fun _ _ => .error "application queries are unsupported"
+  control : Model → LeanWasm.Json.Value → Except String (Model × LeanWasm.Json.Value) :=
+    fun _ _ => .error "application controls are unsupported"
   subscriptions : Model → Array (Subscription Msg) := fun _ => #[]
   resourceScopes : Model → Array ResourceScope := fun _ => #[]
   maxResourceScopes : Nat := 4096
@@ -299,6 +301,7 @@ inductive Command where
       (payload : LeanWasm.Json.Value)
   | dispatch (session : String) (payload : LeanWasm.Json.Value)
   | query (session : String) (payload : LeanWasm.Json.Value)
+  | control (session : String) (payload : LeanWasm.Json.Value)
   | event (session : String) (bindingId generation : UInt64)
       (payload : Except LeanWasm.Browser.HostError LeanWasm.Json.Value)
   | release (session : String) (bindingIds : Array UInt64)
@@ -392,7 +395,7 @@ def Command.decode (source : String) (maxBindingIds : Nat)
     "application command.kind" 32 false
   let fields ← match kind with
     | "initialize" => pure #["version", "kind", "session", "scope", "payload"]
-    | "dispatch" | "query" => pure #["version", "kind", "session", "payload"]
+    | "dispatch" | "query" | "control" => pure #["version", "kind", "session", "payload"]
     | "event" => pure #["version", "kind", "session", "bindingId", "generation", "payload"]
     | "subscriptionError" => pure #["version", "kind", "session", "bindingId", "generation", "error"]
     | "release" => pure #["version", "kind", "session", "bindingIds"]
@@ -412,6 +415,10 @@ def Command.decode (source : String) (maxBindingIds : Nat)
     if attachments.any (!·.isEmpty) then throw "application queries do not accept binary attachments"
     let payload ← field input "application command" "payload"
     pure (.query session (← if attachments.isSome then LeanWasm.Packet.plainJson payload else pure payload))
+  | "control" =>
+    if attachments.any (!·.isEmpty) then throw "application controls do not accept binary attachments"
+    let payload ← field input "application command" "payload"
+    pure (.control session (← if attachments.isSome then LeanWasm.Packet.plainJson payload else pure payload))
   | "event" =>
     pure (.event session
       (← decimal (← field input "application command" "bindingId")
@@ -449,6 +456,11 @@ def released (session : String) : String :=
 def queryResponse (session : String) (payload : LeanWasm.Json.Value) : String :=
   "{\"version\":" ++ toString protocolVersion ++
     ",\"kind\":\"query\",\"session\":" ++ LeanWasm.Wire.jsonString session ++
+    ",\"payload\":" ++ payload.encode ++ "}"
+
+def controlResponse (session : String) (payload : LeanWasm.Json.Value) : String :=
+  "{\"version\":" ++ toString protocolVersion ++
+    ",\"kind\":\"control\",\"session\":" ++ LeanWasm.Wire.jsonString session ++
     ",\"payload\":" ++ payload.encode ++ "}"
 
 end Wire
@@ -739,6 +751,20 @@ private def Runtime.process (runtime : Runtime Model Init Msg View Output)
       let source := Wire.queryResponse session (if binary then LeanWasm.Packet.escapeJson result else result)
       if source.length > runtime.description.maxFrameChars then throw "application query exceeds its output limit"
       pure {source}
+  | .control session payload, .live live =>
+    let prepared := do
+      requireSession live session
+      let (model, result) ← runtime.description.control live.model payload
+      let source := Wire.controlResponse session (if binary then LeanWasm.Packet.escapeJson result else result)
+      if source.length > runtime.description.maxFrameChars then throw "application control exceeds its output limit"
+      if binary && 12 + source.utf8ByteSize > runtime.description.maxFrameBytes then
+        throw "application control exceeds its binary packet limit"
+      pure (model, source)
+    match prepared with
+    | .error message => pure (.error message)
+    | .ok (model, source) =>
+      runtime.state.set (.live {live with model})
+      pure (.ok {source})
   | .dispatch session payload, .live live =>
     match requireSession live session >>= fun _ => runtime.description.messageCodec.decodePayload payload.encode attachments with
     | .error message => pure (.error message)
@@ -821,7 +847,7 @@ private def Runtime.process (runtime : Runtime Model Init Msg View Output)
       -- disposed session from colliding even if a caller reuses its opaque session string.
       runtime.state.set (.empty live.nextRequestId live.nextBindingId)
       pure (.ok {source := disposedFrame live})
-  | .dispatch _ _, .empty _ _ | .query _ _, .empty _ _ | .event _ _ _ _, .empty _ _ | .release _ _, .empty _ _ |
+  | .dispatch _ _, .empty _ _ | .query _ _, .empty _ _ | .control _ _, .empty _ _ | .event _ _ _ _, .empty _ _ | .release _ _, .empty _ _ |
       .complete _ _, .empty _ _ | .dispose _, .empty _ _ =>
     pure (.error "application is not initialized")
 

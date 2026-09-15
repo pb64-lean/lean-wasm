@@ -87,11 +87,19 @@ export interface ApplicationQueryResult {
   readonly payload: unknown;
 }
 
+export interface ApplicationControlResult {
+  readonly version: typeof APPLICATION_PROTOCOL_VERSION;
+  readonly kind: "control";
+  readonly session: string;
+  readonly payload: unknown;
+}
+
 export type ApplicationResponse<View = unknown, Output = unknown> =
   | ApplicationFrame<View, Output>
   | ApplicationReleased
   | ApplicationDisposed
   | ApplicationQueryResult
+  | ApplicationControlResult
   | ApplicationRemoteError;
 
 export interface ApplicationProtocolLimits {
@@ -321,10 +329,10 @@ export function decodeApplicationResponse<View = unknown, Output = unknown>(
       session: text(input.session, "application released response.session", 256, false),
     });
   }
-  if (preliminary.kind === "query") {
+  if (preliminary.kind === "query" || preliminary.kind === "control") {
     const input = record(parsed, "application query response", ["version", "kind", "session", "payload"]);
-    if (options.attachments?.length) throw new ApplicationProtocolError("malformed", "application queries do not return binary attachments");
-    return Object.freeze({version: APPLICATION_PROTOCOL_VERSION, kind: "query",
+    if (options.attachments?.length) throw new ApplicationProtocolError("malformed", "application queries and controls do not return binary attachments");
+    return Object.freeze({version: APPLICATION_PROTOCOL_VERSION, kind: preliminary.kind,
       session: text(input.session, "application query response.session", 256, false),
       payload: options.attachments === undefined ? input.payload : restorePacketValue(input.payload, options.attachments)});
   }
@@ -413,6 +421,11 @@ export function encodeDispatchCommand<Encoded = string>(session: string, payload
     serialize: CommandEncoder<Encoded> = textCommand as CommandEncoder<Encoded>): Encoded {
   return encode("dispatch", session, {payload}, serialize);
 }
+export function encodeControlCommand<Encoded = string>(session: string, payload: unknown,
+    serialize: CommandEncoder<Encoded> = textCommand as CommandEncoder<Encoded>): Encoded {
+  return encode("control", session, {payload}, serialize);
+}
+
 export function encodeQueryCommand<Encoded = string>(session: string, payload: unknown,
     serialize: CommandEncoder<Encoded> = textCommand as CommandEncoder<Encoded>): Encoded {
   return encode("query", session, {payload}, serialize);

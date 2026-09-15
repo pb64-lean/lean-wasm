@@ -14,6 +14,7 @@ import {
   encodeCompletionCommand,
   encodeDispatchCommand,
   encodeQueryCommand,
+  encodeControlCommand,
   encodeDisposeCommand,
   encodeEventCommand,
   encodeSubscriptionErrorCommand,
@@ -42,6 +43,10 @@ export interface LeanApplicationClientOptions<View = unknown, Output = unknown>
   readonly root?: ParentNode;
   readonly subscriptionEnvironment?: Omit<SubscriptionEnvironment, "root">;
   readonly onFrame?: (frame: ApplicationFrame<View, Output>) => void;
+  readonly recoverView?: (frame: ApplicationFrame<View, Output>, error: unknown) => {
+    readonly payload: unknown;
+    decode(payload: unknown): View;
+  } | null;
   readonly onOutput?: (output: Output, frame: ApplicationFrame<View, Output>) => void;
   readonly onError?: (error: unknown) => void;
 }
@@ -156,6 +161,7 @@ export class LeanApplicationClient<View = unknown, Output = unknown> {
   get queuedCommands(): number { return this.#queue.length; }
   get activeEffects(): number { return this.#effects.size; }
   get canRetainFiles(): boolean { return this.#provider.allows("files"); }
+  get canControl(): boolean { return this.#initialized && !this.#disposing && !this.#disposed && this.#queue.length < this.#maxQueuedCommands; }
   get canQuerySync(): boolean { return typeof this.#invoke !== "function" && typeof this.#invoke.invokeBytesSync === "function"; }
 
   querySync(payload: unknown): unknown {
@@ -174,6 +180,30 @@ export class LeanApplicationClient<View = unknown, Output = unknown> {
       throw new ApplicationProtocolError("malformed", "Lean returned an incompatible application query response");
     }
     return response.payload;
+  }
+
+  #controlCommand(payload: unknown): string | Uint8Array {
+    const packet = encodeControlCommand(this.#session, payload, encodeJsonPacket);
+    if (decodePacket(packet).attachments.length) throw new ApplicationProtocolError("malformed", "application controls do not accept binary attachments");
+    return encodeControlCommand(this.#session, payload, this.#encode);
+  }
+
+  async #sendControl(command: string | Uint8Array): Promise<unknown> {
+    const response = await this.#call(command);
+    if (response.kind !== "control" || response.session !== this.#session) {
+      throw new ApplicationProtocolError("malformed", "Lean returned an incompatible application control response");
+    }
+    return response.payload;
+  }
+
+  control(payload: unknown): Promise<unknown> {
+    if (!this.#initialized || this.#disposing || this.#disposed) {
+      return Promise.reject(new ApplicationQueueError("disposed", "application cannot accept controls in its current state"));
+    }
+    let command: string | Uint8Array;
+    try { command = this.#controlCommand(payload); }
+    catch (error) { return Promise.reject(error); }
+    return this.#enqueue(() => this.#sendControl(command));
   }
 
   retainFile(file: File, resourceScope?: string | null): OpaqueHandle {
@@ -377,7 +407,15 @@ export class LeanApplicationClient<View = unknown, Output = unknown> {
     }
     const retiredBindings = this.#removeSubscriptions(frame.subscriptions);
     try {
-      this.#options.onFrame?.(frame);
+      try { this.#options.onFrame?.(frame); }
+      catch (error) {
+        const recovery = this.#options.recoverView?.(frame, error);
+        if (!recovery) throw error;
+        const payload = await this.#sendControl(this.#controlCommand(recovery.payload));
+        if (this.#disposing || this.#disposed) throw new ApplicationQueueError("disposed", "application was disposed");
+        frame = {...frame, view: recovery.decode(payload)};
+        this.#options.onFrame?.(frame);
+      }
       this.#installSubscriptions(frame.subscriptions);
     } finally {
       this.#releaseBindings(retiredBindings);

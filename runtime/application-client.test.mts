@@ -803,3 +803,135 @@ test("queued byte messages snapshot caller buffers before later commands run", a
   await client.dispose();
   await provider.dispose();
 });
+
+test("queued controls change metadata without accepting frames and preserve command order", async () => {
+  const provider = new BrowserEffectProvider({}, {allowedCapabilities: []});
+  const commands: string[] = [];
+  const views: unknown[] = [];
+  let resolveFirst: (() => void) | undefined;
+  let controlCount = 0;
+  const client = new LeanApplicationClient({async invokeBytes(bytes) {
+    const packet = decodePacket(bytes);
+    const command = restorePacketValue(JSON.parse(packet.metadata), packet.attachments) as {kind: string; session: string; payload: unknown};
+    commands.push(command.kind);
+    if (command.kind === "control") {
+      controlCount++;
+      if (controlCount === 1) await new Promise<void>(resolve => {resolveFirst = resolve;});
+      return encodeJsonPacket({version: 2, kind: "control", session: command.session, payload: command.payload});
+    }
+    if (command.kind === "dispose") return encodeJsonPacket({version: 2, kind: "disposed", session: command.session, cancellations: []});
+    return encodeJsonPacket(JSON.parse(frame(command.session, {slot: 1, generation: 1}, commands.length)));
+  }}, provider, {maxQueuedCommands: 2, onFrame: frame => {views.push(frame.view);}});
+  assert.equal(client.canControl, false);
+  await assert.rejects(client.control(null), /current state/);
+  await client.initialize(null);
+  assert.equal(client.canControl, true);
+  const capture = client.control({kind: "capture", payload: {$binary: 3}});
+  const release = client.control({kind: "release"});
+  const changed = client.dispatch(null);
+  assert.equal(client.canControl, false);
+  assert.deepEqual(commands, ["initialize", "control"]);
+  resolveFirst!();
+  assert.deepEqual(await capture, {kind: "capture", payload: {$binary: 3}});
+  assert.deepEqual(await release, {kind: "release"});
+  await changed;
+  assert.deepEqual(commands, ["initialize", "control", "control", "dispatch"]);
+  assert.equal(views.length, 2);
+  assert.equal(client.canControl, true);
+  const before = commands.length;
+  await assert.rejects(client.control(new Uint8Array([1])), /binary attachments/);
+  assert.equal(commands.length, before);
+  await client.dispose();
+  assert.equal(client.canControl, false);
+  await assert.rejects(client.control(null), /current state/);
+  await provider.dispose();
+});
+
+test("full view recovery stays in the active job and delivers the original outputs once", async () => {
+  const provider = new BrowserEffectProvider({}, {allowedCapabilities: []});
+  const commands: string[] = [];
+  const outputs: unknown[] = [];
+  let received = 0;
+  let failFull = false;
+  let recovered = 0;
+  const client = new LeanApplicationClient<{full?: boolean}, unknown>({async invokeBytes(bytes) {
+    const packet = decodePacket(bytes);
+    const command = restorePacketValue(JSON.parse(packet.metadata), packet.attachments) as {kind: string; session: string};
+    commands.push(command.kind);
+    if (command.kind === "control") return encodeJsonPacket({version: 2, kind: "control", session: command.session, payload: {full: true}});
+    if (command.kind === "dispose") return encodeJsonPacket({version: 2, kind: "disposed", session: command.session, cancellations: []});
+    const value = JSON.parse(frame(command.session, {slot: 1, generation: 1}, ++received));
+    value.view = {};
+    value.outputs = [received];
+    return encodeJsonPacket(value);
+  }}, provider, {
+    onFrame: frame => {if (!frame.view.full || failFull) throw new Error("view-base");},
+    recoverView: (_frame, error) => {
+      assert.equal((error as Error).message, "view-base");
+      recovered++;
+      return {payload: {kind: "resync"}, decode: payload => payload as {full: boolean}};
+    },
+    onOutput: output => {outputs.push(output);},
+  });
+  await client.initialize(null);
+  assert.deepEqual(commands, ["initialize", "control"]);
+  assert.deepEqual(outputs, [1]);
+  failFull = true;
+  await assert.rejects(client.dispatch(null), /view-base/);
+  assert.equal(recovered, 2);
+  assert.deepEqual(commands, ["initialize", "control", "dispatch", "control"]);
+  assert.deepEqual(outputs, [1]);
+  await client.dispose();
+  await provider.dispose();
+});
+
+test("view recovery preserves the original effect and subscription until presentation succeeds", async () => {
+  let starts = 0;
+  let cancelled = 0;
+  const provider = new BrowserEffectProvider({timer: {sleep(_milliseconds, context = {}) {
+    starts++;
+    return new Promise<void>((_resolve, reject) => context.signal?.addEventListener("abort", () => {
+      cancelled++;
+      reject(context.signal?.reason);
+    }, {once: true}));
+  }}}, {allowedCapabilities: ["timer"]});
+  const element = new FakeElement();
+  const commands: string[] = [];
+  const outputs: unknown[] = [];
+  let revision = 0;
+  let scope!: {slot: number; generation: number};
+  const client = new LeanApplicationClient<{full: boolean}, unknown>(async source => {
+    const command = JSON.parse(source) as {kind: string; session: string; scope: typeof scope};
+    commands.push(command.kind);
+    if (command.kind === "initialize") scope = command.scope;
+    if (command.kind === "control") {
+      assert.equal(starts, 0);
+      assert.equal(element.dispatchEvent(new Event("click", {cancelable: true})), true);
+      return JSON.stringify({version: 2, kind: "control", session: command.session, payload: {full: true}});
+    }
+    if (command.kind === "dispose") return JSON.stringify({version: 2, kind: "disposed", session: command.session, cancellations: ["1"]});
+    if (command.kind === "release") return JSON.stringify({version: 2, kind: "released", session: command.session});
+    const value = JSON.parse(frame(command.session, scope, ++revision, {effect: command.kind === "initialize", subscription: true}));
+    value.view = {full: command.kind !== "initialize"};
+    value.outputs = [revision];
+    return JSON.stringify(value);
+  }, provider, {
+    root: new FakeRoot(element) as unknown as ParentNode,
+    onFrame: frame => {if (!frame.view.full) throw new Error("base-generation");},
+    recoverView: (_frame, error) => (error as Error).message === "base-generation"
+      ? {payload: {kind: "resync"}, decode: payload => payload as {full: boolean}} : null,
+    onOutput: value => {outputs.push(value);},
+  });
+  await client.initialize(null);
+  assert.equal(starts, 1);
+  assert.deepEqual(outputs, [1]);
+  assert.equal(element.dispatchEvent(new Event("click", {cancelable: true})), false);
+  await eventually(() => commands.includes("event"));
+  await eventually(() => outputs.length === 2);
+  assert.equal(starts, 1);
+  assert.deepEqual(outputs, [1, 2]);
+  assert.equal(commands.filter(kind => kind === "control").length, 1);
+  await client.dispose();
+  await provider.dispose();
+  assert.equal(cancelled, 1);
+});

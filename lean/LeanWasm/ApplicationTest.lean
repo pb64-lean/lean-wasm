@@ -251,7 +251,32 @@ private def queryChecks : IO Unit := do
   check (contains (← limited.dispatch largeQuery) "output limit") "Query output exceeded its configured limit"
   check ((← limited.dispatch query) == expected) "Failed query changed the model"
 
+private def controlChecks : IO Unit := do
+  let controlled := {description with
+    control := fun model payload => pure (model + 1, payload)
+    query := fun model _ => pure (.string (toString model)) }
+  let runtime ← Application.Runtime.create controlled
+  let command := "{\"version\":2,\"kind\":\"control\",\"session\":\"control\",\"payload\":{\"$binary\":3}}"
+  check (contains (← runtime.dispatch command) "not initialized") "Uninitialized control was accepted"
+  let _ ← runtime.dispatch "{\"version\":2,\"kind\":\"initialize\",\"session\":\"control\",\"scope\":{\"slot\":1,\"generation\":1},\"payload\":\"4\"}"
+  let changed ← runtime.dispatch command
+  check (changed == command) "Control changed its JSON payload or returned a frame"
+  let current ← runtime.dispatch "{\"version\":2,\"kind\":\"query\",\"session\":\"control\",\"payload\":null}"
+  check (contains current "\"payload\":\"5\"") "Control did not retain its model change"
+  let completed ← runtime.dispatch "{\"version\":2,\"kind\":\"complete\",\"session\":\"control\",\"completion\":{\"version\":2,\"requestId\":\"1\",\"kind\":\"success\",\"value\":{\"kind\":\"timestamp\",\"nanoseconds\":\"7\"}}}"
+  check (contains completed "\"revision\":\"2\"" && contains completed "\"count\":\"7\"")
+    "Control consumed effects or advanced the revision"
+  let clicked ← runtime.dispatch "{\"version\":2,\"kind\":\"event\",\"session\":\"control\",\"bindingId\":\"1\",\"generation\":\"1\",\"payload\":{}}"
+  check (contains clicked "\"count\":\"8\"") "Control invalidated retained event bindings"
+  let limited ← Application.Runtime.create {controlled with maxFrameChars := 1024}
+  let _ ← limited.dispatch "{\"version\":2,\"kind\":\"initialize\",\"session\":\"control\",\"scope\":{\"slot\":1,\"generation\":1},\"payload\":\"4\"}"
+  let large := "{\"version\":2,\"kind\":\"control\",\"session\":\"control\",\"payload\":" ++ LeanWasm.Wire.jsonString (String.ofList (List.replicate 2048 'x')) ++ "}"
+  check (contains (← limited.dispatch large) "output limit") "Oversized control was accepted"
+  let current ← limited.dispatch "{\"version\":2,\"kind\":\"query\",\"session\":\"control\",\"payload\":null}"
+  check (contains current "\"payload\":\"4\"") "Rejected control committed its model change"
+
 def testMain : IO Unit := do
+  controlChecks
   queryChecks
   codecChecks
   binaryFrameChecks
