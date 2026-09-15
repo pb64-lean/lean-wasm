@@ -494,8 +494,8 @@ export class LeanApplicationClient<View = unknown, Output = unknown> {
         if (dom.options.stopPropagation) event.stopPropagation();
         let snapshot: BrowserEventSnapshot;
         try {
-          snapshot = snapshotBrowserEvent(event, element, this.canRetainFiles
-            ? { retainFile: file => this.retainFile(file, source.resourceScope) } : {});
+          snapshot = snapshotBrowserEvent(event, element, {reads: dom.options.reads, ...(this.canRetainFiles
+            ? { retainFile: (file: File) => this.retainFile(file, source.resourceScope) } : {})});
         } catch (error) {
           this.#report(error);
           return;

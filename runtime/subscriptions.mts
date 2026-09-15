@@ -3,6 +3,7 @@ import type { HostFailureWire } from "./host-protocol.mjs";
 import type { OpaqueHandle, OpaqueHandleTable } from "./handles.mjs";
 import { ResourceScope } from "./scope.mjs";
 import type { Cleanup } from "./scope.mjs";
+import type {EventRead} from "./event-snapshot.mjs";
 
 export interface DomSubscriptionOptions {
   readonly capture: boolean;
@@ -10,6 +11,7 @@ export interface DomSubscriptionOptions {
   readonly once: boolean;
   readonly preventDefault: boolean;
   readonly stopPropagation: boolean;
+  readonly reads?: readonly EventRead[];
 }
 
 export type SubscriptionSource =

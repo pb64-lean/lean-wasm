@@ -540,32 +540,36 @@ export class BrowserEffectProvider implements ScopedResource {
       }
       case "domCall": {
         this.#requireAllowed("dom");
-        await this.#dispatchDom(this.#required("dom", this.#capabilities.dom), operation);
-        return { kind: "unit" };
+        return this.#dispatchDom(this.#required("dom", this.#capabilities.dom), operation);
       }
     }
   }
 
-  async #dispatchDom(dom: DomCapability, call: HostDomCallWire): Promise<void> {
+  async #dispatchDom(dom: DomCapability, call: HostDomCallWire): Promise<HostValueWire> {
     switch (call.operation) {
+      case "read": case "write": case "invoke": case "getSelection": case "setSelection": {
+        if (!dom.access) throw new CapabilityError("dom", "unavailable", "DOM property, method, and selection access is unavailable");
+        const value = await dom.access(call.target, call);
+        return call.operation === "write" || call.operation === "setSelection" ? {kind: "unit"} : {kind: "text", value: JSON.stringify(value)};
+      }
       case "setText": {
         dom.setText(call.target, call.payload.value);
-        return;
+        return {kind: "unit"};
       }
       case "setAttribute": {
         dom.setAttribute(call.target, call.payload.name, call.payload.value);
-        return;
+        return {kind: "unit"};
       }
       case "appendChild": {
         dom.appendChild(call.target, call.payload.child);
-        return;
+        return {kind: "unit"};
       }
       case "remove":
         await dom.remove(call.target);
-        return;
+        return {kind: "unit"};
       case "release":
         await dom.release(call.target);
-        return;
+        return {kind: "unit"};
     }
   }
 

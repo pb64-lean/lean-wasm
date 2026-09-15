@@ -188,6 +188,24 @@ lean_wasm_binary(
     uses_lean_api = False,
 )
 
+lean_library(
+    name = "dom_application",
+    srcs = ["Dom.lean"],
+    strip_module_prefix = "examples/conformance",
+    deps = ["//lean/LeanWasm:Application"],
+)
+
+lean_wasm_binary(
+    name = "dom_application_wasm",
+    lean = ":dom_application",
+    entry_module = "Dom",
+    dispatch_function = "lean_wasm_dom_application_dispatch",
+    dispatch_mode = "io",
+    dispatch_type = "bytes",
+    capabilities = ["dom"],
+    uses_lean_api = False,
+)
+
 lean_wasm_binary(
     name = "byte_echo_wasm",
     lean = ":application",
@@ -253,7 +271,7 @@ lean_wasm_binary(
 ts_project(
     name = "application_browser_test_ts",
     testonly = True,
-    srcs = ["application.browser.test.mts", "application-worker.mts", "binary.browser.test.mts", "computation.browser.test.mts"],
+    srcs = ["application.browser.test.mts", "application-worker.mts", "binary.browser.test.mts", "computation.browser.test.mts", "dom.browser.test.mts"],
     declaration = True,
     extends = "//:tsconfig",
     transpiler = "tsc",
@@ -262,6 +280,20 @@ ts_project(
         "//:node_modules/@types/node",
         "//:node_modules/playwright-core",
         "//runtime:runtime_ts",
+        "//testing:browser",
+        "//testing:static_server",
+    ],
+)
+
+browser_test(
+    name = "dom_browser_test",
+    size = "medium",
+    src = "dom.browser.test.mjs",
+    data = [
+        "async-timer.html",
+        ":application_browser_test_ts",
+        ":dom_application_wasm",
+        "//runtime",
         "//testing:browser",
         "//testing:static_server",
     ],

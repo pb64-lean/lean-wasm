@@ -1,4 +1,6 @@
 import {restorePacketValue} from "./packet.mjs";
+import {eventReads} from "./event-snapshot.mjs";
+import type {EventRead} from "./event-snapshot.mjs";
 import type { SubscriptionSource } from "./subscriptions.mjs";
 import type { OpaqueHandle } from "./handles.mjs";
 import { decodeHostCompletion, decodeHostRequest, parseUInt64, stringifyText } from "./host-protocol.mjs";
@@ -24,6 +26,7 @@ export interface ApplicationEventOptionsWire {
   readonly once: boolean;
   readonly preventDefault: boolean;
   readonly stopPropagation: boolean;
+  readonly reads?: readonly EventRead[];
 }
 
 export interface ApplicationSubscriptionWire {
@@ -164,13 +167,20 @@ function stringArray(value: unknown, label: string, maximum: number): readonly s
 }
 
 function eventOptions(value: unknown, label: string): ApplicationEventOptionsWire {
-  const input = record(value, label, ["capture", "passive", "once", "preventDefault", "stopPropagation"]);
+  const hasReads = value !== null && typeof value === "object" && "reads" in value;
+  const input = record(value, label, ["capture", "passive", "once", "preventDefault", "stopPropagation", ...(hasReads ? ["reads"] : [])]);
+  let reads: readonly EventRead[] | undefined;
+  if (hasReads) {
+    try { reads = eventReads(input.reads); }
+    catch (cause) { throw new ApplicationProtocolError("malformed", "Invalid event property reads", {cause}); }
+  }
   const result = Object.freeze({
     capture: bool(input.capture, `${label}.capture`),
     passive: bool(input.passive, `${label}.passive`),
     once: bool(input.once, `${label}.once`),
     preventDefault: bool(input.preventDefault, `${label}.preventDefault`),
     stopPropagation: bool(input.stopPropagation, `${label}.stopPropagation`),
+    ...(reads === undefined ? {} : {reads}),
   });
   if (result.passive && result.preventDefault) {
     throw new ApplicationProtocolError("malformed", `${label} cannot be passive and preventDefault`);

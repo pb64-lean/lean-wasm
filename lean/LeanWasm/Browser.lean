@@ -194,12 +194,27 @@ inductive StorageArea where
   | local
   deriving BEq, DecidableEq, Repr
 
+structure DomSelectionPoint where
+  path : Array Nat := #[]
+  offset : Nat
+  deriving BEq, Repr
+
+structure DomSelection where
+  anchor : DomSelectionPoint
+  focus : DomSelectionPoint
+  deriving BEq, Repr
+
 inductive DomOperation where
   | setText (value : String)
   | setAttribute (name value : String)
   | appendChild (child : Handle)
   | remove
   | release
+  | read (name : String)
+  | write (name value : String)
+  | invoke (name arguments : String)
+  | getSelection
+  | setSelection (selection : DomSelection)
   deriving BEq, Repr
 
 inductive SocketData where
@@ -518,6 +533,16 @@ private def validateFetchRequest (request : FetchRequest) (streaming : Bool) : E
         throw "browser Fetch transactions do not support replay retries"
 
 private def domOperationJson : DomOperation → String × String
+  | .read name => ("read", "{\"name\":" ++ LeanWasm.Wire.jsonString name ++ "}")
+  | .write name value => ("write", "{\"name\":" ++ LeanWasm.Wire.jsonString name ++
+      ",\"value\":" ++ LeanWasm.Wire.jsonString value ++ "}")
+  | .invoke name arguments => ("invoke", "{\"name\":" ++ LeanWasm.Wire.jsonString name ++
+      ",\"arguments\":" ++ LeanWasm.Wire.jsonString arguments ++ "}")
+  | .getSelection => ("getSelection", "null")
+  | .setSelection selection =>
+      let point := fun (value : DomSelectionPoint) => "{\"path\":[" ++
+        String.intercalate "," (value.path.toList.map toString) ++ "],\"offset\":" ++ toString value.offset ++ "}"
+      ("setSelection", "{\"anchor\":" ++ point selection.anchor ++ ",\"focus\":" ++ point selection.focus ++ "}")
   | .setText value =>
     ("setText", "{\"value\":" ++ LeanWasm.Wire.jsonString value ++ "}")
   | .setAttribute name value =>
@@ -612,8 +637,46 @@ private def operationJson (binary : BinaryEncoder) (call : HostCall) : StateM (A
     return "{\"kind\":\"extension\",\"name\":" ++ LeanWasm.Wire.jsonString name ++
       ",\"payloadType\":\"bytes\",\"payload\":" ++ (← binary payload) ++ "}"
 
+def validMemberName (name : String) : Bool :=
+  !name.isEmpty && name.length ≤ 256 &&
+    !#["__proto__", "prototype", "constructor", "eval", "Function", "call", "apply", "bind"].contains name
+
+private partial def validateDomValue (value : LeanWasm.Json.Value) (depth : Nat := 0) : Except String Unit := do
+  if depth > 64 then throw "DOM value exceeds its nesting limit"
+  match value with
+  | .object members =>
+      if members.size > 4096 then throw "DOM value has too many fields"
+      let mut names : Array String := #[]
+      for (name, value) in members do
+        if names.contains name then throw "DOM value contains duplicate fields"
+        names := names.push name
+        validateDomValue value (depth + 1)
+  | .array values =>
+      if values.size > 4096 then throw "DOM value has too many items"
+      for value in values do validateDomValue value (depth + 1)
+  | _ => pure ()
+
+private def validateDomOperation (operation : DomOperation) : Except String Unit := do
+  match operation with
+  | .read name | .write name _ | .invoke name _ =>
+      unless validMemberName name do throw "Invalid DOM member name"
+  | _ => pure ()
+  match operation with
+  | .write _ value =>
+      validateDomValue (← LeanWasm.Json.Parser.parse value)
+  | .invoke _ arguments =>
+      let value ← LeanWasm.Json.Parser.parse arguments
+      let .array _ := value | throw "DOM method arguments must be a JSON array"
+      validateDomValue value
+  | .setSelection selection =>
+      for point in #[selection.anchor, selection.focus] do
+        unless point.path.size ≤ 256 && point.offset ≤ 9007199254740991 &&
+            point.path.all (· ≤ 9007199254740991) do throw "Invalid DOM selection point"
+  | _ => pure ()
+
 private def validateHostRequest (request : HostRequest) : Except String Unit := do
   match request.call with
+  | .domCall _ operation => validateDomOperation operation
   | .extension name _ | .compute name _ =>
     unless validExtensionName name do throw "Invalid host operation name"
   | .fetch fetchRequest =>

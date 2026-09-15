@@ -2,6 +2,9 @@ import { CapabilityError, HandleError } from "./errors.mjs";
 import { OpaqueHandleTable } from "./handles.mjs";
 import type { OpaqueHandle } from "./handles.mjs";
 import type { ResourceScope } from "./scope.mjs";
+import {accessDom} from "./dom-access.mjs";
+import type {DomAccess} from "./dom-access.mjs";
+import type {EventValue as BrowserValue} from "./event-snapshot.mjs";
 
 export interface DomCapability {
   readonly handles: OpaqueHandleTable;
@@ -12,6 +15,7 @@ export interface DomCapability {
   appendChild(parent: OpaqueHandle, child: OpaqueHandle): void;
   remove(target: OpaqueHandle): Promise<void>;
   release(target: OpaqueHandle): Promise<void>;
+  access?(target: OpaqueHandle, operation: DomAccess): Promise<BrowserValue>;
   addEventListener(
     target: OpaqueHandle,
     type: string,
@@ -61,6 +65,7 @@ export function createDomCapability(document: Document, handles = new OpaqueHand
   const element = (handle: OpaqueHandle): Element => handles.get<Element>(handle, "dom-node");
   return Object.freeze({
     handles,
+    access: (target: OpaqueHandle, operation: DomAccess) => accessDom(element(target), operation),
     querySelector(selector: string, scope: ResourceScope): OpaqueHandle | null {
       const found = wrap(() => document.querySelector(nonEmpty(selector, "selector")));
       return found === null ? null : handles.retain(scope, "dom-node", found);

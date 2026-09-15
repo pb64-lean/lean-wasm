@@ -117,12 +117,22 @@ def pair (left : Codec α) (right : Codec β) : Codec (α × β) where
 
 end Codec
 
+structure EventRead where
+  name : String
+  path : Array String
+  deriving BEq, Repr
+
+def EventRead.encode (read : EventRead) : String :=
+  "{\"name\":" ++ LeanWasm.Wire.jsonString read.name ++ ",\"path\":[" ++
+    String.intercalate "," (read.path.toList.map LeanWasm.Wire.jsonString) ++ "]}"
+
 structure EventOptions where
   capture : Bool := false
   passive : Bool := false
   once : Bool := false
   preventDefault : Bool := false
   stopPropagation : Bool := false
+  reads : Array EventRead := #[]
   deriving BEq, Repr
 
 inductive ResizeBox where
@@ -156,6 +166,15 @@ def SubscriptionSource.validate : SubscriptionSource → Except String Unit
       unless validSourceText selector 4096 && validSourceText eventType 128 do
         throw "Subscription selector or event type has an invalid length"
       if options.passive && options.preventDefault then throw "Passive subscriptions cannot preventDefault"
+      if options.reads.size > 64 then throw "Too many event property reads"
+      let mut names : Array String := #[]
+      for read in options.reads do
+        unless validSourceText read.name 256 && !names.contains read.name &&
+            !read.path.isEmpty && read.path.size ≤ 16 do throw "Invalid event property read"
+        for member in read.path do
+          unless LeanWasm.Browser.Wire.validMemberName member do
+            throw "Invalid event property path"
+        names := names.push read.name
   | .mediaQuery query => unless validSourceText query 4096 do throw "Media query has an invalid length"
   | .resize selector _ => unless validSourceText selector 4096 do throw "Resize selector has an invalid length"
   | .intersection selector root margin thresholds => do
@@ -178,7 +197,8 @@ def SubscriptionSource.encode : SubscriptionSource → String
       ",\"options\":{\"capture\":" ++ toString options.capture ++
       ",\"passive\":" ++ toString options.passive ++ ",\"once\":" ++ toString options.once ++
       ",\"preventDefault\":" ++ toString options.preventDefault ++
-      ",\"stopPropagation\":" ++ toString options.stopPropagation ++ "}}"
+      ",\"stopPropagation\":" ++ toString options.stopPropagation ++
+      (if options.reads.isEmpty then "" else ",\"reads\":[" ++ String.intercalate "," (options.reads.toList.map EventRead.encode) ++ "]") ++ "}}"
   | .mediaQuery query => "{\"kind\":\"mediaQuery\",\"query\":" ++ LeanWasm.Wire.jsonString query ++ "}"
   | .resize selector box => "{\"kind\":\"resize\",\"selector\":" ++ LeanWasm.Wire.jsonString selector ++
       ",\"box\":" ++ LeanWasm.Wire.jsonString box.wireName ++ "}"

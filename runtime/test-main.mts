@@ -3,6 +3,7 @@ import "./application-protocol.test.mjs";
 import "./application-worker.test.mjs";
 import "./capabilities.test.mjs";
 import "./development.test.mjs";
+import "./dom-access.test.mjs";
 import "./dynamic.test.mjs";
 import "./effect-provider.test.mjs";
 import "./handles.test.mjs";

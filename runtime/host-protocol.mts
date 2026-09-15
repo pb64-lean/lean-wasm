@@ -3,6 +3,9 @@ import { HostProtocolError } from "./errors.mjs";
 import type { OpaqueHandle } from "./handles.mjs";
 import { parseStrictJson, StrictJsonError } from "./strict-json.mjs";
 import { isHostExtensionName } from "./manifest.mjs";
+import {browserMember, eventValue as browserValue} from "./event-snapshot.mjs";
+import {domSelection} from "./dom-access.mjs";
+import type {DomAccess} from "./dom-access.mjs";
 
 export const HOST_PROTOCOL_VERSION = 2 as const;
 export const DEFAULT_HOST_JSON_LIMIT = 16 * 1024 * 1024;
@@ -58,6 +61,7 @@ export interface HostFetchRequestWire {
 }
 
 export type HostDomCallWire =
+  | ({readonly kind: "domCall"; readonly target: OpaqueHandle} & DomAccess)
   | { readonly kind: "domCall"; readonly target: OpaqueHandle; readonly operation: "setText"; readonly payload: { readonly value: string } }
   | { readonly kind: "domCall"; readonly target: OpaqueHandle; readonly operation: "setAttribute"; readonly payload: { readonly name: string; readonly value: string } }
   | { readonly kind: "domCall"; readonly target: OpaqueHandle; readonly operation: "appendChild"; readonly payload: { readonly child: OpaqueHandle } }
@@ -548,6 +552,27 @@ function decodeOperation(value: unknown, options: RequiredLimits): HostOperation
       const input = record(value, "host request operation", ["kind", "target", "operation", "payload"]);
       const target = handle(input.target, "host request operation.target");
       switch (input.operation) {
+        case "read": {
+          const payload = record(input.payload, "DOM property read", ["name"]);
+          return Object.freeze({kind, target, operation: input.operation, payload: Object.freeze({name: browserMember(text(payload.name, "DOM property", 256, false))})});
+        }
+        case "write":
+        case "invoke": {
+          const key = input.operation === "write" ? "value" : "arguments";
+          const payload = record(input.payload, "DOM access", ["name", key]);
+          const name = browserMember(text(payload.name, "DOM member", 256, false));
+          const source = text(payload[key], "DOM arguments", options.maxTextScalars);
+          const parsed = browserValue(parseStrictJson(source));
+          if (input.operation === "invoke" && !Array.isArray(parsed)) throw new HostProtocolError("DOM method arguments must be an array");
+          return input.operation === "write"
+            ? Object.freeze({kind, target, operation: "write", payload: Object.freeze({name, value: source})})
+            : Object.freeze({kind, target, operation: "invoke", payload: Object.freeze({name, arguments: source})});
+        }
+        case "getSelection":
+          if (input.payload !== null) throw new HostProtocolError("DOM selection read payload must be null");
+          return Object.freeze({kind, target, operation: input.operation, payload: null});
+        case "setSelection":
+          return Object.freeze({kind, target, operation: input.operation, payload: domSelection(input.payload)});
         case "setText": {
           const payload = record(input.payload, "host request operation.payload", ["value"]);
           return Object.freeze({ kind, target, operation: input.operation, payload: Object.freeze({ value: text(payload.value, "host request operation.payload.value", options.maxTextScalars) }) });

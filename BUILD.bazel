@@ -35,6 +35,7 @@ lean_lsp_server(
         "//examples/threaded:Threads",
         "//lean:LeanWasm",
         "//lean/LeanWasm:application_test",
+        "//lean/LeanWasm:dom_test",
         "//lean/LeanWasm:Development",
         "//lean/LeanWasm/Development:service_test",
         "//tools/interpreter_symbols:interpreter_symbols",

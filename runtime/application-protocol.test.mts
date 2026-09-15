@@ -10,6 +10,25 @@ import {
 
 const scope = { slot: 3, generation: 7 };
 
+test("application subscriptions preserve named event reads and reject invalid paths", () => {
+  const reads = [{name: "top", path: ["target", "scrollTop"]}, {name: "id", path: ["detail", "selected", "id"]}];
+  const response = (reads: unknown) => JSON.stringify({
+    version: 2, kind: "frame", session: "events", revision: "1", generation: "1", view: null,
+    resourceScopes: [], effects: [], cancellations: [], outputs: [],
+    subscriptions: [{bindingId: "1", generation: "1", key: "scroll", resourceScope: null,
+      source: {kind: "dom", selector: "#list", eventType: "scroll",
+        options: {capture: false, passive: true, once: false, preventDefault: false, stopPropagation: false, reads}}}],
+  });
+  const decoded = decodeApplicationResponse(response(reads));
+  assert.equal(decoded.kind, "frame");
+  if (decoded.kind !== "frame" || decoded.subscriptions[0]?.source.kind !== "dom") throw new Error("Missing DOM subscription");
+  assert.deepEqual(decoded.subscriptions[0].source.options.reads, reads);
+  for (const invalid of [[{name: "x", path: []}], [{name: "x", path: ["__proto__"]}],
+    [{name: "x", path: ["target"], extra: true}], [reads[0], reads[0]]]) {
+    assert.throws(() => decodeApplicationResponse(response(invalid)), /Invalid event property reads/);
+  }
+});
+
 test("application frames retain typed views, effects, subscriptions, and exact integer IDs", () => {
   const response = decodeApplicationResponse<{ count: string }, string>(JSON.stringify({
     version: 2, kind: "frame", session: "session-a",

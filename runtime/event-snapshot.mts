@@ -1,5 +1,6 @@
 export interface EventFileHandle { readonly slot: number; readonly generation: number }
 export type EventValue = null | boolean | number | string | readonly EventValue[] | { readonly [key: string]: EventValue };
+export interface EventRead { readonly name: string; readonly path: readonly string[] }
 export interface FileSnapshot {
   readonly name: string;
   readonly type: string;
@@ -16,6 +17,7 @@ export interface TransferSnapshot {
   readonly effectAllowed: string;
 }
 export interface BrowserEventSnapshot {
+  readonly properties: {readonly [key: string]: EventValue};
   readonly type: string;
   readonly bubbles: boolean;
   readonly cancelable: boolean;
@@ -71,6 +73,39 @@ export interface BrowserEventSnapshot {
 }
 export interface EventSnapshotOptions {
   readonly retainFile?: (file: File) => EventFileHandle;
+  readonly reads?: readonly EventRead[];
+}
+
+const forbiddenMembers = new Set(["__proto__", "prototype", "constructor", "eval", "Function", "call", "apply", "bind"]);
+
+export function browserMember(name: string): string {
+  if (typeof name !== "string" || name.length === 0 || [...name].length > 256 || forbiddenMembers.has(name)) {
+    throw new TypeError("Browser member name is invalid or reserved");
+  }
+  return name;
+}
+
+export function eventReads(value: unknown): readonly EventRead[] {
+  if (!Array.isArray(value) || value.length > 64) throw new TypeError("Event reads must be an array of at most 64 entries");
+  const names = new Set<string>();
+  return Object.freeze(value.map(read => {
+    if (read === null || typeof read !== "object" || Object.keys(read).length !== 2 ||
+        typeof read.name !== "string" || read.name.length === 0 || [...read.name].length > 256 || names.has(read.name) ||
+        !Array.isArray(read.path) || read.path.length === 0 || read.path.length > 16) throw new TypeError("Invalid event read");
+    names.add(read.name);
+    return Object.freeze({name: read.name, path: Object.freeze(read.path.map(browserMember))});
+  }));
+}
+
+export function readBrowserPath(source: unknown, path: readonly string[]): EventValue {
+  let current = source;
+  for (const member of path) {
+    browserMember(member);
+    if (current === null || current === undefined) return null;
+    if (typeof current !== "object") throw new TypeError("Event read cannot traverse a primitive or function");
+    current = Reflect.get(current, member);
+  }
+  return current === undefined ? null : eventValue(current);
 }
 
 export function eventValue(value: unknown, depth = 0): EventValue {
@@ -127,6 +162,7 @@ export function snapshotBrowserEvent(event: Event, target?: EventTarget | null,
     ...(typeof (node as unknown as HTMLSelectElement)?.selectedIndex === "number" ? { selectedIndex: (node as unknown as HTMLSelectElement).selectedIndex } : {}),
   });
   return Object.freeze({
+    properties: Object.freeze(Object.fromEntries(eventReads(options.reads ?? []).map(read => [read.name, readBrowserPath(event, read.path)]))),
     type: event.type, bubbles: event.bubbles, cancelable: event.cancelable, defaultPrevented: event.defaultPrevented,
     timeStamp: number("timeStamp"), facts: Object.freeze({ trusted: event.isTrusted, cancelable: event.cancelable, bubbles: event.bubbles }),
     modifiers, target: targetSnapshot, key: string("key"), code: string("code"), repeat: boolean("repeat"), isComposing: boolean("isComposing"),

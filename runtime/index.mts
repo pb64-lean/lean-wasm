@@ -14,6 +14,7 @@ export * from "./dynamic.mjs";
 export * from "./host-protocol.mjs";
 export * from "./effect-provider.mjs";
 export * from "./dom.mjs";
+export * from "./dom-access.mjs";
 export * from "./vfs.mjs";
 export * from "./worker-protocol.mjs";
 export * from "./worker-transport.mjs";
