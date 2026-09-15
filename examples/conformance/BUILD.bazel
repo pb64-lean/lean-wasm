@@ -161,3 +161,50 @@ browser_test(
         "//testing:static_server",
     ],
 )
+
+lean_library(
+    name = "application",
+    srcs = ["Application.lean"],
+    strip_module_prefix = "examples/conformance",
+    deps = ["//lean/LeanWasm:Application"],
+)
+
+lean_wasm_binary(
+    name = "application_wasm",
+    lean = ":application",
+    entry_module = "Application",
+    dispatch_function = "lean_wasm_application_conformance_dispatch",
+    dispatch_mode = "io",
+    uses_lean_api = False,
+)
+
+ts_project(
+    name = "application_browser_test_ts",
+    testonly = True,
+    srcs = ["application.browser.test.mts", "application-worker.mts"],
+    declaration = True,
+    extends = "//:tsconfig",
+    transpiler = "tsc",
+    tsconfig = {},
+    deps = [
+        "//:node_modules/@types/node",
+        "//:node_modules/playwright-core",
+        "//runtime:runtime_ts",
+        "//testing:browser",
+        "//testing:static_server",
+    ],
+)
+
+browser_test(
+    name = "application_browser_test",
+    size = "medium",
+    src = "application.browser.test.mjs",
+    data = [
+        "async-timer.html",
+        ":application_browser_test_ts",
+        ":application_wasm",
+        "//runtime",
+        "//testing:browser",
+        "//testing:static_server",
+    ],
+)

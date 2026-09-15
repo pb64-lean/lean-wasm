@@ -14,3 +14,4 @@ import "./sha256.test.mjs";
 import "./worker.test.mjs";
 
 import "./file-capability.test.mjs";
+import "./subscriptions.test.mjs";

@@ -38,6 +38,7 @@ _CAPABILITIES = {
     "console": True,
     "dom": True,
     "fetch": True,
+    "websocket": True,
     "files": True,
     "monotonic-clock": True,
     "random": True,

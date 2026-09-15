@@ -72,6 +72,8 @@ export type HostOperationWire =
   | { readonly kind: "fetchFinish"; readonly transaction: OpaqueHandle }
   | { readonly kind: "fetchRead"; readonly transaction: OpaqueHandle; readonly maximumBytes: string }
   | { readonly kind: "fetchClose"; readonly transaction: OpaqueHandle }
+  | { readonly kind: "webSocketSend"; readonly socket: OpaqueHandle; readonly data: { readonly kind: "text" | "bytes"; readonly value: string } }
+  | { readonly kind: "webSocketClose"; readonly socket: OpaqueHandle; readonly code: number; readonly reason: string }
   | { readonly kind: "storageGet"; readonly area: StorageAreaWire; readonly key: string }
   | { readonly kind: "storageSet"; readonly area: StorageAreaWire; readonly key: string; readonly value: string }
   | { readonly kind: "storageRemove"; readonly area: StorageAreaWire; readonly key: string }
@@ -461,6 +463,22 @@ function decodeOperation(value: unknown, options: RequiredLimits): HostOperation
         throw new HostProtocolError(`host request operation.maximumBytes exceeds ${options.maxBinaryBytes}`);
       }
       return Object.freeze({ kind, transaction: handle(input.transaction, "host request operation.transaction"), maximumBytes });
+    }
+    case "webSocketSend": {
+      const input = record(value, "host request operation", ["kind", "socket", "data"]);
+      const data = record(input.data, "WebSocket data", ["kind", "value"]);
+      if (data.kind !== "text" && data.kind !== "bytes") throw new HostProtocolError("WebSocket data kind is invalid");
+      const payload = text(data.value, "WebSocket data", data.kind === "bytes" ? Math.ceil(options.maxBinaryBytes * 4 / 3) : options.maxTextScalars);
+      if (data.kind === "bytes") decodeBase64Url(payload, "WebSocket bytes", options.maxBinaryBytes);
+      return Object.freeze({kind, socket: handle(input.socket, "WebSocket handle"), data: Object.freeze({kind: data.kind, value: payload})});
+    }
+    case "webSocketClose": {
+      const input = record(value, "host request operation", ["kind", "socket", "code", "reason"]);
+      const code = uint32(input.code, "WebSocket close code");
+      if (code !== 1000 && (code < 3000 || code > 4999)) throw new HostProtocolError("WebSocket close code is invalid");
+      const reason = text(input.reason, "WebSocket close reason", 123);
+      if (new TextEncoder().encode(reason).byteLength > 123) throw new HostProtocolError("WebSocket close reason exceeds 123 UTF-8 bytes");
+      return Object.freeze({kind, socket: handle(input.socket, "WebSocket handle"), code, reason});
     }
     case "storageGet": {
       const input = record(value, "host request operation", ["kind", "area", "key"]);

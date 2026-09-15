@@ -9,6 +9,7 @@ inductive Capability where
   | monotonicClock
   | timer
   | fetch
+  | webSocket
   | storage
   | random
   | worker
@@ -23,6 +24,7 @@ def Capability.wireName : Capability → String
   | .monotonicClock => "monotonic-clock"
   | .timer => "timer"
   | .fetch => "fetch"
+  | .webSocket => "websocket"
   | .storage => "storage"
   | .random => "random"
   | .worker => "worker"
@@ -197,6 +199,10 @@ inductive DomOperation where
   | release
   deriving BEq, Repr
 
+inductive SocketData where
+  | text (value : String)
+  | bytes (value : ByteArray)
+
 inductive HostCall where
   | consoleWrite (level : ConsoleLevel) (message : String)
   | monotonicNanos
@@ -207,6 +213,8 @@ inductive HostCall where
   | fetchFinish (transaction : Handle)
   | fetchRead (transaction : Handle) (maximumBytes : UInt64)
   | fetchClose (transaction : Handle)
+  | webSocketSend (socket : Handle) (data : SocketData)
+  | webSocketClose (socket : Handle) (code : UInt16 := 1000) (reason : String := "")
   | storageGet (area : StorageArea) (key : String)
   | storageSet (area : StorageArea) (key value : String)
   | storageRemove (area : StorageArea) (key : String)
@@ -230,6 +238,7 @@ def HostCall.capability : HostCall → Capability
   | .sleep _ => .timer
   | .fetch _ | .fetchOpen _ | .fetchWrite _ _ | .fetchFinish _ | .fetchRead _ _ |
       .fetchClose _ => .fetch
+  | .webSocketSend .. | .webSocketClose .. => .webSocket
   | .storageGet _ _ | .storageSet _ _ _ | .storageRemove _ _ => .storage
   | .randomBytes _ => .random
   | .workerCall _ _ => .worker
@@ -524,6 +533,13 @@ private def operationJson : HostCall → String
         ",\"maximumBytes\":\"" ++ toString maximumBytes ++ "\"}"
   | .fetchClose transaction =>
       "{\"kind\":\"fetchClose\",\"transaction\":" ++ handleJson transaction ++ "}"
+  | .webSocketSend socket data =>
+    let (kind, value) := match data with | .text value => ("text", value) | .bytes value => ("bytes", base64Url value)
+    "{\"kind\":\"webSocketSend\",\"socket\":" ++ handleJson socket ++
+      ",\"data\":{\"kind\":" ++ LeanWasm.Wire.jsonString kind ++ ",\"value\":" ++ LeanWasm.Wire.jsonString value ++ "}}"
+  | .webSocketClose socket code reason =>
+    "{\"kind\":\"webSocketClose\",\"socket\":" ++ handleJson socket ++
+      ",\"code\":" ++ toString code ++ ",\"reason\":" ++ LeanWasm.Wire.jsonString reason ++ "}"
   | .storageGet area key =>
     let area := match area with | .session => "session" | .local => "local"
     "{\"kind\":\"storageGet\",\"area\":\"" ++ area ++

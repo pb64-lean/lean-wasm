@@ -35,8 +35,7 @@ function frame(
     cancellations: options.cancel ? ["1"] : [],
     subscriptions: options.subscription ? [{
       bindingId: String(revision), generation: String(revision), key: "increment",
-      selector: "#increment", eventType: "click", resourceScope: null,
-      options: { capture: false, passive: false, once: false, preventDefault: true, stopPropagation: false },
+      source: { kind: "dom", selector: "#increment", eventType: "click", options: { capture: false, passive: false, once: false, preventDefault: true, stopPropagation: false } }, resourceScope: null,
     }] : [],
     outputs: [],
   });
@@ -128,10 +127,10 @@ test("application subscriptions can target the owning document and window", asyn
       bindingId: String(revision * 2 + index),
       generation: String(revision),
       key: selector,
-      selector,
-      eventType: selector === APPLICATION_DOCUMENT_SELECTOR ? "visibilitychange" : "resize",
+      source: { kind: "dom", selector,
+        eventType: selector === APPLICATION_DOCUMENT_SELECTOR ? "visibilitychange" : "resize",
+        options: { capture: false, passive: true, once: false, preventDefault: false, stopPropagation: false } },
       resourceScope: null,
-      options: { capture: false, passive: true, once: false, preventDefault: false, stopPropagation: false },
     })),
     outputs: [],
   });
@@ -223,7 +222,7 @@ test("once subscriptions stay consumed across queued frames and restart after re
     if (command.kind === "dispatch") await dispatchWait;
     if (command.kind === "event") events++;
     const value = JSON.parse(frame("once", { slot: 1, generation: 1 }, ++revision, { subscription: enabled }));
-    if (enabled) value.subscriptions[0].options.once = true;
+    if (enabled) value.subscriptions[0].source.options.once = true;
     return JSON.stringify(value);
   }, provider, {
     session: "once", root: new FakeRoot(element) as unknown as ParentNode,
@@ -493,5 +492,172 @@ test("scope cleanup failures are reported after the complete replacement frame i
   await client.dispatch(null);
   assert.deepEqual(seen.slice(-3), ["cleanup", "frame:false", "error"]);
   await client.dispose();
+  await provider.dispose();
+});
+
+
+test("subscription setup failure delivers a typed message without skipping frame effects and can recover", async () => {
+  let revision = 0, timerCalls = 0, failures = 0, clicks = 0, present = false;
+  let scope: unknown;
+  const element = new EventTarget();
+  const errors: unknown[] = [];
+  const outputs: unknown[] = [];
+  const provider = new BrowserEffectProvider({ timer: { async sleep() { timerCalls++; } } }, { allowedCapabilities: ["timer"] });
+  const client = new LeanApplicationClient(async input => {
+    const command = JSON.parse(input) as Record<string, unknown>;
+    if (command.kind === "initialize") scope = command.scope;
+    if (command.kind === "release") return JSON.stringify({version: 2, kind: "released", session: "setup"});
+    if (command.kind === "dispose") return JSON.stringify({version: 2, kind: "disposed", session: "setup", cancellations: []});
+    if (command.kind === "subscriptionError") {
+      failures++;
+      assert.deepEqual(command.error, {code: "unavailable", message: "subscription watch matched no element"});
+    }
+    if (command.kind === "event") clicks++;
+    if (command.kind === "dispatch") present = true;
+    revision++;
+    return JSON.stringify({version: 2, kind: "frame", session: "setup", revision: String(revision), generation: String(revision), view: null,
+      resourceScopes: [], cancellations: [], outputs: command.kind === "initialize" ? ["rendered"] : [],
+      effects: command.kind === "initialize" ? [{version: 2, requestId: "1", scope, resourceScope: null, operation: {kind: "sleep", milliseconds: "1"}}] : [],
+      subscriptions: [{bindingId: String(revision), generation: String(revision), key: "watch", source: {kind: "dom", selector: "#conditional", eventType: "click", options: {capture: false, passive: false, once: false, preventDefault: false, stopPropagation: false}}, resourceScope: null}],
+    });
+  }, provider, { session: "setup", root: {querySelector: () => present ? element : null} as unknown as ParentNode,
+    onError: error => errors.push(error), onOutput: output => outputs.push(output) });
+  await client.initialize(null);
+  await eventually(() => failures === 1 && client.activeEffects === 0);
+  assert.equal(timerCalls, 1);
+  assert.deepEqual(outputs, ["rendered"]);
+  await client.dispatch(null);
+  element.dispatchEvent(new Event("click"));
+  await eventually(() => clicks === 1);
+  assert.equal(failures, 1, "an unchanged failed source must not generate an error loop");
+  assert.deepEqual(errors, []);
+  await client.dispose();
+  await provider.dispose();
+});
+
+test("push subscriptions persist across frames, replace by source identity, and suppress disposed callbacks", async () => {
+  let revision = 0, payload = "first", visible = true, starts = 0, cleaned = 0;
+  const contexts: import("./subscriptions.mjs").HostSubscriptionContext[] = [];
+  const events: unknown[] = [], errors: unknown[] = [];
+  const provider = new BrowserEffectProvider({}, { allowedCapabilities: ["extension:push"],
+    subscriptions: new Map([["push", (_input, context) => {starts++; contexts.push(context); return () => {cleaned++;};}]]) });
+  const client = new LeanApplicationClient(async input => {
+    const command = JSON.parse(input) as Record<string, unknown>;
+    if (command.kind === "release") return JSON.stringify({version: 2, kind: "released", session: "push"});
+    if (command.kind === "dispose") return JSON.stringify({version: 2, kind: "disposed", session: "push", cancellations: []});
+    if (command.kind === "event") events.push(command.payload);
+    if (command.kind === "dispatch" && command.payload === "replace") payload = "second";
+    if (command.kind === "dispatch" && command.payload === "remove") visible = false;
+    revision++;
+    return JSON.stringify({version: 2, kind: "frame", session: "push", revision: String(revision), generation: String(revision), view: null,
+      resourceScopes: [{key: "component", parent: null}], effects: [], cancellations: [], outputs: [],
+      subscriptions: visible ? [{key: "channel", bindingId: String(revision), generation: String(revision), resourceScope: "component",
+        source: {kind: "extension", name: "push", payload}}] : []});
+  }, provider, {session: "push", onError: error => errors.push(error)});
+  await client.initialize(null);
+  await eventually(() => starts === 1);
+  await client.dispatch("unrelated");
+  contexts[0]!.emit({count: 1});
+  await eventually(() => events.length === 1);
+  assert.equal(starts, 1);
+  await client.dispatch("replace");
+  await eventually(() => starts === 2 && cleaned === 1);
+  contexts[0]!.emit({count: 2});
+  contexts[1]!.emit({count: 3});
+  await eventually(() => events.length === 2);
+  await client.dispatch("remove");
+  await eventually(() => cleaned === 2);
+  contexts[1]!.emit({count: 4});
+  await client.dispatch("flush");
+  assert.deepEqual(events, [{count: 1}, {count: 3}]);
+  assert.deepEqual(errors, []);
+  await client.dispose(); await provider.dispose();
+});
+
+test("observer subscriptions follow replaced DOM targets without restarting on unrelated frames", async () => {
+  let revision = 0, target = {} as Element, starts = 0, disconnected = 0;
+  const observed: Element[] = [];
+  class Observer {
+    constructor(_callback: ResizeObserverCallback) { starts++; }
+    observe(value: Element) { observed.push(value); }
+    disconnect() { disconnected++; }
+  }
+  const provider = new BrowserEffectProvider({}, {allowedCapabilities: ["dom"]});
+  const client = new LeanApplicationClient(async text => {
+    const command = JSON.parse(text) as Record<string, unknown>;
+    if (command.kind === "release") return JSON.stringify({version: 2, kind: "released", session: "resize"});
+    if (command.kind === "dispose") return JSON.stringify({version: 2, kind: "disposed", session: "resize", cancellations: []});
+    revision++;
+    return JSON.stringify({version: 2, kind: "frame", session: "resize", revision: String(revision), generation: String(revision), view: command.payload,
+      resourceScopes: [], effects: [], cancellations: [], outputs: [], subscriptions: [{key: "size", bindingId: String(revision), generation: String(revision), resourceScope: null,
+        source: {kind: "resize", selector: "#box", box: "content-box"}}]});
+  }, provider, {session: "resize", root: {querySelector: () => target} as unknown as ParentNode,
+    subscriptionEnvironment: {ResizeObserver: Observer as unknown as typeof ResizeObserver},
+    onFrame(frame) { if (frame.view === "replace") target = {} as Element; }});
+  await client.initialize(null);
+  await eventually(() => starts === 1);
+  await client.dispatch("unrelated");
+  assert.equal(starts, 1);
+  await client.dispatch("replace");
+  await eventually(() => starts === 2 && disconnected === 1);
+  assert.notEqual(observed[0], observed[1]);
+  await client.dispose(); await provider.dispose();
+  assert.equal(disconnected, 2);
+});
+
+test("concurrent worker and client shutdown share cleanup after provider disposal", async () => {
+  const provider = new BrowserEffectProvider({}, {allowedCapabilities: []});
+  let finish!: () => void;
+  const pending = new Promise<void>(resolve => { finish = resolve; });
+  let disposeCalls = 0;
+  const client = new LeanApplicationClient(async source => {
+    const command = JSON.parse(source);
+    if (command.kind === "initialize") return frame("shutdown", command.scope, 1);
+    if (command.kind === "dispose") {
+      disposeCalls++;
+      await pending;
+      return JSON.stringify({version: 2, kind: "disposed", session: "shutdown", cancellations: []});
+    }
+    throw new Error(`unexpected ${command.kind}`);
+  }, provider, {session: "shutdown"});
+  await client.initialize(null);
+  const graceful = client.dispose();
+  assert.equal(client.dispose(), graceful);
+  await provider.dispose();
+  finish();
+  await graceful;
+  assert.equal(disposeCalls, 1);
+  assert.equal(client.disposed, true);
+  await client.dispose();
+});
+
+test("disposal cancels queued commands and prevents a pending frame from painting or starting effects", async () => {
+  let finish!: () => void;
+  const pending = new Promise<void>(resolve => { finish = resolve; });
+  let effects = 0;
+  let scope!: OpaqueHandle;
+  let frames = 0;
+  const commands: string[] = [];
+  const provider = new BrowserEffectProvider({timer: {sleep: async () => { effects++; }}}, {allowedCapabilities: ["timer"]});
+  const client = new LeanApplicationClient(async source => {
+    const command = JSON.parse(source);
+    commands.push(command.kind);
+    if (command.kind === "initialize") { scope = command.scope; return frame("pending-shutdown", scope, 1); }
+    if (command.kind === "dispatch") {
+      await pending;
+      return frame("pending-shutdown", scope, 2, {effect: true, subscription: true});
+    }
+    if (command.kind === "dispose") return JSON.stringify({version: 2, kind: "disposed", session: "pending-shutdown", cancellations: []});
+    throw new Error(`unexpected ${command.kind}`);
+  }, provider, {session: "pending-shutdown", onFrame: () => { frames++; }});
+  await client.initialize(null);
+  const current = assert.rejects(client.dispatch("current"), {name: "ApplicationQueueError", code: "disposed"});
+  const queued = assert.rejects(client.dispatch("queued"), {name: "ApplicationQueueError", code: "disposed"});
+  const disposed = client.dispose();
+  finish();
+  await Promise.all([current, queued, disposed]);
+  assert.deepEqual(commands, ["initialize", "dispatch", "dispose"]);
+  assert.equal(frames, 1);
+  assert.equal(effects, 0);
   await provider.dispose();
 });

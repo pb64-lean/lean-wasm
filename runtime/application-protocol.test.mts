@@ -18,8 +18,7 @@ test("application frames retain typed views, effects, subscriptions, and exact i
     effects: [{ version: 2, requestId: "18446744073709551615", scope, resourceScope: null, operation: { kind: "monotonicNanos" } }],
     cancellations: ["8"],
     subscriptions: [{
-      bindingId: "11", generation: "9", key: "increment", selector: "#increment", eventType: "click", resourceScope: null,
-      options: { capture: false, passive: false, once: false, preventDefault: true, stopPropagation: false },
+      bindingId: "11", generation: "9", key: "increment", source: { kind: "dom", selector: "#increment", eventType: "click", options: { capture: false, passive: false, once: false, preventDefault: true, stopPropagation: false } }, resourceScope: null,
     }],
     outputs: ["ready"],
   }));
@@ -28,7 +27,7 @@ test("application frames retain typed views, effects, subscriptions, and exact i
   assert.deepEqual(response.view, { count: "4" });
   assert.equal(response.revision, "9007199254740993");
   assert.equal(response.effects[0]?.requestId, "18446744073709551615");
-  assert.equal(response.subscriptions[0]?.options.preventDefault, true);
+  assert.equal(response.subscriptions[0]?.source.kind === "dom" && response.subscriptions[0].source.options.preventDefault, true);
   assert.deepEqual(response.outputs, ["ready"]);
 });
 
@@ -44,8 +43,7 @@ test("application protocol rejects duplicate members, unknown fields, and unsafe
     resourceScopes: [],
     effects: [], cancellations: [], outputs: [],
     subscriptions: [{
-      bindingId: "1", generation: "1", key: "x", selector: "#x", eventType: "wheel", resourceScope: null,
-      options: { capture: false, passive: true, once: false, preventDefault: true, stopPropagation: false },
+      bindingId: "1", generation: "1", key: "x", source: { kind: "dom", selector: "#x", eventType: "wheel", options: { capture: false, passive: true, once: false, preventDefault: true, stopPropagation: false } }, resourceScope: null,
     }],
   })), /cannot be passive/);
 });

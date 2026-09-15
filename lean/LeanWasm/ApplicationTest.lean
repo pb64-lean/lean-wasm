@@ -50,8 +50,7 @@ private def description : Application.Description UInt64 UInt64 Msg String Strin
   view
   subscriptions := fun _ => #[{
     key := "increment"
-    selector := "#increment"
-    eventType := "click"
+    source := .dom "#increment" "click"
     decode := fun _ => pure .increment
   }]
 }
@@ -91,8 +90,7 @@ private def subscriptionChecks : IO Unit := do
   let onceDescription := { description with
     init := fun initial => pure { model := initial }
     subscriptions := fun model => if model == 3 then #[] else #[{
-      key := "once", selector := "#increment", eventType := if model < 5 then "click" else "keyup",
-      options := { once := true }, decode := fun _ => pure .increment
+      key := "once", source := .dom "#increment" (if model < 5 then "click" else "keyup") { once := true }, decode := fun _ => pure .increment
     }]
   }
   let runtime ← Application.Runtime.create onceDescription
@@ -221,6 +219,22 @@ def testMain : IO Unit := do
     "effect IDs were reused across application sessions"
   check (contains reinitialized "\"bindingId\":\"7\"")
     "binding IDs were reused across application sessions"
+
+  let failureDescription := { description with subscriptions := fun _ => #[{
+    key := "missing", source := .dom "#missing" "click",
+    decode := fun
+      | .error error => if error.code == .unavailable then pure (.clock 99) else throw "wrong failure"
+      | .ok _ => throw "unexpected event"
+  }] }
+  let failedRuntime ← Application.Runtime.create failureDescription
+  let _ ← failedRuntime.dispatch (
+    "{\"version\":2,\"kind\":\"initialize\",\"session\":\"failure\","
+      ++ "\"scope\":{\"slot\":1,\"generation\":1},\"payload\":\"0\"}")
+  let failed ← failedRuntime.dispatch (
+    "{\"version\":2,\"kind\":\"subscriptionError\",\"session\":\"failure\","
+      ++ "\"bindingId\":\"1\",\"generation\":\"1\","
+      ++ "\"error\":{\"code\":\"unavailable\",\"message\":\"missing target\"}}")
+  check (contains failed "\"count\":\"99\"") "subscription setup failure was not delivered to Lean"
 
   let dispatcher ← Application.Runtime.createDispatcher description
   let erased ← dispatcher.dispatch (

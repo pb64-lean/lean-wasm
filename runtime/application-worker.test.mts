@@ -249,3 +249,62 @@ test("worker installer loads authenticated bytes and serves the generic invoke t
     (value as { id?: unknown }).id === 2);
   await installed.dispose();
 });
+
+test("worker shutdown drains its application before closing the transport", async () => {
+  const {BrowserEffectProvider} = await import("./effect-provider.mjs");
+  const worker = new FakeBrowserWorker();
+  const commands: string[] = [];
+  worker.respond = value => {
+    const request = value as Record<string, unknown>;
+    if (request.protocol === APPLICATION_WORKER_PROTOCOL) queueMicrotask(() => worker.emit(ready(request)));
+    else if (request.protocol === WORKER_PROTOCOL && request.kind === "request") {
+      if (request.method === "dispose") {
+        commands.push("worker-dispose");
+        queueMicrotask(() => worker.emit(successMessage(request.id as number, new Uint8Array())));
+      } else {
+        const command = JSON.parse(decoder.decode(request.body as Uint8Array));
+        commands.push(command.kind);
+        const response = command.kind === "initialize"
+          ? {version: 2, kind: "frame", session: "shutdown", revision: "1", generation: "1", view: null, resourceScopes: [], effects: [], cancellations: [], subscriptions: [], outputs: []}
+          : {version: 2, kind: "disposed", session: "shutdown", cancellations: []};
+        queueMicrotask(() => worker.emit(successMessage(request.id as number, encoder.encode(JSON.stringify(response)))));
+      }
+    }
+  };
+  const connection = await connectLeanApplicationWorker(worker as unknown as Worker, manifest(), {baseUrl: "https://example.test/app.json", shutdownDeadlineMs: 100});
+  const provider = new BrowserEffectProvider({}, {allowedCapabilities: []});
+  const client = connection.createClient(provider, {session: "shutdown"});
+  await client.initialize(null);
+  await Promise.all([client.dispose(), connection.dispose()]);
+  await provider.dispose();
+  assert.deepEqual(commands, ["initialize", "dispose", "worker-dispose"]);
+  assert.equal(worker.terminated, 1);
+  assert.equal(client.disposed, true);
+});
+
+test("application-aware shutdown terminates a worker stuck in a Lean invocation", async () => {
+  const {BrowserEffectProvider} = await import("./effect-provider.mjs");
+  const worker = new FakeBrowserWorker();
+  worker.respond = value => {
+    const request = value as Record<string, unknown>;
+    if (request.protocol === APPLICATION_WORKER_PROTOCOL) queueMicrotask(() => worker.emit(ready(request)));
+    else if (request.protocol === WORKER_PROTOCOL && request.kind === "request" && request.method === "invoke") {
+      const command = JSON.parse(decoder.decode(request.body as Uint8Array));
+      if (command.kind === "initialize") queueMicrotask(() => worker.emit(successMessage(request.id as number, encoder.encode(JSON.stringify({
+        version: 2, kind: "frame", session: "hung", revision: "1", generation: "1", view: null,
+        resourceScopes: [], effects: [], cancellations: [], subscriptions: [], outputs: [],
+      })))));
+    }
+  };
+  const connection = await connectLeanApplicationWorker(worker as unknown as Worker, manifest(), {baseUrl: "https://example.test/app.json", shutdownDeadlineMs: 5});
+  const provider = new BrowserEffectProvider({}, {allowedCapabilities: []});
+  const client = connection.createClient(provider, {session: "hung"});
+  await client.initialize(null);
+  const invocation = assert.rejects(client.dispatch("never returns"), {name: "WorkerProtocolError", code: "closed"});
+  await connection.dispose();
+  await invocation;
+  await assert.rejects(client.dispose(), {name: "WorkerProtocolError", code: "closed"});
+  await provider.dispose();
+  assert.equal(client.disposed, true);
+  assert.equal(worker.terminated, 1);
+});

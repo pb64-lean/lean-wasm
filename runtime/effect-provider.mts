@@ -1,3 +1,5 @@
+import { startBrowserSubscription, sendWebSocket, closeWebSocket } from "./subscriptions.mjs";
+import type { HostSubscriptionExtension, SubscriptionEnvironment, SubscriptionSource } from "./subscriptions.mjs";
 import { BrowserFiles } from "./file-capability.mjs";
 import type {
   BrowserCapabilities,
@@ -49,6 +51,7 @@ export interface BrowserEffectProviderOptions extends HostProtocolLimits {
   /** A caller-owned table shared with worker handles or a custom DOM capability. */
   readonly handles?: OpaqueHandleTable;
   readonly extensions?: ReadonlyMap<string, HostExtension>;
+  readonly subscriptions?: ReadonlyMap<string, HostSubscriptionExtension>;
   readonly setTimeout?: (callback: () => void, milliseconds: number) => ReturnType<typeof globalThis.setTimeout>;
   readonly clearTimeout?: (timer: ReturnType<typeof globalThis.setTimeout>) => void;
 }
@@ -65,11 +68,13 @@ export interface BrowserHostModule {
   readonly browserOptions?: BrowserCapabilityOptions;
   readonly capabilities?: BrowserCapabilities;
   readonly extensions?: ReadonlyMap<string, HostExtension>;
+  readonly subscriptions?: ReadonlyMap<string, HostSubscriptionExtension>;
 }
 
 export function combineBrowserHostModules(modules: readonly BrowserHostModule[]): {
   capabilities: BrowserCapabilities;
   extensions: ReadonlyMap<string, HostExtension>;
+  subscriptions: ReadonlyMap<string, HostSubscriptionExtension>;
 } {
   const supplied = new Set<string>();
   const browserOptions: BrowserCapabilityOptions = {};
@@ -83,11 +88,17 @@ export function combineBrowserHostModules(modules: readonly BrowserHostModule[])
   }
   const capabilities = { ...createBrowserCapabilities(browserOptions) };
   const extensions = new Map<string, HostExtension>();
+  const subscriptions = new Map<string, HostSubscriptionExtension>();
   for (const module of modules) {
     for (const [name, capability] of Object.entries(module.capabilities ?? {})) {
       if (supplied.has(name)) throw new TypeError(`duplicate browser capability ${name}`);
       supplied.add(name);
       Object.assign(capabilities, { [name]: capability });
+    }
+    for (const [name, subscription] of module.subscriptions ?? []) {
+      if (subscriptions.has(name)) throw new TypeError(`duplicate subscription extension ${name}`);
+      if (!isHostExtensionName(name) || typeof subscription !== "function") throw new TypeError(`invalid subscription extension ${name}`);
+      subscriptions.set(name, subscription);
     }
     for (const [name, extension] of module.extensions ?? []) {
       if (extensions.has(name)) throw new TypeError(`duplicate host extension ${name}`);
@@ -95,7 +106,7 @@ export function combineBrowserHostModules(modules: readonly BrowserHostModule[])
       extensions.set(name, extension);
     }
   }
-  return { capabilities, extensions };
+  return { capabilities, extensions, subscriptions };
 }
 
 interface PendingEffect {
@@ -144,6 +155,7 @@ export class BrowserEffectProvider implements ScopedResource {
   readonly #handles: OpaqueHandleTable;
   readonly #files: BrowserFiles;
   readonly #extensions: ReadonlyMap<string, HostExtension>;
+  readonly #subscriptions: ReadonlyMap<string, HostSubscriptionExtension>;
   readonly #setTimeout: (callback: () => void, milliseconds: number) => ReturnType<typeof globalThis.setTimeout>;
   readonly #clearTimeout: (timer: ReturnType<typeof globalThis.setTimeout>) => void;
   readonly #pending = new Map<string, PendingEffect>();
@@ -161,6 +173,10 @@ export class BrowserEffectProvider implements ScopedResource {
     }
     this.#capabilities = capabilities;
     this.#extensions = new Map(options.extensions);
+    this.#subscriptions = new Map(options.subscriptions);
+    for (const [name, handler] of this.#subscriptions) {
+      if (!isHostExtensionName(name) || typeof handler !== "function") throw new TypeError(`invalid subscription extension ${name}`);
+    }
     for (const [name, handler] of this.#extensions) {
       if (!isHostExtensionName(name) || typeof handler !== "function") throw new TypeError(`invalid host extension ${name}`);
     }
@@ -196,6 +212,15 @@ export class BrowserEffectProvider implements ScopedResource {
 
   allows(capability: BrowserCapabilityName): boolean { return this.#allowed.has(capability); }
 
+  subscribe(scope: OpaqueHandle, source: Exclude<SubscriptionSource, {kind: "dom"}>,
+    environment: SubscriptionEnvironment, emit: (payload: unknown) => void,
+    fail: (error: import("./host-protocol.mjs").HostFailureWire) => void): ResourceScope {
+    this.#requireAllowed(source.kind === "extension" ? `extension:${source.name}` : source.kind === "webSocket" ? "websocket" : "dom");
+    const owner = this.#scopeHandles.get<ResourceScope>(scope, "host-object");
+    return startBrowserSubscription(source, owner, this.#handles, this.#subscriptions, environment,
+      this.#maxBinaryBytes, emit, fail);
+  }
+
   retainFile(scope: OpaqueHandle, file: File): OpaqueHandle {
     this.#requireAllowed("files");
     return this.#files.retain(this.#scopeHandles.get<ResourceScope>(scope, "host-object"), file);
@@ -211,12 +236,12 @@ export class BrowserEffectProvider implements ScopedResource {
 
   /** Aborts in-flight effects in the scope, releases its resources, and invalidates its wire handle. */
   async closeScope(scope: OpaqueHandle, reason: unknown = abortError("host scope was disposed")): Promise<void> {
+    if (this.#closed) return this.#root.dispose(reason);
     const resource = this.#scopeHandles.get<ResourceScope>(scope, "host-object");
     try {
       await resource.dispose(reason);
     } finally {
-      // Invalidate the wire handle before awaiting idempotent scope cleanup.
-      await this.#scopeHandles.release(scope);
+      if (this.#scopeHandles.has(scope)) await this.#scopeHandles.release(scope);
     }
   }
 
@@ -258,10 +283,11 @@ export class BrowserEffectProvider implements ScopedResource {
   }
 
   async dispose(): Promise<void> {
-    if (this.#closed) return;
-    this.#closed = true;
     const reason = abortError("effect provider was disposed");
-    for (const pending of this.#pending.values()) pending.controller.abort(reason);
+    if (!this.#closed) {
+      this.#closed = true;
+      for (const pending of this.#pending.values()) pending.controller.abort(reason);
+    }
     await this.#root.dispose(reason);
   }
 
@@ -385,6 +411,17 @@ export class BrowserEffectProvider implements ScopedResource {
         this.#handles.get<RetainedFetchTransaction>(operation.transaction, "fetch");
         await this.#handles.release(operation.transaction);
         return { kind: "unit" };
+      }
+      case "webSocketSend": {
+        this.#requireAllowed("websocket");
+        const data = operation.data.kind === "text" ? operation.data.value : decodeBase64Url(operation.data.value, "WebSocket bytes", this.#maxBinaryBytes);
+        sendWebSocket(this.#handles, context.scope, operation.socket, data, this.#maxBinaryBytes);
+        return {kind: "unit"};
+      }
+      case "webSocketClose": {
+        this.#requireAllowed("websocket");
+        closeWebSocket(this.#handles, context.scope, operation.socket, operation.code, operation.reason);
+        return {kind: "unit"};
       }
       case "storageGet": {
         this.#requireAllowed("storage");

@@ -34,3 +34,7 @@ lean_exe conformance where
 lean_exe conformance_test where
   srcDir := "examples/conformance"
   root := `Test
+
+lean_lib ApplicationConformance where
+  srcDir := "examples/conformance"
+  roots := #[`Application]

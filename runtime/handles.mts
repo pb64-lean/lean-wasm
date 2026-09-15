@@ -1,7 +1,7 @@
 import { HandleError } from "./errors.mjs";
 import type { ResourceScope, ScopedResource } from "./scope.mjs";
 
-export type OpaqueHandleKind = "callback" | "timer" | "fetch" | "worker" | "file" | "dom-node" | "host-object";
+export type OpaqueHandleKind = "callback" | "timer" | "fetch" | "worker" | "websocket" | "file" | "dom-node" | "host-object";
 
 export interface OpaqueHandle {
   readonly slot: number;

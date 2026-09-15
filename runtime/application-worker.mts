@@ -257,6 +257,7 @@ export class LeanApplicationWorkerConnection {
   readonly #client: WorkerClient;
   readonly #shutdownDeadline: number;
   #applicationCreated = false;
+  #application?: { dispose(): Promise<void> };
   #disposal?: Promise<void>;
 
   constructor(
@@ -286,20 +287,29 @@ export class LeanApplicationWorkerConnection {
       throw new WorkerProtocolError("application-created", "application worker accepts one resident application client");
     }
     this.#applicationCreated = true;
-    return new LeanApplicationClient(source => this.invokeText(source), provider, options);
+    const application = new LeanApplicationClient<View, Output>(source => this.invokeText(source), provider, options);
+    this.#application = application;
+    return application;
   }
 
   dispose(): Promise<void> {
     if (this.#disposal !== undefined) return this.#disposal;
     this.#disposal = (async () => {
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(new WorkerProtocolError(
-        "shutdown-timeout", "application worker shutdown exceeded its deadline",
-      )), this.#shutdownDeadline);
+      let expired!: () => void;
+      const deadline = new Promise<void>(resolve => { expired = resolve; });
+      const timer = setTimeout(() => {
+        controller.abort(new WorkerProtocolError("shutdown-timeout", "application worker shutdown exceeded its deadline"));
+        this.#client.dispose();
+        expired();
+      }, this.#shutdownDeadline);
       try {
+        if (this.#application !== undefined) {
+          await Promise.race([this.#application.dispose(), deadline]);
+        }
         await this.#client.call("dispose", new Uint8Array(), { signal: controller.signal });
-      } catch {
-        // Worker termination is the final cleanup when graceful shutdown is unavailable.
+      } catch (error) {
+        if (!controller.signal.aborted && !(error instanceof WorkerProtocolError && error.code === "closed")) throw error;
       } finally {
         clearTimeout(timer);
         this.#client.dispose();

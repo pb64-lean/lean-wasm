@@ -10,6 +10,7 @@ export type BrowserCapabilityName =
   | "monotonic-clock"
   | "timer"
   | "fetch"
+  | "websocket"
   | "storage"
   | "random"
   | "worker"
@@ -63,6 +64,7 @@ const capabilities = new Set<BrowserCapabilityName>([
   "monotonic-clock",
   "timer",
   "fetch",
+  "websocket",
   "storage",
   "random",
   "worker",

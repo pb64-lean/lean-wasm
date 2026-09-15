@@ -1,6 +1,9 @@
+import type { ResourceScope } from "./scope.mjs";
+import type { SubscriptionEnvironment } from "./subscriptions.mjs";
 import { snapshotBrowserEvent } from "./event-snapshot.mjs";
 import type { BrowserEventSnapshot } from "./event-snapshot.mjs";
 import { BrowserEffectProvider } from "./effect-provider.mjs";
+import { WorkerProtocolError } from "./errors.mjs";
 import type { OpaqueHandle } from "./handles.mjs";
 import type { HostCompletionWire } from "./host-protocol.mjs";
 import {
@@ -10,6 +13,7 @@ import {
   encodeDispatchCommand,
   encodeDisposeCommand,
   encodeEventCommand,
+  encodeSubscriptionErrorCommand,
   encodeInitializeCommand,
   encodeReleaseCommand,
 } from "./application-protocol.mjs";
@@ -30,6 +34,7 @@ export interface LeanApplicationClientOptions<View = unknown, Output = unknown>
   readonly maxQueuedCommands?: number;
   readonly maxWaitingCompletions?: number;
   readonly root?: ParentNode;
+  readonly subscriptionEnvironment?: Omit<SubscriptionEnvironment, "root">;
   readonly onFrame?: (frame: ApplicationFrame<View, Output>) => void;
   readonly onOutput?: (output: Output, frame: ApplicationFrame<View, Output>) => void;
   readonly onError?: (error: unknown) => void;
@@ -52,7 +57,7 @@ interface QueueJob {
 }
 
 interface InstalledSubscription {
-  readonly source: ApplicationSubscriptionWire;
+  readonly source: ApplicationSubscriptionWire & { readonly source: Extract<import("./subscriptions.mjs").SubscriptionSource, {kind: "dom"}> };
   readonly target: EventTarget;
   readonly listener: EventListener;
 }
@@ -75,11 +80,8 @@ function sameHandle(left: OpaqueHandle, right: OpaqueHandle): boolean {
 }
 
 function sameSubscription(left: ApplicationSubscriptionWire, right: ApplicationSubscriptionWire): boolean {
-  return left.key === right.key && left.selector === right.selector && left.eventType === right.eventType &&
-    left.resourceScope === right.resourceScope &&
-    left.options.capture === right.options.capture && left.options.passive === right.options.passive &&
-    left.options.once === right.options.once && left.options.preventDefault === right.options.preventDefault &&
-    left.options.stopPropagation === right.options.stopPropagation;
+  return left.key === right.key && left.resourceScope === right.resourceScope &&
+    JSON.stringify(left.source) === JSON.stringify(right.source);
 }
 
 export function snapshotApplicationEvent(event: Event, target?: Element): BrowserEventSnapshot {
@@ -103,12 +105,15 @@ export class LeanApplicationClient<View = unknown, Output = unknown> {
   readonly #effects = new Map<string, symbol>();
   readonly #effectScopes = new Map<string, string | null>();
   readonly #resourceScopes = new Map<string, { readonly parent: string | null; readonly handle: OpaqueHandle }>();
+  readonly #hostSubscriptions = new Map<string, { source: ApplicationSubscriptionWire; scope: ResourceScope; targets: readonly (Element | null)[] }>();
   readonly #subscriptions = new Map<string, InstalledSubscription>();
+  readonly #failedSubscriptions = new Map<string, ApplicationSubscriptionWire>();
   readonly #consumedSubscriptions = new Map<string, ApplicationSubscriptionWire>();
   #running = false;
   #initialized = false;
   #disposing = false;
   #disposed = false;
+  #disposal?: Promise<void>;
   #revision = -1n;
 
   constructor(
@@ -156,6 +161,7 @@ export class LeanApplicationClient<View = unknown, Output = unknown> {
       if (this.#initialized) throw new ApplicationProtocolError("malformed", "application is already initialized");
       const response = await this.#call(encodeInitializeCommand(this.#session, this.#scope, payload));
       if (response.kind !== "frame") throw new ApplicationProtocolError("malformed", "initialize did not return a frame");
+      if (this.#disposing || this.#disposed) throw new ApplicationQueueError("disposed", "application was disposed");
       this.#initialized = true;
       await this.#acceptFrame(response);
       return response;
@@ -174,10 +180,16 @@ export class LeanApplicationClient<View = unknown, Output = unknown> {
     });
   }
 
-  async dispose(reason: unknown = new Error("application was disposed")): Promise<void> {
-    if (this.#disposed || this.#disposing) return;
+  dispose(reason: unknown = new Error("application was disposed")): Promise<void> {
+    return this.#disposal ??= this.#dispose(reason);
+  }
+
+  async #dispose(reason: unknown): Promise<void> {
     this.#disposing = true;
     this.#removeSubscriptions();
+    const cancellation = new ApplicationQueueError("disposed", "application was disposed");
+    for (const job of this.#queue.splice(0)) job.reject(cancellation);
+    for (const job of this.#waitingCompletions.splice(0)) job.reject(cancellation);
     try {
       if (this.#initialized) {
         await this.#enqueue(async () => {
@@ -193,6 +205,7 @@ export class LeanApplicationClient<View = unknown, Output = unknown> {
       this.#effectScopes.clear();
       this.#resourceScopes.clear();
       this.#consumedSubscriptions.clear();
+      this.#failedSubscriptions.clear();
       try { await this.#provider.closeScope(this.#scope, reason); }
       finally {
         this.#initialized = false;
@@ -300,6 +313,7 @@ export class LeanApplicationClient<View = unknown, Output = unknown> {
   }
 
   async #acceptFrame(frame: ApplicationFrame<View, Output>): Promise<void> {
+    if (this.#disposing || this.#disposed) throw new ApplicationQueueError("disposed", "application was disposed");
     const revision = BigInt(frame.revision);
     if (revision <= this.#revision) throw new ApplicationProtocolError("malformed", "application frame revision did not increase");
     for (const effect of frame.effects) {
@@ -311,6 +325,7 @@ export class LeanApplicationClient<View = unknown, Output = unknown> {
       }
     }
     const cleanupErrors = await this.#reconcileResourceScopes(frame);
+    if (this.#disposing || this.#disposed) throw new ApplicationQueueError("disposed", "application was disposed");
     this.#revision = revision;
 
     for (const requestId of frame.cancellations) {
@@ -318,7 +333,7 @@ export class LeanApplicationClient<View = unknown, Output = unknown> {
       this.#effectScopes.delete(requestId);
       this.#provider.cancel(requestId);
     }
-    const retiredBindings = this.#removeSubscriptions();
+    const retiredBindings = this.#removeSubscriptions(frame.subscriptions);
     try {
       this.#options.onFrame?.(frame);
       this.#installSubscriptions(frame.subscriptions);
@@ -381,40 +396,76 @@ export class LeanApplicationClient<View = unknown, Output = unknown> {
       if (!sources.some(source => sameSubscription(source, consumed))) this.#consumedSubscriptions.delete(key);
     }
     const root = this.#options.root ?? globalThis.document;
-    if (root === undefined) {
-      if (sources.length > 0) throw new ApplicationProtocolError("malformed", "DOM subscriptions require a ParentNode root");
-      return;
+    for (const [key, failed] of this.#failedSubscriptions) {
+      if (!sources.some(source => sameSubscription(source, failed))) this.#failedSubscriptions.delete(key);
     }
-    const resolved = sources.map(source => {
-      const candidate = root as ParentNode & { readonly nodeType?: number; readonly ownerDocument?: Document | null };
-      const document = candidate.nodeType === 9 ? root as Document : candidate.ownerDocument ?? globalThis.document;
-      if (source.selector === APPLICATION_DOCUMENT_SELECTOR) {
-        if (document === undefined) {
-          throw new ApplicationProtocolError("malformed", `subscription ${source.key} has no document`);
+    for (const source of sources) {
+      if (source.source.kind !== "dom") {
+        const selectors = source.source.kind === "resize" ? [source.source.selector]
+          : source.source.kind === "intersection" ? [source.source.selector, ...(source.source.rootSelector === null ? [] : [source.source.rootSelector])] : [];
+        const targets = selectors.map(selector => {
+          try { return root?.querySelector(selector) ?? null; } catch { return null; }
+        });
+        const existing = this.#hostSubscriptions.get(source.key);
+        if (existing !== undefined) {
+          if (targets.length === existing.targets.length && targets.every((target, index) => target === existing.targets[index])) continue;
+          this.#hostSubscriptions.delete(source.key);
+          void existing.scope.dispose().catch(error => this.#report(error));
         }
-        return { source, target: document as EventTarget, element: undefined };
-      }
-      if (source.selector === APPLICATION_WINDOW_SELECTOR) {
-        const window = document?.defaultView ?? globalThis.window;
-        if (window === undefined) {
-          throw new ApplicationProtocolError("malformed", `subscription ${source.key} has no window`);
+        const previous = this.#failedSubscriptions.get(source.key);
+        if (previous !== undefined && sameSubscription(previous, source)) {
+          this.#failedSubscriptions.set(source.key, source);
+          continue;
         }
-        return { source, target: window as EventTarget, element: undefined };
+        try {
+          const owner = source.resourceScope === null ? this.#scope : this.#resourceScopes.get(source.resourceScope)!.handle;
+          let installed: {source: ApplicationSubscriptionWire; scope: ResourceScope; targets: readonly (Element | null)[]};
+          const scope = this.#provider.subscribe(owner, source.source,
+            { ...this.#options.subscriptionEnvironment, root },
+            payload => this.#subscriptionEvent(installed.source, payload),
+            error => this.#subscriptionError(installed.source, error));
+          installed = {source, scope, targets};
+          this.#hostSubscriptions.set(source.key, installed);
+          this.#failedSubscriptions.delete(source.key);
+        } catch (error) {
+          this.#failedSubscriptions.set(source.key, source);
+          this.#subscriptionError(source, error);
+        }
+        continue;
       }
-      let target: Element | null;
-      try { target = root.querySelector(source.selector); }
-      catch (cause) { throw new ApplicationProtocolError("malformed", `invalid selector for subscription ${source.key}`, { cause }); }
-      if (target === null) throw new ApplicationProtocolError("malformed", `subscription ${source.key} matched no element`);
-      return { source, target: target as EventTarget, element: target };
-    });
-    for (const { source, target, element } of resolved) {
+      const dom = source.source;
+      let target: EventTarget;
+      let element: Element | undefined;
+      try {
+        if (root === undefined) throw new Error("DOM subscriptions require a ParentNode root");
+        const candidate = root as ParentNode & { readonly nodeType?: number; readonly ownerDocument?: Document | null };
+        const document = candidate.nodeType === 9 ? root as Document : candidate.ownerDocument ?? globalThis.document;
+        if (dom.selector === APPLICATION_DOCUMENT_SELECTOR) {
+          if (document === undefined) throw new Error(`subscription ${source.key} has no document`);
+          target = document;
+        } else if (dom.selector === APPLICATION_WINDOW_SELECTOR) {
+          const window = document?.defaultView ?? globalThis.window;
+          if (window === undefined) throw new Error(`subscription ${source.key} has no window`);
+          target = window;
+        } else {
+          const found = root.querySelector(dom.selector);
+          if (found === null) throw new Error(`subscription ${source.key} matched no element`);
+          target = element = found;
+        }
+      } catch (error) {
+        const previous = this.#failedSubscriptions.get(source.key);
+        this.#failedSubscriptions.set(source.key, source);
+        if (previous === undefined || !sameSubscription(previous, source)) this.#subscriptionError(source, error);
+        continue;
+      }
+      this.#failedSubscriptions.delete(source.key);
       const listener: EventListener = event => {
-        if (source.options.once) {
+        if (dom.options.once) {
           if (this.#consumedSubscriptions.has(source.key)) return;
           this.#consumedSubscriptions.set(source.key, source);
         }
-        if (source.options.preventDefault) event.preventDefault();
-        if (source.options.stopPropagation) event.stopPropagation();
+        if (dom.options.preventDefault) event.preventDefault();
+        if (dom.options.stopPropagation) event.stopPropagation();
         let snapshot: BrowserEventSnapshot;
         try {
           snapshot = snapshotBrowserEvent(event, element, this.canRetainFiles
@@ -432,29 +483,71 @@ export class LeanApplicationClient<View = unknown, Output = unknown> {
         }).catch(error => this.#report(error));
       };
       if (!this.#consumedSubscriptions.has(source.key)) {
-        target.addEventListener(source.eventType, listener, {
-          capture: source.options.capture,
-          passive: source.options.passive,
-          once: source.options.once,
-        });
+        try {
+          target.addEventListener(dom.eventType, listener, {
+            capture: dom.options.capture,
+            passive: dom.options.passive,
+            once: dom.options.once,
+          });
+        } catch (error) {
+          this.#failedSubscriptions.set(source.key, source);
+          this.#subscriptionError(source, error);
+          continue;
+        }
       }
-      this.#subscriptions.set(source.key, { source, target, listener });
+      this.#subscriptions.set(source.key, { source: { ...source, source: dom }, target, listener });
     }
   }
 
-  #removeSubscriptions(): readonly string[] {
-    const bindingIds: string[] = [];
+  #removeSubscriptions(next: readonly ApplicationSubscriptionWire[] = []): readonly string[] {
+    const bindingIds: string[] = [...this.#failedSubscriptions.values()].map(source => source.bindingId);
     for (const installed of this.#subscriptions.values()) {
       bindingIds.push(installed.source.bindingId);
-      installed.target.removeEventListener(installed.source.eventType, installed.listener, {
-        capture: installed.source.options.capture,
+      installed.target.removeEventListener(installed.source.source.eventType, installed.listener, {
+        capture: installed.source.source.options.capture,
       });
     }
     this.#subscriptions.clear();
+    for (const [key, installed] of this.#hostSubscriptions) {
+      bindingIds.push(installed.source.bindingId);
+      const replacement = next.find(source => sameSubscription(source, installed.source));
+      if (replacement !== undefined) installed.source = replacement;
+      else {
+        this.#hostSubscriptions.delete(key);
+        void installed.scope.dispose().catch(error => this.#report(error));
+      }
+    }
     return bindingIds;
   }
 
+  #subscriptionEvent(source: ApplicationSubscriptionWire, payload: unknown): void {
+    let command: string;
+    try { command = encodeEventCommand(this.#session, source.bindingId, source.generation, payload); }
+    catch (error) { this.#subscriptionError(source, error); return; }
+    void this.#enqueue(async () => {
+      const response = await this.#call(command);
+      if (response.kind !== "frame") throw new ApplicationProtocolError("malformed", "subscription event did not return a frame");
+      await this.#acceptFrame(response);
+    }).catch(error => this.#report(error));
+  }
+
+  #subscriptionError(source: ApplicationSubscriptionWire, error: unknown): void {
+    void this.#enqueue(async () => {
+      const response = await this.#call(encodeSubscriptionErrorCommand(
+        this.#session, source.bindingId, source.generation,
+        error !== null && typeof error === "object" && "code" in error && "message" in error
+          ? error as import("./host-protocol.mjs").HostFailureWire
+          : { code: "unavailable", message: error instanceof Error ? error.message : String(error) },
+      ));
+      if (response.kind !== "frame") throw new ApplicationProtocolError("malformed", "subscription failure did not return a frame");
+      await this.#acceptFrame(response);
+    }).catch(error => this.#report(error));
+  }
+
   #report(error: unknown): void {
+    if ((this.#disposing || this.#disposed) &&
+        ((error instanceof ApplicationQueueError && error.code === "disposed") ||
+         (error instanceof WorkerProtocolError && error.code === "closed"))) return;
     if (this.#options.onError !== undefined) this.#options.onError(error);
     else queueMicrotask(() => { throw error; });
   }

@@ -20,3 +20,4 @@ export * from "./worker-transport.mjs";
 export * from "./worker-client.mjs";
 export * from "./worker-host.mjs";
 export * from "./runtime-worker.mjs";
+export * from "./subscriptions.mjs";

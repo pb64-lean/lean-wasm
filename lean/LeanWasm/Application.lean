@@ -49,19 +49,78 @@ structure EventOptions where
   stopPropagation : Bool := false
   deriving BEq, Repr
 
-/--
-A DOM subscription whose decoder stays in Lean. `key` is application identity; `selector` and
-`eventType` describe the browser source. The host sends a bounded JSON event snapshot to `decode`.
-A `once` subscription stays consumed until it is omitted or its selector, event type, or options
-change. Updating its decoder does not restart it.
--/
+inductive ResizeBox where
+  | content | border | devicePixelContent
+  deriving BEq, Repr
+
+def ResizeBox.wireName : ResizeBox → String
+  | .content => "content-box"
+  | .border => "border-box"
+  | .devicePixelContent => "device-pixel-content-box"
+
+inductive SubscriptionSource where
+  | dom (selector eventType : String) (options : EventOptions := {})
+  | mediaQuery (query : String)
+  | resize (selector : String) (box : ResizeBox := .content)
+  | intersection (selector : String) (rootSelector : Option String := none)
+      (rootMargin : String := "0px") (thresholds : Array Float := #[0])
+  | webSocket (url : String) (protocols : Array String := #[])
+  | extension (name payload : String)
+  deriving BEq, Repr
+
+def SubscriptionSource.once : SubscriptionSource → Bool
+  | .dom _ _ options => options.once
+  | _ => false
+
+private def validSourceText (value : String) (maximum : Nat) : Bool :=
+  !value.isEmpty && value.length ≤ maximum
+
+def SubscriptionSource.validate : SubscriptionSource → Except String Unit
+  | .dom selector eventType options => do
+      unless validSourceText selector 4096 && validSourceText eventType 128 do
+        throw "Subscription selector or event type has an invalid length"
+      if options.passive && options.preventDefault then throw "Passive subscriptions cannot preventDefault"
+  | .mediaQuery query => unless validSourceText query 4096 do throw "Media query has an invalid length"
+  | .resize selector _ => unless validSourceText selector 4096 do throw "Resize selector has an invalid length"
+  | .intersection selector root margin thresholds => do
+      unless validSourceText selector 4096 && root.all (validSourceText · 4096) && margin.length ≤ 4096 do
+        throw "Intersection selector or margin has an invalid length"
+      unless thresholds.size ≤ 1024 && thresholds.all (fun value => value.isFinite && 0 ≤ value && value ≤ 1) do
+        throw "Intersection thresholds must be finite numbers between zero and one"
+  | .webSocket url protocols => do
+      unless validSourceText url 8192 && protocols.size ≤ 128 && protocols.all (validSourceText · 256) do
+        throw "WebSocket URL or protocols have an invalid length"
+      unless protocols.toList.eraseDups.length == protocols.size do throw "WebSocket protocols contain duplicates"
+  | .extension name payload => do
+      unless LeanWasm.Browser.validExtensionName name do throw "Invalid subscription extension name"
+      unless payload.length ≤ 1024 * 1024 do throw "Subscription extension payload exceeds its limit"
+
+def SubscriptionSource.encode : SubscriptionSource → String
+  | .dom selector eventType options =>
+      "{\"kind\":\"dom\",\"selector\":" ++ LeanWasm.Wire.jsonString selector ++
+      ",\"eventType\":" ++ LeanWasm.Wire.jsonString eventType ++
+      ",\"options\":{\"capture\":" ++ toString options.capture ++
+      ",\"passive\":" ++ toString options.passive ++ ",\"once\":" ++ toString options.once ++
+      ",\"preventDefault\":" ++ toString options.preventDefault ++
+      ",\"stopPropagation\":" ++ toString options.stopPropagation ++ "}}"
+  | .mediaQuery query => "{\"kind\":\"mediaQuery\",\"query\":" ++ LeanWasm.Wire.jsonString query ++ "}"
+  | .resize selector box => "{\"kind\":\"resize\",\"selector\":" ++ LeanWasm.Wire.jsonString selector ++
+      ",\"box\":" ++ LeanWasm.Wire.jsonString box.wireName ++ "}"
+  | .intersection selector root margin thresholds =>
+      "{\"kind\":\"intersection\",\"selector\":" ++ LeanWasm.Wire.jsonString selector ++
+      ",\"rootSelector\":" ++ root.elim "null" LeanWasm.Wire.jsonString ++
+      ",\"rootMargin\":" ++ LeanWasm.Wire.jsonString margin ++
+      ",\"thresholds\":[" ++ String.intercalate "," (thresholds.toList.map toString) ++ "]}"
+  | .webSocket url protocols => "{\"kind\":\"webSocket\",\"url\":" ++ LeanWasm.Wire.jsonString url ++
+      ",\"protocols\":[" ++ String.intercalate "," (protocols.toList.map LeanWasm.Wire.jsonString) ++ "]}"
+  | .extension name payload => "{\"kind\":\"extension\",\"name\":" ++ LeanWasm.Wire.jsonString name ++
+      ",\"payload\":" ++ LeanWasm.Wire.jsonString payload ++ "}"
+
 structure Subscription (Msg : Type) where
   key : String
-  selector : String
-  eventType : String
+  source : SubscriptionSource
   resourceScope : Option String := none
-  options : EventOptions := {}
-  decode : String → Except String Msg
+  decode : Except LeanWasm.Browser.HostError String → Except String Msg
 
 namespace Subscription
 
@@ -136,7 +195,7 @@ inductive Command where
       (payload : LeanWasm.Json.Value)
   | dispatch (session : String) (payload : LeanWasm.Json.Value)
   | event (session : String) (bindingId generation : UInt64)
-      (payload : LeanWasm.Json.Value)
+      (payload : Except LeanWasm.Browser.HostError LeanWasm.Json.Value)
   | release (session : String) (bindingIds : Array UInt64)
   | complete (session : String) (completion : LeanWasm.Browser.HostCompletion)
   | dispose (session : String)
@@ -229,6 +288,7 @@ def Command.decode (source : String) (maxBindingIds : Nat) : Except String Comma
     | "initialize" => pure #["version", "kind", "session", "scope", "payload"]
     | "dispatch" => pure #["version", "kind", "session", "payload"]
     | "event" => pure #["version", "kind", "session", "bindingId", "generation", "payload"]
+    | "subscriptionError" => pure #["version", "kind", "session", "bindingId", "generation", "error"]
     | "release" => pure #["version", "kind", "session", "bindingIds"]
     | "complete" => pure #["version", "kind", "session", "completion"]
     | "dispose" => pure #["version", "kind", "session"]
@@ -248,7 +308,16 @@ def Command.decode (source : String) (maxBindingIds : Nat) : Except String Comma
         "application command.bindingId")
       (← decimal (← field input "application command" "generation")
         "application command.generation")
-      (← field input "application command" "payload"))
+      (.ok (← field input "application command" "payload")))
+  | "subscriptionError" =>
+    let error := (← field input "application command" "error").encode
+    let .failure _ error ← LeanWasm.Browser.Wire.HostCompletion.decode
+      ("{\"version\":2,\"requestId\":\"0\",\"kind\":\"failure\",\"error\":" ++ error ++ "}")
+      | throw "subscription error must contain a host failure"
+    pure (.event session
+      (← decimal (← field input "application command" "bindingId") "application command.bindingId")
+      (← decimal (← field input "application command" "generation") "application command.generation")
+      (.error error))
   | "release" =>
     pure (.release session (← decimalArray (← field input "application command" "bindingIds")
       "application command.bindingIds" maxBindingIds))
@@ -281,22 +350,19 @@ private structure Binding (Msg : Type) where
   lifetimeId : UInt64
   key : String
   once : Bool
-  decode : String → Except String Msg
+  decode : Except LeanWasm.Browser.HostError String → Except String Msg
 
 private structure SubscriptionLifetime where
   key : String
-  selector : String
-  eventType : String
+  source : SubscriptionSource
   resourceScope : Option String
-  options : EventOptions
   id : UInt64
   consumed : Bool := false
 
 private def SubscriptionLifetime.matches (lifetime : SubscriptionLifetime)
     (source : Subscription Msg) : Bool :=
-  lifetime.key == source.key && lifetime.selector == source.selector &&
-    lifetime.eventType == source.eventType && lifetime.resourceScope == source.resourceScope &&
-    lifetime.options == source.options
+  lifetime.key == source.key && lifetime.source == source.source &&
+    lifetime.resourceScope == source.resourceScope
 
 private structure Live (Model Msg : Type) where
   session : String
@@ -341,16 +407,10 @@ private def encodeSubscription (binding : Binding Msg) (source : Subscription Ms
   "{\"bindingId\":\"" ++ toString binding.bindingId ++
     "\",\"generation\":\"" ++ toString binding.generation ++
     "\",\"key\":" ++ LeanWasm.Wire.jsonString source.key ++
-    ",\"selector\":" ++ LeanWasm.Wire.jsonString source.selector ++
-    ",\"eventType\":" ++ LeanWasm.Wire.jsonString source.eventType ++
+    ",\"source\":" ++ source.source.encode ++
     ",\"resourceScope\":" ++ (match source.resourceScope with
       | none => "null"
-      | some key => LeanWasm.Wire.jsonString key) ++
-    ",\"options\":{\"capture\":" ++ boolJson source.options.capture ++
-    ",\"passive\":" ++ boolJson source.options.passive ++
-    ",\"once\":" ++ boolJson source.options.once ++
-    ",\"preventDefault\":" ++ boolJson source.options.preventDefault ++
-    ",\"stopPropagation\":" ++ boolJson source.options.stopPropagation ++ "}}"
+      | some key => LeanWasm.Wire.jsonString key) ++ "}"
 
 private def validateJson (encoded label : String) : Except String Unit := do
   match LeanWasm.Json.Parser.parse encoded with
@@ -453,20 +513,14 @@ private def prepare (description : Description Model Init Msg View Output)
   for source in subscriptions do
     if source.key.isEmpty || source.key.length > 256 then
       throw "subscription key has an invalid length"
-    if source.selector.isEmpty || source.selector.length > 4096 then
-      throw s!"subscription {source.key} has an invalid selector length"
-    if source.eventType.isEmpty || source.eventType.length > 128 then
-      throw s!"subscription {source.key} has an invalid event type length"
+    source.source.validate
     if let some key := source.resourceScope then
       unless scopes.contains key do throw s!"subscription {source.key} has unknown resource scope {key}"
-    if source.options.passive && source.options.preventDefault then
-      throw s!"passive subscription {source.key} cannot preventDefault"
     if subscriptionKeys.contains source.key then
       throw s!"duplicate subscription key {source.key}"
     subscriptionKeys := subscriptionKeys.push source.key
     let lifetime := (previous.subscriptions.find? (·.matches source)).getD {
-      key := source.key, selector := source.selector, eventType := source.eventType,
-      resourceScope := source.resourceScope, options := source.options, id := nextBindingId
+      key := source.key, source := source.source, resourceScope := source.resourceScope, id := nextBindingId
     }
     lifetimes := lifetimes.push lifetime
     if lifetime.consumed then continue
@@ -474,7 +528,7 @@ private def prepare (description : Description Model Init Msg View Output)
     nextBindingId ← nextId nextBindingId "event binding ID"
     let binding : Binding Msg := {
       bindingId, generation, lifetimeId := lifetime.id, key := source.key,
-      once := source.options.once, decode := source.decode
+      once := source.source.once, decode := source.decode
     }
     bindings := bindings.push binding
     currentBindingIds := currentBindingIds.push bindingId
@@ -578,7 +632,7 @@ private def Runtime.process (runtime : Runtime Model Init Msg View Output)
               if lifetime.id == binding.lifetimeId then { lifetime with consumed := true }
               else lifetime }
         else live
-        match binding.decode payload.encode with
+        match binding.decode (payload.map LeanWasm.Json.Value.encode) with
         | .error message =>
           if binding.once then runtime.state.set (.live live)
           pure (.error message)

@@ -1,6 +1,7 @@
+import type { SubscriptionSource } from "./subscriptions.mjs";
 import type { OpaqueHandle } from "./handles.mjs";
-import { decodeHostRequest, parseUInt64 } from "./host-protocol.mjs";
-import type { HostCompletionWire, HostRequestWire } from "./host-protocol.mjs";
+import { decodeHostCompletion, decodeHostRequest, parseUInt64 } from "./host-protocol.mjs";
+import type { HostCompletionWire, HostFailureWire, HostRequestWire } from "./host-protocol.mjs";
 import { parseStrictJson } from "./strict-json.mjs";
 
 export const APPLICATION_PROTOCOL_VERSION = 2 as const;
@@ -28,10 +29,8 @@ export interface ApplicationSubscriptionWire {
   readonly bindingId: string;
   readonly generation: string;
   readonly key: string;
-  readonly selector: string;
-  readonly eventType: string;
+  readonly source: SubscriptionSource;
   readonly resourceScope: string | null;
-  readonly options: ApplicationEventOptionsWire;
 }
 
 export interface ApplicationResourceScopeWire {
@@ -177,16 +176,53 @@ function eventOptions(value: unknown, label: string): ApplicationEventOptionsWir
   return result;
 }
 
+function subscriptionSource(value: unknown, label: string): SubscriptionSource {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) throw new ApplicationProtocolError("malformed", `${label} must be an object`);
+  const kind = (value as {kind?: unknown}).kind;
+  switch (kind) {
+    case "dom": {
+      const source = record(value, label, ["kind", "selector", "eventType", "options"]);
+      return Object.freeze({kind, selector: text(source.selector, label, 4096, false), eventType: text(source.eventType, label, 128, false), options: eventOptions(source.options, label)});
+    }
+    case "mediaQuery": {
+      const source = record(value, label, ["kind", "query"]);
+      return Object.freeze({kind, query: text(source.query, label, 4096, false)});
+    }
+    case "resize": {
+      const source = record(value, label, ["kind", "selector", "box"]);
+      if (source.box !== "content-box" && source.box !== "border-box" && source.box !== "device-pixel-content-box") throw new ApplicationProtocolError("malformed", `${label}.box is unsupported`);
+      return Object.freeze({kind, selector: text(source.selector, label, 4096, false), box: source.box});
+    }
+    case "intersection": {
+      const source = record(value, label, ["kind", "selector", "rootSelector", "rootMargin", "thresholds"]);
+      if (!Array.isArray(source.thresholds) || source.thresholds.length > 1024 || source.thresholds.some(value => typeof value !== "number" || !Number.isFinite(value) || value < 0 || value > 1)) throw new ApplicationProtocolError("malformed", `${label}.thresholds must be numbers between zero and one`);
+      return Object.freeze({kind, selector: text(source.selector, label, 4096, false), rootSelector: source.rootSelector === null ? null : text(source.rootSelector, label, 4096, false), rootMargin: text(source.rootMargin, label, 4096), thresholds: Object.freeze([...source.thresholds])});
+    }
+    case "webSocket": {
+      const source = record(value, label, ["kind", "url", "protocols"]);
+      if (!Array.isArray(source.protocols) || source.protocols.length > 128) throw new ApplicationProtocolError("malformed", `${label}.protocols is invalid`);
+      const protocols = source.protocols.map(value => text(value, label, 256, false));
+      if (new Set(protocols).size !== protocols.length) throw new ApplicationProtocolError("malformed", `${label}.protocols contains duplicates`);
+      return Object.freeze({kind, url: text(source.url, label, 8192, false), protocols: Object.freeze(protocols)});
+    }
+    case "extension": {
+      const source = record(value, label, ["kind", "name", "payload"]);
+      const name = text(source.name, label, 128, false);
+      if (!/^[A-Za-z][A-Za-z0-9_.-]*$/.test(name)) throw new ApplicationProtocolError("malformed", `${label}.name is invalid`);
+      return Object.freeze({kind, name, payload: text(source.payload, label, 1024 * 1024)});
+    }
+    default: throw new ApplicationProtocolError("malformed", `${label}.kind is unsupported`);
+  }
+}
+
 function subscription(value: unknown, label: string): ApplicationSubscriptionWire {
-  const input = record(value, label, ["bindingId", "generation", "key", "selector", "eventType", "resourceScope", "options"]);
+  const input = record(value, label, ["bindingId", "generation", "key", "source", "resourceScope"]);
   return Object.freeze({
     bindingId: uint64(input.bindingId, `${label}.bindingId`),
     generation: uint64(input.generation, `${label}.generation`),
     key: text(input.key, `${label}.key`, 256, false),
-    selector: text(input.selector, `${label}.selector`, 4096, false),
-    eventType: text(input.eventType, `${label}.eventType`, 128, false),
+    source: subscriptionSource(input.source, `${label}.source`),
     resourceScope: input.resourceScope === null ? null : text(input.resourceScope, `${label}.resourceScope`, 256, false),
-    options: eventOptions(input.options, `${label}.options`),
   });
 }
 
@@ -374,4 +410,12 @@ export function encodeReleaseCommand(session: string, bindingIds: readonly strin
     return bindingId;
   });
   return encode("release", session, { bindingIds: encoded });
+}
+
+export function encodeSubscriptionErrorCommand(session: string, bindingId: string, generation: string, error: HostFailureWire): string {
+  parseUInt64(bindingId, "bindingId");
+  parseUInt64(generation, "generation");
+  const checked = decodeHostCompletion({ version: 2, requestId: "0", kind: "failure", error });
+  if (checked.kind !== "failure") throw new TypeError("subscription error must be a host failure");
+  return encode("subscriptionError", session, { bindingId, generation, error: checked.error });
 }
