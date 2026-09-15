@@ -1,3 +1,4 @@
+import type {ComputationExecutor} from "./computation.mjs";
 import { startBrowserSubscription, sendWebSocket, closeWebSocket } from "./subscriptions.mjs";
 import type { HostSubscriptionExtension, SubscriptionEnvironment, SubscriptionSource } from "./subscriptions.mjs";
 import { BrowserFiles } from "./file-capability.mjs";
@@ -49,6 +50,7 @@ export interface BrowserEffectProviderOptions extends HostProtocolLimits {
   /** A caller-owned table shared with worker handles or a custom DOM capability. */
   readonly handles?: OpaqueHandleTable;
   readonly extensions?: ReadonlyMap<string, HostExtension>;
+  readonly computations?: ReadonlyMap<string, ComputationExecutor>;
   readonly subscriptions?: ReadonlyMap<string, HostSubscriptionExtension>;
   readonly setTimeout?: (callback: () => void, milliseconds: number) => ReturnType<typeof globalThis.setTimeout>;
   readonly clearTimeout?: (timer: ReturnType<typeof globalThis.setTimeout>) => void;
@@ -66,12 +68,14 @@ export interface BrowserHostModule {
   readonly browserOptions?: BrowserCapabilityOptions;
   readonly capabilities?: BrowserCapabilities;
   readonly extensions?: ReadonlyMap<string, HostExtension>;
+  readonly computations?: ReadonlyMap<string, ComputationExecutor>;
   readonly subscriptions?: ReadonlyMap<string, HostSubscriptionExtension>;
 }
 
 export function combineBrowserHostModules(modules: readonly BrowserHostModule[]): {
   capabilities: BrowserCapabilities;
   extensions: ReadonlyMap<string, HostExtension>;
+  computations: ReadonlyMap<string, ComputationExecutor>;
   subscriptions: ReadonlyMap<string, HostSubscriptionExtension>;
 } {
   const supplied = new Set<string>();
@@ -86,12 +90,18 @@ export function combineBrowserHostModules(modules: readonly BrowserHostModule[])
   }
   const capabilities = { ...createBrowserCapabilities(browserOptions) };
   const extensions = new Map<string, HostExtension>();
+  const computations = new Map<string, ComputationExecutor>();
   const subscriptions = new Map<string, HostSubscriptionExtension>();
   for (const module of modules) {
     for (const [name, capability] of Object.entries(module.capabilities ?? {})) {
       if (supplied.has(name)) throw new TypeError(`duplicate browser capability ${name}`);
       supplied.add(name);
       Object.assign(capabilities, { [name]: capability });
+    }
+    for (const [name, computation] of module.computations ?? []) {
+      if (computations.has(name)) throw new TypeError(`duplicate computation ${name}`);
+      if (!isHostExtensionName(name) || typeof computation.run !== "function") throw new TypeError(`invalid computation ${name}`);
+      computations.set(name, computation);
     }
     for (const [name, subscription] of module.subscriptions ?? []) {
       if (subscriptions.has(name)) throw new TypeError(`duplicate subscription extension ${name}`);
@@ -104,7 +114,7 @@ export function combineBrowserHostModules(modules: readonly BrowserHostModule[])
       extensions.set(name, extension);
     }
   }
-  return { capabilities, extensions, subscriptions };
+  return { capabilities, extensions, computations, subscriptions };
 }
 
 interface PendingEffect {
@@ -153,6 +163,7 @@ export class BrowserEffectProvider implements ScopedResource {
   readonly #handles: OpaqueHandleTable;
   readonly #files: BrowserFiles;
   readonly #extensions: ReadonlyMap<string, HostExtension>;
+  readonly #computations: ReadonlyMap<string, ComputationExecutor>;
   readonly #subscriptions: ReadonlyMap<string, HostSubscriptionExtension>;
   readonly #setTimeout: (callback: () => void, milliseconds: number) => ReturnType<typeof globalThis.setTimeout>;
   readonly #clearTimeout: (timer: ReturnType<typeof globalThis.setTimeout>) => void;
@@ -171,6 +182,10 @@ export class BrowserEffectProvider implements ScopedResource {
     }
     this.#capabilities = capabilities;
     this.#extensions = new Map(options.extensions);
+    this.#computations = new Map(options.computations);
+    for (const [name, computation] of this.#computations) {
+      if (!isHostExtensionName(name) || typeof computation.run !== "function") throw new TypeError(`invalid computation ${name}`);
+    }
     this.#subscriptions = new Map(options.subscriptions);
     for (const [name, handler] of this.#subscriptions) {
       if (!isHostExtensionName(name) || typeof handler !== "function") throw new TypeError(`invalid subscription extension ${name}`);
@@ -328,6 +343,13 @@ export class BrowserEffectProvider implements ScopedResource {
     context: CapabilityContext & { readonly scope: ResourceScope },
   ): Promise<HostValueWire> {
     switch (operation.kind) {
+      case "compute": {
+        this.#requireAllowed(`computation:${operation.name}`);
+        const computation = this.#computations.get(operation.name);
+        if (!computation) throw new CapabilityError(`computation:${operation.name}`, "unavailable", `computation ${operation.name} is not installed`);
+        const result = await computation.run(Uint8Array.from(operation.payload), context);
+        return {kind: "bytes", value: this.#encodeBytes(result, "computation result")};
+      }
       case "extension": {
         this.#requireAllowed(`extension:${operation.name}`);
         const handler = this.#extensions.get(operation.name);

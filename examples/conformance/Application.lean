@@ -1,4 +1,5 @@
 import LeanWasm.Application
+import LeanWasm.Computation
 
 namespace LeanWasm.Conformance.Application
 
@@ -96,6 +97,45 @@ initialize codecDispatcherReady : Unit ← do
 @[export lean_wasm_codec_application_dispatch]
 def dispatchCodecApplication (source : ByteArray) : IO ByteArray := do
   let some current ← codecDispatcher.get | throw (IO.userError "The codec application runtime is unavailable")
+  current.dispatchBytes source
+
+private def computation : LeanWasm.Computation Bool Nat := {
+  name := "example.compute", inputCodec := .json Bool, outputCodec := .json Nat
+}
+
+@[export lean_wasm_isolated_computation]
+def compute (source : ByteArray) : IO ByteArray :=
+  computation.dispatch (fun hang => pure (if hang then (spin 0).toNat else 42)) source
+
+private def computeEffect (hang : Bool) : Except String (LeanWasm.Application.Effect String) := do
+  return {
+    key := "cpu", call := ← computation.request hang
+    resume := fun completion => do
+      let result ← computation.result completion
+      if result == 42 then pure "done" else throw "Unexpected computation result"
+  }
+
+private def computationDescription : LeanWasm.Application.Description Nat Unit String Nat Unit where
+  initCodec := .unit
+  messageCodec := .json String
+  viewCodec := .json Nat
+  outputCodec := .unit
+  init _ := .ok (.pure 5)
+  update model message := match message with
+    | "start" => return {model, effects := #[← computeEffect true]}
+    | "quick" => return {model, effects := #[← computeEffect false]}
+    | "cancel" => return {model, cancelEffects := #["cpu"]}
+    | "increment" | "done" => return .pure (model + 1)
+    | _ => throw "Unknown computation application message"
+  view := .ok
+
+initialize computationDispatcher : IO.Ref (Option LeanWasm.Application.Dispatcher) ← IO.mkRef none
+initialize computationDispatcherReady : Unit ← do
+  computationDispatcher.set (some (← LeanWasm.Application.Runtime.createDispatcher computationDescription))
+
+@[export lean_wasm_computation_application]
+def dispatchComputationApplication (source : ByteArray) : IO ByteArray := do
+  let some current ← computationDispatcher.get | throw (IO.userError "The computation application runtime is unavailable")
   current.dispatchBytes source
 
 end LeanWasm.Conformance.Application

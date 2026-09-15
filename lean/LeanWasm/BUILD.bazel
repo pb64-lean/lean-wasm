@@ -40,3 +40,10 @@ lean_library(
     srcs = ["Development.lean"],
     strip_module_prefix = "lean",
 )
+
+lean_library(
+    name = "Computation",
+    srcs = ["Computation.lean"],
+    strip_module_prefix = "lean",
+    deps = [":Application"],
+)

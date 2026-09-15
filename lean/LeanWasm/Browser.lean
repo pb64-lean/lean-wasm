@@ -18,6 +18,7 @@ inductive Capability where
   | files
   | dom
   | extension (name : String)
+  | computation (name : String)
   deriving BEq, DecidableEq, Repr
 
 def Capability.wireName : Capability → String
@@ -33,6 +34,7 @@ def Capability.wireName : Capability → String
   | .files => "files"
   | .dom => "dom"
   | .extension name => "extension:" ++ name
+  | .computation name => "computation:" ++ name
 
 structure CapabilitySet where
   values : Array Capability := #[]
@@ -220,6 +222,7 @@ inductive HostCall where
   | storageSet (area : StorageArea) (key value : String)
   | storageRemove (area : StorageArea) (key : String)
   | randomBytes (count : Nat)
+  | compute (name : String) (payload : ByteArray)
   | workerCall (worker : Handle) (payload : ByteArray)
   | readFile (path : String)
   | writeFile (path : String) (contents : ByteArray)
@@ -242,6 +245,7 @@ def HostCall.capability : HostCall → Capability
   | .webSocketSend .. | .webSocketClose .. => .webSocket
   | .storageGet _ _ | .storageSet _ _ _ | .storageRemove _ _ => .storage
   | .randomBytes _ => .random
+  | .compute name _ => .computation name
   | .workerCall _ _ => .worker
   | .readFile _ | .writeFile _ _ | .removeFile _ => .virtualFileSystem
   | .fileRead .. | .fileRelease _ => .files
@@ -567,6 +571,9 @@ private def operationJson (binary : BinaryEncoder) (call : HostCall) : StateM (A
       "\",\"key\":" ++ LeanWasm.Wire.jsonString key ++ "}"
   | .randomBytes count =>
     return "{\"kind\":\"randomBytes\",\"count\":\"" ++ toString count ++ "\"}"
+  | .compute name payload => do
+    return "{\"kind\":\"compute\",\"name\":" ++ LeanWasm.Wire.jsonString name ++
+      ",\"payload\":" ++ (← binary payload) ++ "}"
   | .workerCall worker payload =>
     return "{\"kind\":\"workerCall\",\"worker\":" ++ handleJson worker ++
       ",\"payload\":" ++ (← binary payload) ++ "}"
@@ -597,8 +604,8 @@ private def operationJson (binary : BinaryEncoder) (call : HostCall) : StateM (A
 
 private def validateHostRequest (request : HostRequest) : Except String Unit := do
   match request.call with
-  | .extension name _ =>
-    unless validExtensionName name do throw "Invalid host extension name"
+  | .extension name _ | .compute name _ =>
+    unless validExtensionName name do throw "Invalid host operation name"
   | .fetch fetchRequest =>
     validateFetchRequest fetchRequest false
   | .fetchOpen fetchRequest =>

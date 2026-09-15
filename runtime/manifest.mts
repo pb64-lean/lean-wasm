@@ -18,7 +18,8 @@ export type BrowserCapabilityName =
   | "virtual-filesystem"
   | "files"
   | "dom"
-  | `extension:${string}`;
+  | `extension:${string}`
+  | `computation:${string}`;
 
 export interface LeanWasmManifest {
   readonly schemaVersion: typeof MANIFEST_SCHEMA_VERSION;
@@ -82,7 +83,8 @@ export function isHostExtensionName(value: string): boolean {
 
 export function isBrowserCapabilityName(value: string): value is BrowserCapabilityName {
   return capabilities.has(value as BrowserCapabilityName) ||
-    (value.startsWith("extension:") && isHostExtensionName(value.slice(10)));
+    (value.startsWith("extension:") && isHostExtensionName(value.slice(10))) ||
+    (value.startsWith("computation:") && isHostExtensionName(value.slice(12)));
 }
 
 function object(value: unknown, label: string): Record<string, unknown> {

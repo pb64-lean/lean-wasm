@@ -373,9 +373,9 @@ def _bundle_id(ctx):
 def _capabilities(ctx):
     values = {}
     for capability in ctx.attr.capabilities:
-        name = capability.removeprefix("extension:")
+        name = capability.split(":", 1)[-1]
         alpha = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
-        extension = capability.startswith("extension:") and name and len(name) <= 128 and name[0] in alpha and all([
+        extension = (capability.startswith("extension:") or capability.startswith("computation:")) and name and len(name) <= 128 and name[0] in alpha and all([
             char in alpha + "0123456789_.-" for char in name.elems()
         ])
         if capability not in _CAPABILITIES and not extension:

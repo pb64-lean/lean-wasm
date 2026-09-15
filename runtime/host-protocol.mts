@@ -64,6 +64,7 @@ export type HostDomCallWire =
   | { readonly kind: "domCall"; readonly target: OpaqueHandle; readonly operation: "remove" | "release"; readonly payload: null };
 
 export type HostOperationWire =
+  | { readonly kind: "compute"; readonly name: string; readonly payload: Uint8Array }
   | { readonly kind: "consoleWrite"; readonly level: ConsoleLevelWire; readonly message: string }
   | { readonly kind: "monotonicNanos" }
   | { readonly kind: "sleep"; readonly milliseconds: string }
@@ -419,6 +420,12 @@ function decodeOperation(value: unknown, options: RequiredLimits): HostOperation
   if (value === null || typeof value !== "object" || Array.isArray(value)) throw new HostProtocolError("host request operation must be an object");
   const kind = (value as Record<string, unknown>).kind;
   switch (kind) {
+    case "compute": {
+      const input = record(value, "host computation", ["kind", "name", "payload"]);
+      const name = text(input.name, "host computation name", 128, false);
+      if (!isHostExtensionName(name)) throw new HostProtocolError("invalid host computation name");
+      return Object.freeze({kind, name, payload: binaryValue(input.payload, "computation input", options)});
+    }
     case "extension": {
       const input = record(value, "host request operation", ["kind", "name", "payload"]);
       const name = text(input.name, "host extension name", 128, false);

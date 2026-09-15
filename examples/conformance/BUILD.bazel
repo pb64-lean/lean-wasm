@@ -166,7 +166,7 @@ lean_library(
     name = "application",
     srcs = ["Application.lean"],
     strip_module_prefix = "examples/conformance",
-    deps = ["//lean/LeanWasm:Application"],
+    deps = ["//lean/LeanWasm:Application", "//lean/LeanWasm:Computation"],
 )
 
 lean_wasm_binary(
@@ -218,10 +218,31 @@ lean_wasm_binary(
     uses_lean_api = False,
 )
 
+lean_wasm_binary(
+    name = "isolated_computation_wasm",
+    lean = ":application",
+    entry_module = "Application",
+    dispatch_function = "lean_wasm_isolated_computation",
+    dispatch_mode = "io",
+    dispatch_type = "bytes",
+    uses_lean_api = False,
+)
+
+lean_wasm_binary(
+    name = "computation_application_wasm",
+    lean = ":application",
+    entry_module = "Application",
+    dispatch_function = "lean_wasm_computation_application",
+    dispatch_mode = "io",
+    dispatch_type = "bytes",
+    capabilities = ["computation:example.compute"],
+    uses_lean_api = False,
+)
+
 ts_project(
     name = "application_browser_test_ts",
     testonly = True,
-    srcs = ["application.browser.test.mts", "application-worker.mts", "binary.browser.test.mts"],
+    srcs = ["application.browser.test.mts", "application-worker.mts", "binary.browser.test.mts", "computation.browser.test.mts"],
     declaration = True,
     extends = "//:tsconfig",
     transpiler = "tsc",
@@ -260,6 +281,21 @@ browser_test(
         ":byte_echo_wasm",
         ":binary_application_wasm",
         ":codec_application_wasm",
+        "//runtime",
+        "//testing:browser",
+        "//testing:static_server",
+    ],
+)
+
+browser_test(
+    name = "computation_browser_test",
+    size = "large",
+    src = "computation.browser.test.mjs",
+    data = [
+        ":application_browser_test_ts",
+        ":computation_application_wasm",
+        ":isolated_computation_wasm",
+        "async-timer.html",
         "//runtime",
         "//testing:browser",
         "//testing:static_server",

@@ -289,6 +289,9 @@ export class LeanApplicationWorkerConnection {
     return this.#client.call("invoke", source);
   }
 
+  /** Immediately terminate this entire isolated runtime and reject its outstanding calls. */
+  terminate(): void { this.#client.dispose(); }
+
   createClient<View = unknown, Output = unknown>(
     provider: BrowserEffectProvider,
     options: LeanApplicationClientOptions<View, Output> = {},

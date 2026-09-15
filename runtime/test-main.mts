@@ -17,3 +17,4 @@ import "./file-capability.test.mjs";
 import "./subscriptions.test.mjs";
 
 import "./packet.test.mjs";
+import "./computation.test.mjs";

@@ -9,6 +9,7 @@ endpoint.addEventListener("message", event => {
   if (message.protocol !== WORKER_PROTOCOL || message.kind !== "request" ||
       message.method !== "invoke" || !(message.body instanceof Uint8Array)) return;
   const command = JSON.parse(message.body[0] === 76 ? decodePacket(message.body).metadata : new TextDecoder().decode(message.body));
+  if (command === true) endpoint.postMessage({kind: "entering-computation"});
   if (command.kind === "dispatch" && command.payload === "hang") endpoint.postMessage({kind: "entering-hang"});
 });
 await installLeanApplicationWorker(endpoint);

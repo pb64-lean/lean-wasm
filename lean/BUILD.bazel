@@ -9,6 +9,7 @@ lean_library(
     deps = [
         "//lean/LeanWasm:Application",
         "//lean/LeanWasm:Conformance",
+        "//lean/LeanWasm:Computation",
         "//lean/LeanWasm:Core",
     ],
 )

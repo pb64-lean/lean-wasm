@@ -23,3 +23,4 @@ export * from "./runtime-worker.mjs";
 export * from "./subscriptions.mjs";
 
 export * from "./packet.mjs";
+export * from "./computation.mjs";
