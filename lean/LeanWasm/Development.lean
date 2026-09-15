@@ -14,6 +14,7 @@ structure Request where
   operation : String
   source : String := ""
   fileName : String := "<browser>"
+  session : String := "default"
   libraryRoot : String := "/lean"
   maxHeartbeats : Nat := 200000
   maxRecDepth : Nat := 1000

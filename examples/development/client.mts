@@ -9,6 +9,9 @@ function element<T extends HTMLElement>(id: string): T {
 const source = element<HTMLTextAreaElement>("source");
 const compile = element<HTMLButtonElement>("compile");
 const reset = element<HTMLButtonElement>("reset");
+const clear = element<HTMLButtonElement>("clear");
+const mode = element<HTMLSelectElement>("mode");
+const session = element<HTMLInputElement>("session");
 const stop = element<HTMLButtonElement>("stop");
 const status = element("status");
 const output = element("diagnostics");
@@ -19,6 +22,7 @@ async function start(): Promise<void> {
   const version = ++generation;
   status.textContent = "Loading compiler and module data…";
   compile.disabled = true;
+  clear.disabled = true;
   reset.disabled = true;
   stop.disabled = true;
   try {
@@ -34,6 +38,7 @@ async function start(): Promise<void> {
     client = loaded;
     status.textContent = "Ready";
     compile.disabled = false;
+    clear.disabled = false;
     reset.disabled = false;
     stop.disabled = false;
   } catch (error) {
@@ -49,10 +54,14 @@ compile.addEventListener("click", () => {
   const version = generation;
   const active = client;
   compile.disabled = true;
+  clear.disabled = true;
   reset.disabled = true;
   status.textContent = "Checking…";
   output.textContent = "";
-  void active.compile({ source: source.value, fileName: "Main.lean", deadlineMs: 120000 }).then(result => {
+  const request = { source: source.value, fileName: "Main.lean", deadlineMs: 120000 };
+  const response = mode.value === "session"
+    ? active.execute({ ...request, session: session.value }) : active.compile(request);
+  void response.then(result => {
     if (version !== generation) return;
     status.textContent = result.accepted ? "Accepted" : "Rejected";
     output.textContent = result.diagnostics.map(d => `${d.severity} ${d.line}:${d.column + 1}\n${d.message}`).join("\n\n") || result.error;
@@ -65,9 +74,33 @@ compile.addEventListener("click", () => {
   }).finally(() => {
     if (version !== generation) return;
     compile.disabled = active.closed;
+    clear.disabled = active.closed;
     reset.disabled = false;
     stop.disabled = active.closed;
     if (active.closed) client = undefined;
+  });
+});
+
+clear.addEventListener("click", () => {
+  if (!client) return;
+  const version = generation;
+  const active = client;
+  compile.disabled = true;
+  clear.disabled = true;
+  reset.disabled = true;
+  void active.reset().then(() => {
+    if (version !== generation) return;
+    status.textContent = "Ready";
+    output.textContent = "";
+  }).catch(error => {
+    if (version !== generation) return;
+    status.textContent = "Compiler stopped";
+    output.textContent = error instanceof Error ? error.message : String(error);
+  }).finally(() => {
+    if (version !== generation) return;
+    compile.disabled = active.closed;
+    clear.disabled = active.closed;
+    reset.disabled = false;
   });
 });
 
@@ -77,6 +110,7 @@ stop.addEventListener("click", () => {
   client = undefined;
   status.textContent = "Stopped";
   compile.disabled = true;
+  clear.disabled = true;
   reset.disabled = false;
   stop.disabled = true;
 });

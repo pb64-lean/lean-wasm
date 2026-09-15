@@ -18,10 +18,10 @@ async function waitForStatus(page: Page, expected: string, timeout = 30000): Pro
   }
 }
 
-test("resident browser Lean checks new theorems, evaluates code, and stops independently of the UI", { timeout: 600000 }, async () => {
+for (const engine of ["chromium", "firefox", "webkit"] as const) test(`${engine}: resident Lean documents and sessions`, { timeout: 600000 }, async () => {
   const server = await serveStatic(new URL("./site/", import.meta.url), { crossOriginIsolated: true });
   const tools = await browserTools();
-  const browser = await tools.chromium.launch();
+  const browser = await tools[engine].launch();
   try {
     const page = await browser.newPage();
     const errors: string[] = [];
@@ -46,6 +46,33 @@ test("resident browser Lean checks new theorems, evaluates code, and stops indep
     const diagnostics = await page.locator("#diagnostics").innerText();
     assert.match(diagnostics, /18014398509481986/);
     assert.match(diagnostics, /Lean λ 🦀/);
+
+    await page.locator("#mode").selectOption("session");
+    await page.locator("#source").fill("def saved := 9007199254740993");
+    await page.locator("#compile").click();
+    await waitForStatus(page, "Accepted");
+    await page.locator("#source").fill("#eval saved + 1");
+    await page.locator("#compile").click();
+    await waitForStatus(page, "Accepted");
+    assert.match(await page.locator("#diagnostics").innerText(), /9007199254740994/);
+    await page.locator("#session").fill("other");
+    await page.locator("#compile").click();
+    await waitForStatus(page, "Rejected");
+    await page.locator("#session").fill("default");
+    await page.locator("#source").fill("def tentative := 7\ntheorem wrong : (1 : Nat) = 2 := rfl");
+    await page.locator("#compile").click();
+    await waitForStatus(page, "Rejected");
+    await page.locator("#source").fill("#check tentative");
+    await page.locator("#compile").click();
+    await waitForStatus(page, "Rejected");
+    await page.locator("#source").fill("#eval saved");
+    await page.locator("#compile").click();
+    await waitForStatus(page, "Accepted");
+    await page.locator("#clear").click();
+    await waitForStatus(page, "Ready");
+    await page.locator("#compile").click();
+    await waitForStatus(page, "Rejected");
+    await page.locator("#mode").selectOption("document");
 
     await page.locator("#source").fill("set_option maxHeartbeats 0\npartial def busy (n : Nat) : Nat := busy (n + 1)\n#eval busy 0");
     await page.locator("#compile").click();

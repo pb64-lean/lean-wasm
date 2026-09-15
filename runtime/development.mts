@@ -456,6 +456,10 @@ export interface DevelopmentCompileRequest {
   readonly deadlineMs?: number;
 }
 
+export interface DevelopmentExecuteRequest extends DevelopmentCompileRequest {
+  readonly session?: string;
+}
+
 export interface DevelopmentCompilerClientOptions {
   readonly compilerManifestUrl: string | URL;
   readonly moduleManifestUrls: readonly (string | URL)[];
@@ -546,6 +550,7 @@ function serviceRequest(operation: string, fields: Record<string, unknown> = {})
     operation,
     source: "",
     fileName: "<browser>",
+    session: "default",
     libraryRoot: "/lean",
     maxHeartbeats: 200000,
     maxRecDepth: 1000,
@@ -654,14 +659,43 @@ export class DevelopmentCompilerClient {
     return this.#initialization;
   }
 
+  /** Replace a whole document, reusing unchanged commands from its preceding version. */
   async compile(request: DevelopmentCompileRequest): Promise<DevelopmentResponse> {
+    return this.#compile("compile", request);
+  }
+
+  /** Retain an error-free cell's environment in its session. Executed IO is not rolled back. */
+  async execute(request: DevelopmentExecuteRequest): Promise<DevelopmentResponse> {
+    const session = request.session ?? "default";
+    this.#validateName(session, "session");
+    return this.#compile("execute", request, session);
+  }
+
+  async closeDocument(fileName: string): Promise<DevelopmentResponse> {
+    this.#validateName(fileName, "fileName");
+    await this.initialize();
+    return this.#schedule(() => this.#request(serviceRequest("closeDocument", { fileName }), this.#defaultDeadline));
+  }
+
+  async closeSession(session = "default"): Promise<DevelopmentResponse> {
+    this.#validateName(session, "session");
+    await this.initialize();
+    return this.#schedule(() => this.#request(serviceRequest("closeSession", { session }), this.#defaultDeadline));
+  }
+
+  #validateName(value: string, label: string): void {
+    if (typeof value !== "string" || value.length === 0 || encoder.encode(value).byteLength > 4096) {
+      throw new DevelopmentRuntimeError("protocol", `${label} must contain between 1 and 4096 UTF-8 bytes`);
+    }
+  }
+
+  async #compile(operation: "compile" | "execute", request: DevelopmentCompileRequest, session = "default"):
+      Promise<DevelopmentResponse> {
     if (typeof request.source !== "string" || encoder.encode(request.source).byteLength > 1024 * 1024) {
       throw new DevelopmentRuntimeError("protocol", "compiler source must be a string of at most 1 MiB UTF-8");
     }
     const fileName = request.fileName ?? "<browser>";
-    if (typeof fileName !== "string" || fileName.length === 0 || fileName.length > 4096) {
-      throw new DevelopmentRuntimeError("protocol", "compiler fileName has an invalid length");
-    }
+    this.#validateName(fileName, "fileName");
     const maxHeartbeats = request.maxHeartbeats ?? 200000;
     const maxRecDepth = request.maxRecDepth ?? 1000;
     if (!Number.isSafeInteger(maxHeartbeats) || maxHeartbeats < 1 || maxHeartbeats > 2000000) {
@@ -671,8 +705,8 @@ export class DevelopmentCompilerClient {
       throw new DevelopmentRuntimeError("protocol", "maxRecDepth must be between 1 and 2000");
     }
     await this.initialize();
-    return this.#schedule(() => this.#request(serviceRequest("compile", {
-      source: request.source, fileName, maxHeartbeats, maxRecDepth,
+    return this.#schedule(() => this.#request(serviceRequest(operation, {
+      source: request.source, fileName, session, maxHeartbeats, maxRecDepth,
     }), deadline(request.deadlineMs, this.#defaultDeadline, "deadlineMs")));
   }
 
@@ -681,6 +715,7 @@ export class DevelopmentCompilerClient {
     return this.#schedule(() => this.#request(serviceRequest("status"), this.#defaultDeadline));
   }
 
+  /** Drop documents and sessions. Imported modules stay cached until the worker is disposed. */
   async reset(): Promise<DevelopmentResponse> {
     await this.initialize();
     return this.#schedule(() => this.#request(serviceRequest("reset"), this.#defaultDeadline));

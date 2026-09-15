@@ -12,12 +12,19 @@
     <p>Check new Lean source and evaluate definitions in a resident browser worker.</p>
     <p>The first check loads the imported libraries and can take about a minute. You can stop the compiler while it runs.</p>
     <p><a href="?">Init library</a> · <a href="?libraries=full">Include Std and Lean libraries</a></p>
-    <label for="source">Main.lean</label><br>
+    <p>
+      <label for="mode">Input</label>
+      <select id="mode"><option value="document">Whole document</option><option value="session">Session cell</option></select>
+      <label for="session">Session</label>
+      <input id="session" value="default">
+    </p>
+    <label for="source">Lean source</label><br>
     <textarea id="source" rows="12" cols="80" spellcheck="false">theorem demo (n : Nat) : n + 0 = n := by simp
 
 #eval (List.range 5).length</textarea>
     <p>
       <button id="compile" type="button" disabled>Check source</button>
+      <button id="clear" type="button" disabled>Clear saved state</button>
       <button id="stop" type="button" disabled>Stop compiler</button>
       <button id="reset" type="button" disabled>Restart compiler</button>
     </p>

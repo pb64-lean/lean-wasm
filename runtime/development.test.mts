@@ -240,7 +240,7 @@ test("development compiler client initializes once and serializes typed commands
   assert.equal(right.diagnostics[0]?.message, "#check String");
   assert.deepEqual(worker.operations, ["initialize", "compile", "compile"]);
   assert.deepEqual(Object.keys(worker.requests[0]!).sort(), [
-    "fileName", "libraryRoot", "maxHeartbeats", "maxRecDepth", "operation", "source",
+    "fileName", "libraryRoot", "maxHeartbeats", "maxRecDepth", "operation", "session", "source",
   ]);
   await client.status();
   await client.reset();
@@ -249,6 +249,23 @@ test("development compiler client initializes once and serializes typed commands
   await client.dispose();
   assert.equal(client.closed, true);
   assert.equal(worker.terminated, true);
+});
+
+test("compiler sessions and document release share the serialized worker queue", async () => {
+  const worker = new FakeCompilerWorker();
+  const client = await DevelopmentCompilerClient.create(worker as unknown as Worker, clientOptions());
+  await Promise.all([
+    client.execute({ session: "left", source: "def shared := 41" }),
+    client.execute({ session: "right", source: "def shared := 42" }),
+  ]);
+  assert.deepEqual(worker.requests.slice(1).map(request => [request.operation, request.session]),
+    [["execute", "left"], ["execute", "right"]]);
+  await client.closeSession("left");
+  await client.closeDocument("Example.lean");
+  assert.deepEqual(worker.operations.slice(-2), ["closeSession", "closeDocument"]);
+  await assert.rejects(client.execute({ session: "", source: "#check Nat" }), /session/);
+  await assert.rejects(client.closeDocument("λ".repeat(3000)), /UTF-8/);
+  await client.dispose();
 });
 
 test("compiler deadlines and explicit disposal immediately terminate work and reject pending calls", async () => {
