@@ -19,8 +19,8 @@ const validManifest = () => ({
   schemaVersion: 1,
   runtimeAbi: 1,
   id: "fixture",
-  leanVersion: "4.31.0",
-  leanRevision: "24bef91f9a20a45f074729e869461d374687de1c",
+  leanVersion: "4.34.0",
+  leanRevision: "293d5d0c0c3f3dded4688b3ccd6a33939ac5102b",
   target: "wasm32-emscripten",
   wordBits: 32,
   profile: "application",
@@ -234,7 +234,7 @@ test("fetched manifests reject nested and escaped duplicate keys and ill-formed 
   );
 
   const unpairedSurrogate = encoded.replace(
-    '"leanVersion":"4.31.0"',
+    '"leanVersion":"4.34.0"',
     '"leanVersion":"\\ud800"',
   );
   await assert.rejects(
@@ -243,11 +243,11 @@ test("fetched manifests reject nested and escaped duplicate keys and ill-formed 
   );
 
   const pairedSurrogate = encoded.replace(
-    '"leanVersion":"4.31.0"',
-    '"leanVersion":"4.31.0 \\ud83d\\ude80"',
+    '"leanVersion":"4.34.0"',
+    '"leanVersion":"4.34.0 \\ud83d\\ude80"',
   );
   const unicodeManifest = await loadLeanWasmManifest(new Response(pairedSurrogate));
-  assert.equal(unicodeManifest.manifest.leanVersion, "4.31.0 🚀");
+  assert.equal(unicodeManifest.manifest.leanVersion, "4.34.0 🚀");
 });
 
 test("a declared checksum is verified before the Wasm bytes reach the factory", async () => {
@@ -349,7 +349,7 @@ test("the AOT loader fails closed for dynamic and development manifests", async 
     checksOleanRevision: true,
     useGmp: false,
     features: { ...validManifest().features, threads: true },
-    moduleData: ["Init.olean", "Init.ir"],
+    moduleData: ["Init.olean", "Init.olean.server", "Init.olean.private", "Init.ir.sig", "Init.ir"],
   }, {
     baseUrl: "https://example.test/fixture.manifest.json",
     importModule: async () => { throw new Error("must not import glue"); },

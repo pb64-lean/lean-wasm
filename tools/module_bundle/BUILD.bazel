@@ -1,7 +1,9 @@
 load("@aspect_rules_ts//ts:defs.bzl", "ts_project")
-load("@aspect_rules_js//js:defs.bzl", "js_binary")
+load("@aspect_rules_js//js:defs.bzl", "js_binary", "js_test")
 
 package(default_visibility = ["//bazel/lean_wasm:__subpackages__"])
+
+exports_files(["ModuleMetadata.lean"])
 
 ts_project(
     name = "pack_ts",
@@ -10,11 +12,39 @@ ts_project(
     extends = "//:tsconfig",
     transpiler = "tsc",
     tsconfig = {},
-    deps = ["//:node_modules/@types/node"],
+    deps = [
+        "//:node_modules/@types/node",
+        "//runtime:runtime_ts",
+    ],
 )
 
 js_binary(
     name = "pack",
     entry_point = "pack.mjs",
     data = [":pack_ts"],
+)
+
+ts_project(
+    name = "pack_tests_ts",
+    testonly = True,
+    srcs = ["pack.test.mts"],
+    declaration = True,
+    extends = "//:tsconfig",
+    transpiler = "tsc",
+    tsconfig = {},
+    deps = [
+        "//:node_modules/@types/node",
+        "//runtime:runtime_ts",
+    ],
+)
+
+js_test(
+    name = "pack_test",
+    size = "small",
+    entry_point = "pack.test.mjs",
+    data = [
+        ":pack_ts",
+        ":pack_tests_ts",
+        "//runtime:runtime",
+    ],
 )

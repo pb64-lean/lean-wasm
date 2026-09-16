@@ -42,6 +42,13 @@ test("the IO dispatcher mode unwraps successes and contains Lean IO failures", a
   });
   assert.deepEqual(consume(module, module._lean_wasm_initialize()), { status: 0, body: "" });
   assert.deepEqual(invoke(module, "Lean λ"), { status: 0, body: "io:Lean λ" });
+  for (const value of [40, 41]) {
+    const result = invoke(module, "state");
+    assert.equal(result.status, 0);
+    assert.deepEqual(JSON.parse(result.body), {initial: 40, value: String(value)});
+  }
+  assert.deepEqual(consume(module, module._lean_wasm_initialize()), { status: 0, body: "" });
+  assert.deepEqual(JSON.parse(invoke(module, "state").body), {initial: 40, value: "42"});
   assert.deepEqual(invoke(module, "fail"), {
     status: 2,
     body: "Lean IO dispatcher failed; see stderr for the Lean exception",

@@ -1,22 +1,33 @@
-diff --git a/src/runtime/libuv.cpp b/src/runtime/libuv.cpp
-index 656e53d..feb3b91 100644
 --- a/src/runtime/libuv.cpp
 +++ b/src/runtime/libuv.cpp
-@@ -40 +40,3 @@ extern "C" LEAN_EXPORT lean_obj_res lean_libuv_version(lean_obj_arg o) {
+@@ -37,7 +37,9 @@
+ 
+ #else
+ 
 -extern "C" void initialize_libuv() {}
 +extern "C" void initialize_libuv() {
 +    initialize_libuv_timer();
 +}
-diff --git a/src/runtime/object.cpp b/src/runtime/object.cpp
-index 3daddb1..4c47eec 100644
+ 
+ extern "C" LEAN_EXPORT lean_obj_res lean_libuv_version(lean_obj_arg o) {
+     return lean_box(0);
 --- a/src/runtime/object.cpp
 +++ b/src/runtime/object.cpp
-@@ -74,0 +75,4 @@ namespace lean {
+@@ -72,6 +72,10 @@
+ #define LEAN_SYNC_PRIO std::numeric_limits<unsigned>::max()
+ 
+ namespace lean {
 +#ifdef LEAN_EMSCRIPTEN
 +void finalize_emscripten_timers();
 +#endif
 +
-@@ -738,0 +743,7 @@ class task_manager {
+ 
+ static bool should_abort_on_panic() {
+ #ifdef LEAN_EMSCRIPTEN
+@@ -787,6 +791,13 @@
+     }
+ 
+     void enqueue_core(unique_lock<mutex> & lock, lean_task_object * t) {
 +#if defined(LEAN_EMSCRIPTEN) && !defined(LEAN_MULTI_THREAD)
 +        // Browser callbacks resolve promises on a later event-loop turn. Run
 +        // their dependent tasks cooperatively on that turn when no pthread
@@ -24,23 +35,45 @@ index 3daddb1..4c47eec 100644
 +        run_task(lock, t);
 +        return;
 +#endif
-@@ -1049,0 +1061,3 @@ extern "C" LEAN_EXPORT void lean_init_task_manager_using(unsigned num_workers) {
+         lean_task_imp* imp = t->m_imp.load(std::memory_order_relaxed);
+         lean_assert(imp);
+         unsigned prio = imp->m_prio;
+@@ -1105,6 +1116,9 @@
+     if (num_workers > 0) {
+         g_task_manager = new task_manager(num_workers);
+     }
 +#elif defined(LEAN_EMSCRIPTEN)
 +    (void)num_workers;
 +    g_task_manager = new task_manager(0);
-@@ -1071,0 +1086,3 @@ extern "C" LEAN_EXPORT void lean_finalize_task_manager() {
+ #endif
+ }
+ 
+@@ -1127,6 +1141,9 @@
+ }
+ 
+ extern "C" LEAN_EXPORT void lean_finalize_task_manager() {
 +#if defined(LEAN_EMSCRIPTEN)
 +    finalize_emscripten_timers();
 +#endif
-@@ -1083,0 +1101,3 @@ scoped_task_manager::scoped_task_manager(unsigned num_workers) {
+     if (g_task_manager) {
+         delete g_task_manager;
+         g_task_manager = nullptr;
+@@ -1139,6 +1156,9 @@
+     if (num_workers > 0) {
+         g_task_manager = new task_manager(num_workers);
+     }
 +#elif defined(LEAN_EMSCRIPTEN)
 +    (void)num_workers;
 +    g_task_manager = new task_manager(0);
-diff --git a/src/runtime/uv/timer.cpp b/src/runtime/uv/timer.cpp
-index c935acb..3e75b4f 100644
+ #endif
+ }
+ 
 --- a/src/runtime/uv/timer.cpp
 +++ b/src/runtime/uv/timer.cpp
-@@ -6,0 +7,7 @@ Author: Sofia Rodrigues, Henrik Böving
+@@ -4,7 +4,17 @@
+ 
+ Author: Sofia Rodrigues, Henrik Böving
+ */
 +#ifdef LEAN_EMSCRIPTEN
 +#if defined(LEAN_MULTI_THREAD)
 +#include <emscripten/threading.h>
@@ -48,11 +81,17 @@ index c935acb..3e75b4f 100644
 +#include <emscripten/html5.h>
 +#endif
 +#endif
-@@ -7,0 +15,3 @@ Author: Sofia Rodrigues, Henrik Böving
+ #include "runtime/uv/timer.h"
 +#include "runtime/thread.h"
 +#include <algorithm>
 +#include <vector>
-@@ -287 +297,37 @@ extern "C" LEAN_EXPORT lean_obj_res lean_uv_timer_cancel(b_obj_arg obj) {
+ 
+ namespace lean {
+ #ifndef LEAN_EMSCRIPTEN
+@@ -291,36 +301,473 @@
+ 
+ #else
+ 
 -void lean_uv_timer_finalizer(void* ptr);
 +enum emscripten_timer_state {
 +    EMSCRIPTEN_TIMER_INITIAL,
@@ -91,34 +130,25 @@ index c935acb..3e75b4f 100644
 +    g_running_emscripten_timers.push_back(obj);
 +    return true;
 +}
-@@ -289,3 +335,6 @@ void lean_uv_timer_finalizer(void* ptr);
--extern "C" LEAN_EXPORT lean_obj_res lean_uv_timer_mk(uint64_t timeout, uint8_t repeating) {
--    lean_always_assert(
--        false && ("Please build a version of Lean4 with libuv to invoke this.")
++
 +static bool unregister_running_emscripten_timer(lean_object * obj) {
 +    lock_guard<mutex> lock(g_emscripten_timers_mutex);
 +    auto it = std::find(
 +        g_running_emscripten_timers.begin(),
 +        g_running_emscripten_timers.end(),
 +        obj
-@@ -292,0 +342,5 @@ extern "C" LEAN_EXPORT lean_obj_res lean_uv_timer_mk(uint64_t timeout, uint8_t r
++    );
 +    if (it == g_running_emscripten_timers.end()) {
 +        return false;
 +    }
 +    g_running_emscripten_timers.erase(it);
 +    return true;
-@@ -295,4 +349,2 @@ extern "C" LEAN_EXPORT lean_obj_res lean_uv_timer_mk(uint64_t timeout, uint8_t r
--extern "C" LEAN_EXPORT lean_obj_res lean_uv_timer_next(b_obj_arg timer) {
--    lean_always_assert(
--        false && ("Please build a version of Lean4 with libuv to invoke this.")
--    );
++}
++
 +static lean_emscripten_timer_object * lean_to_emscripten_timer(lean_object * obj) {
 +    return static_cast<lean_emscripten_timer_object *>(lean_get_external_data(obj));
-@@ -301,4 +353,100 @@ extern "C" LEAN_EXPORT lean_obj_res lean_uv_timer_next(b_obj_arg timer) {
--extern "C" LEAN_EXPORT lean_obj_res lean_uv_timer_reset(b_obj_arg timer) {
--    lean_always_assert(
--        false && ("Please build a version of Lean4 with libuv to invoke this.")
--    );
++}
++
 +static void release_timer_command(emscripten_timer_command * command) {
 +    lean_dec(command->m_timer_obj);
 +    delete command;
@@ -219,10 +249,8 @@ index c935acb..3e75b4f 100644
 +    }
 +    lean_dec(command->m_timer_obj);
 +    delete command;
-@@ -307,3 +455,113 @@ extern "C" LEAN_EXPORT lean_obj_res lean_uv_timer_reset(b_obj_arg timer) {
--extern "C" LEAN_EXPORT lean_obj_res lean_uv_timer_stop(b_obj_arg timer) {
--    lean_always_assert(
--        false && ("Please build a version of Lean4 with libuv to invoke this.")
++}
++
 +static void queue_emscripten_timer_cancel(
 +    lean_object * timer_obj,
 +    uint64_t generation
@@ -336,7 +364,9 @@ index c935acb..3e75b4f 100644
 +                lean_apply_1(visitor, timer->m_promise);
 +            }
 +        }
-@@ -312,0 +571,166 @@ extern "C" LEAN_EXPORT lean_obj_res lean_uv_timer_stop(b_obj_arg timer) {
++    );
++}
++
 +static void finalize_emscripten_timers_core() {
 +    std::vector<lean_object *> running;
 +    {
@@ -385,8 +415,29 @@ index c935acb..3e75b4f 100644
 +    finalize_emscripten_timers_core();
 +#endif
 +}
-+
-+extern "C" LEAN_EXPORT lean_obj_res lean_uv_timer_mk(uint64_t timeout, uint8_t repeating) {
+ 
+ extern "C" LEAN_EXPORT lean_obj_res lean_uv_timer_mk(uint64_t timeout, uint8_t repeating) {
+-    lean_always_assert(
+-        false && ("Please build a version of Lean4 with libuv to invoke this.")
+-    );
+-}
+-
+-extern "C" LEAN_EXPORT lean_obj_res lean_uv_timer_next(b_obj_arg timer) {
+-    lean_always_assert(
+-        false && ("Please build a version of Lean4 with libuv to invoke this.")
+-    );
+-}
+-
+-extern "C" LEAN_EXPORT lean_obj_res lean_uv_timer_reset(b_obj_arg timer) {
+-    lean_always_assert(
+-        false && ("Please build a version of Lean4 with libuv to invoke this.")
+-    );
+-}
+-
+-extern "C" LEAN_EXPORT lean_obj_res lean_uv_timer_stop(b_obj_arg timer) {
+-    lean_always_assert(
+-        false && ("Please build a version of Lean4 with libuv to invoke this.")
+-    );
 +    auto * timer = new lean_emscripten_timer_object();
 +    timer->m_timeout = timeout;
 +    timer->m_repeating = repeating != 0;
@@ -501,9 +552,9 @@ index c935acb..3e75b4f 100644
 +        queue_emscripten_timer_cancel(obj, generation);
 +    }
 +    return lean_io_result_mk_ok(lean_box(0));
-+}
-+
-@@ -314,3 +738,26 @@ extern "C" LEAN_EXPORT lean_obj_res lean_uv_timer_cancel(b_obj_arg obj) {
+ }
+ 
+ extern "C" LEAN_EXPORT lean_obj_res lean_uv_timer_cancel(b_obj_arg obj) {
 -    lean_always_assert(
 -        false && ("Please build a version of Lean4 with libuv to invoke this.")
 -    );
@@ -533,3 +584,6 @@ index c935acb..3e75b4f 100644
 +        queue_emscripten_timer_cancel(obj, generation);
 +    }
 +    return lean_io_result_mk_ok(lean_box(0));
+ }
+ 
+ #endif

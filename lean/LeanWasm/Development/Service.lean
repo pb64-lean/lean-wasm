@@ -9,6 +9,7 @@ open Lean
 structure Document where
   fileName : String
   imports : Array Import
+  isModule : Bool
   maxHeartbeats : Nat
   maxRecDepth : Nat
   snapshot : Elab.IncrementalState
@@ -21,20 +22,20 @@ structure State where
   initialized : Bool := false
   disposed : Bool := false
   revision : Nat := 0
-  environments : Array (Array Import × Environment) := #[]
+  environments : Array (Bool × Array Import × Environment) := #[]
   documents : Array Document := #[]
   sessions : Array Session := #[]
   deriving Inhabited
 
 initialize state : IO.Ref State ← IO.mkRef {}
 
-private def environment (imports : Array Import) : IO Environment := do
+private def environment (imports : Array Import) (isModule : Bool) : IO Environment := do
   let current ← state.get
-  for (key, env) in current.environments do
-    if key == imports then return env
+  for (moduleMode, key, env) in current.environments do
+    if moduleMode == isModule && key == imports then return env
   unsafe enableInitializersExecution
-  let env ← importModules imports {} 0 (level := .exported) (loadExts := true) (leakEnv := true)
-  state.modify fun s => { s with environments := s.environments.push (imports, env) }
+  let env ← importModules imports {} 0 (level := if isModule then .exported else .private) (loadExts := true) (leakEnv := true)
+  state.modify fun s => { s with environments := s.environments.push (isModule, imports, env) }
   return env
 
 private def validateSource (request : Request) : IO Unit := do
@@ -62,22 +63,39 @@ private def diagnostics (messages : MessageLog) : IO (Array Diagnostic) :=
       endColumn := ending.column
     }
 
+private def initialCommands (header : Elab.HeaderSyntax) (input : Parser.InputContext)
+    (messages : MessageLog) (options : Options) : IO Elab.Command.State := do
+  let (env, messages) ← try
+    pure (← environment (Elab.headerToImports header) (Elab.HeaderSyntax.isModule header), messages)
+  catch error =>
+    -- An unavailable or invalid import is a source diagnostic, as in Lean's
+    -- processHeaderCore; it must not stop the resident compiler transport.
+    let env ← mkEmptyEnvironment
+    pure (env, messages.add {
+      fileName := input.fileName
+      pos := input.fileMap.toPosition (Elab.HeaderSyntax.startPos header)
+      data := toString error
+    })
+  return Elab.Command.mkState env messages options
+
 private def compile (request : Request) : IO (Array Diagnostic) := do
   validateSource request
   let input := Parser.mkInputContext request.source request.fileName
   let (header, parserState, messages) ← Parser.parseHeader input
   let imports := Elab.headerToImports header
-  let env ← environment imports
   let options := maxRecDepth.set (maxHeartbeats.set {} request.maxHeartbeats) request.maxRecDepth
   let previous := (← state.get).documents.find? fun doc =>
-    doc.fileName == request.fileName && doc.imports == imports &&
+    doc.fileName == request.fileName && doc.imports == imports && doc.isModule == (Elab.HeaderSyntax.isModule header) &&
     doc.maxHeartbeats == request.maxHeartbeats && doc.maxRecDepth == request.maxRecDepth
+  let initial ← initialCommands header input messages options
   let snapshot ← Elab.IO.processCommandsIncrementally input parserState
-    (Elab.Command.mkState env messages options) (previous.map (·.snapshot))
-  let result ← diagnostics snapshot.commandState.messages
+    initial (previous.map (·.snapshot))
+  -- Incremental command snapshots report command diagnostics only; retain the
+  -- separately processed header diagnostics as well.
+  let result ← diagnostics (initial.messages ++ snapshot.commandState.messages)
   state.modify fun s => { s with documents :=
     (s.documents.filter (·.fileName != request.fileName)).push {
-      fileName := request.fileName, imports, maxHeartbeats := request.maxHeartbeats,
+      fileName := request.fileName, imports, isModule := (Elab.HeaderSyntax.isModule header), maxHeartbeats := request.maxHeartbeats,
       maxRecDepth := request.maxRecDepth, snapshot
     } }
   return result
@@ -97,7 +115,7 @@ private def execute (request : Request) : IO (Array Diagnostic) := do
   let options := maxRecDepth.set (maxHeartbeats.set {} request.maxHeartbeats) request.maxRecDepth
   let prior := (← state.get).sessions.find? (·.name == request.session)
   let commandState ← match prior with
-    | none => do pure <| Elab.Command.mkState (← environment (Elab.headerToImports header)) messages options
+    | none => initialCommands header input messages options
     | some session => do
       unless emptyHeader header do
         throw <| IO.userError "imports belong in the first request of a session"
@@ -114,7 +132,7 @@ private def execute (request : Request) : IO (Array Diagnostic) := do
     cmdPos := parserState.pos
   }
   let collect : Elab.Frontend.FrontendM MessageLog := do
-    let mut collected := messages
+    let mut collected := commandState.messages
     let mut done := false
     while !done do
       done ← Elab.Frontend.processCommand

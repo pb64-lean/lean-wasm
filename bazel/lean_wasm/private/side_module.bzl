@@ -4,6 +4,7 @@ load("@aspect_rules_js//js:libs.bzl", "js_binary_lib")
 load("@rules_lean//lean:defs.bzl", "LeanInfo")
 load("//bazel/lean_wasm:providers.bzl", "LeanWasmBundleInfo")
 load("//bazel/lean_wasm:toolchain.bzl", "LEAN_WASM_COMPILER_TOOLCHAIN_TYPE")
+load(":initializer.bzl", "INITIALIZER_PLACEHOLDER", "generated_entry_file", "select_entry_module", "write_initializer_adapter")
 load(":side_module_provider.bzl", "LeanWasmSideLibraryInfo", "LeanWasmSideModuleInfo")
 
 _LEAN_TOOLCHAIN_TYPE = "@rules_lean//lean:toolchain_type"
@@ -64,30 +65,6 @@ def _module_id(ctx):
         if not valid or (index == 0 and not ((char >= "a" and char <= "z") or (char >= "A" and char <= "Z") or (char >= "0" and char <= "9"))):
             fail("lean_wasm_side_module.module_id contains unsupported characters: %r" % value)
     return value
-
-def _entry(info, requested):
-    module = requested
-    if not module:
-        if len(info.module_names) != 1:
-            fail("entry_module is required when the Lean target has multiple direct modules: %s" % sorted(info.module_names))
-        module = info.module_names[0]
-    if module not in info.module_names:
-        fail("entry_module %r is not a direct module; expected one of %s" % (module, sorted(info.module_names)))
-    return module
-
-def _initializer(module):
-    result = "initialize_"
-    for index in range(len(module)):
-        char = module[index]
-        if char == ".":
-            result += "_"
-        elif char == "_":
-            result += "__"
-        elif ((char >= "a" and char <= "z") or (char >= "A" and char <= "Z") or (char >= "0" and char <= "9")):
-            result += char
-        else:
-            fail("cannot derive a C initializer for entry_module %r; set initializer_symbol" % module)
-    return result
 
 def _host_revision_marker(ctx, tc):
     host = ctx.toolchains[_LEAN_TOOLCHAIN_TYPE].lean_toolchain
@@ -271,15 +248,16 @@ def _side_library_impl(ctx):
     if non_c:
         fail("LeanInfo.transitive_c_files contains non-C side-module inputs: %s" % non_c)
 
-    entry = _entry(info, ctx.attr.entry_module)
-    initializer = _c_identifier(ctx.attr.initializer_symbol, "initializer_symbol") if ctx.attr.initializer_symbol else _initializer(entry)
+    entry = select_entry_module(info.module_names, ctx.attr.entry_module)
+    initializer = _c_identifier(ctx.attr.initializer_symbol, "initializer_symbol") if ctx.attr.initializer_symbol else ""
     dispatch = _c_identifier(ctx.attr.dispatch_function, "dispatch_function")
     mode = ctx.attr.build_mode
     if mode == "auto":
         mode = "debug" if ctx.var.get("COMPILATION_MODE") == "dbg" else "release"
     revision = _host_revision_marker(ctx, tc)
-    adapter = ctx.actions.declare_file(ctx.label.name + ".side-adapter.cpp")
-    ctx.actions.write(adapter, _adapter_source(initializer, dispatch, ctx.attr.dispatch_mode, ctx.attr.dispatch_type, tc.runtime_abi))
+    adapter = write_initializer_adapter(ctx, ctx.label.name + ".side-adapter",
+        _adapter_source(INITIALIZER_PLACEHOLDER, dispatch, ctx.attr.dispatch_mode, ctx.attr.dispatch_type, tc.runtime_abi),
+        generated_entry_file(info.c_files.to_list(), entry), initializer, _execution_requirements(tc))
     compilation_sources = sources + [adapter]
     objects = [_compile(ctx, tc, source, index, mode) for index, source in enumerate(compilation_sources)]
 
@@ -359,7 +337,7 @@ lean_wasm_side_library = rule(
         "lean": attr.label(mandatory = True, providers = [LeanInfo]),
         "base_lean": attr.label(mandatory = True, providers = [LeanInfo], doc = "Lean graph already linked into main; its generated C is excluded from the side module."),
         "entry_module": attr.string(),
-        "initializer_symbol": attr.string(),
+        "initializer_symbol": attr.string(doc = "Optional exact initializer C symbol; inferred from the selected generated C definition by default."),
         "dispatch_function": attr.string(default = "lean_wasm_side_dispatch"),
         "dispatch_mode": attr.string(default = "pure", values = ["pure", "io"]),
         "dispatch_type": attr.string(default = "text", values = ["text", "bytes"]),

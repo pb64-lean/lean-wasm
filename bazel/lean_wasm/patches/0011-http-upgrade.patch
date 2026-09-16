@@ -1,0 +1,54 @@
+--- a/src/Std/Http/Server/Connection.lean
++++ b/src/Std/Http/Server/Connection.lean
+@@ -62,6 +62,12 @@
+   Extensions to attach to each request (e.g., remote address).
+   -/
+   extensions : Extensions := .empty
++
++/-- Select an exclusive handler for a parsed HTTP head. The selected handler owns
++protocol negotiation and all subsequent bytes, including the parser remainder.
++When it returns, the connection closes; HTTP processing never resumes. -/
++abbrev UpgradeHandler (α : Type) :=
++  Request.Head → Option (ByteArray → α → ContextAsync Unit)
+ 
+ namespace Connection
+ 
+@@ -473,7 +479,7 @@
+     (connection : Connection α)
+     (config : Config)
+     (connectionContext : CancellationContext)
+-    (handler : σ) : Async Unit := do
++    (handler : σ) (upgrade : UpgradeHandler α) : Async Unit := do
+ 
+   let _ : Body (Handler.ResponseBody σ) := Handler.responseBodyInstance
+ 
+@@ -506,6 +512,17 @@
+         Handler.onFailure handler e
+         break
+ 
++    -- Transfer ownership before dispatching the body or Expect: 100-continue.
++    let takeover := step.events.findSome? fun event => match event with
++      | .endHeaders head => upgrade head
++      | _ => none
++    if let some takeover := takeover then
++      let input := state.machine.reader.input
++      let remaining := input.array.extract input.pos input.array.size
++      try takeover remaining socket |>.runIn connectionContext
++      catch error => Handler.onFailure handler error
++      break
++
+     -- Phase 2: process all events emitted by this step.
+     state ← processH1Events handler config connectionContext step.events state
+ 
+@@ -555,8 +572,9 @@
+ def serveConnection
+     {σ : Type} [Transport t] [Handler σ]
+     (client : t) (handler : σ)
+-    (config : Config) (extensions : Extensions := .empty) : ContextAsync Unit := do
++    (config : Config) (extensions : Extensions := .empty)
++    (upgrade : UpgradeHandler t := fun _ => none) : ContextAsync Unit := do
+   (Connection.mk client { config := config.toH1Config } extensions)
+-  |>.handle config (← ContextAsync.getContext) handler
++  |>.handle config (← ContextAsync.getContext) handler upgrade
+ 
+ end Std.Http.Server

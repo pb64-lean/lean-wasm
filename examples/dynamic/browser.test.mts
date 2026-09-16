@@ -21,6 +21,7 @@ for (const engine of ["chromium", "firefox", "webkit"] as const) test(`${engine}
       first: "side:1:alpha",
       second: "side:2:beta",
       binaryRoundTrip: true,
+      unicode: "動態已初始化 λ:輸入",
       initializedOnce: true,
       reused: true,
       mainMismatchRejected: true,

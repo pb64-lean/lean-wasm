@@ -7,8 +7,8 @@ const valid = () => ({
   schemaVersion: 1,
   runtimeAbi: 1,
   id: "example.application",
-  leanVersion: "4.31.0",
-  leanRevision: "24bef91f9a20a45f074729e869461d374687de1c",
+  leanVersion: "4.34.0",
+  leanRevision: "293d5d0c0c3f3dded4688b3ccd6a33939ac5102b",
   target: "wasm32-emscripten",
   wordBits: 32,
   profile: "application",
@@ -61,8 +61,8 @@ test("development module data requires the matching compiler layout", () => {
     ...valid(), profile: "development", emscriptenVersion: "6.0.9", checksOleanRevision: true, useGmp: false,
     features: { ...valid().features, threads: true },
   };
-  const manifest = validateManifest({ ...compiler, moduleData: ["Init.olean", "Init.ir"] });
-  assert.deepEqual(manifest.moduleData, ["Init.olean", "Init.ir"]);
+  const manifest = validateManifest({ ...compiler, moduleData: ["Init.olean", "Init.olean.server", "Init.olean.private", "Init.ir.sig", "Init.ir"] });
+  assert.deepEqual(manifest.moduleData, ["Init.olean", "Init.olean.server", "Init.olean.private", "Init.ir.sig", "Init.ir"]);
   assert.ok(Object.isFrozen(manifest.moduleData));
   assert.throws(
     () => validateManifest({ ...compiler, moduleData: ["Init.ir", "Init.ir"] }),

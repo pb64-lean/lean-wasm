@@ -1,6 +1,7 @@
 """Public Lean/Wasm Bazel rules."""
 
 load("@rules_lean//lean:defs.bzl", "LeanInfo")
+load("//bazel/lean_wasm/private:initializer.bzl", "INITIALIZER_PLACEHOLDER", "generated_entry_file", "select_entry_module", "write_initializer_adapter")
 load(":providers.bzl", "LeanWasmBundleInfo")
 load(":toolchain.bzl", "LEAN_WASM_TOOLCHAIN_TYPE", "LEAN_WASM_THREADED_TOOLCHAIN_TYPE", "LEAN_WASM_COMPILER_TOOLCHAIN_TYPE", _lean_wasm_toolchain = "lean_wasm_toolchain")
 
@@ -9,6 +10,11 @@ load("//bazel/lean_wasm/private:side_module.bzl", _lean_wasm_side_module = "lean
 load("//bazel/lean_wasm/private:side_module.bzl", _lean_wasm_side_library = "lean_wasm_side_library")
 load("//bazel/lean_wasm/private:side_module_provider.bzl", "LeanWasmSideLibraryInfo")
 
+load("//bazel/lean_wasm/private:module_library.bzl", _lean_wasm_module_library = "lean_wasm_module_library", _lean_wasm_module_cache = "lean_wasm_module_cache", _lean_wasm_module_toolchain = "lean_wasm_module_toolchain")
+
+lean_wasm_module_library = _lean_wasm_module_library
+lean_wasm_module_cache = _lean_wasm_module_cache
+lean_wasm_module_toolchain = _lean_wasm_module_toolchain
 lean_wasm_toolchain = _lean_wasm_toolchain
 lean_wasm_module_bundle = _lean_wasm_module_bundle
 lean_wasm_side_module = _lean_wasm_side_module
@@ -102,27 +108,8 @@ def _validate_js_libraries(files):
             fail("lean_wasm_binary.js_libraries contains non-JavaScript input %s" % file.path)
 
 def _entry_c_file(info, requested_entry_module):
-    entry_module = requested_entry_module
-    if not entry_module:
-        if len(info.module_names) != 1:
-            fail(
-                "entry_module is required when the Lean target has %d direct modules: %s" %
-                (len(info.module_names), sorted(info.module_names)),
-            )
-        entry_module = info.module_names[0]
-    if entry_module not in info.module_names:
-        fail(
-            "entry_module %r is not a direct module of %s; direct modules are %s" %
-            (entry_module, "LeanInfo", sorted(info.module_names)),
-        )
-    suffix = "/" + entry_module.replace(".", "/") + ".c"
-    matches = [file for file in info.c_files.to_list() if ("/" + file.path).endswith(suffix)]
-    if len(matches) != 1:
-        fail(
-            "entry_module %r must select exactly one direct generated C file ending in %r; found %s" %
-            (entry_module, suffix, [file.path for file in matches]),
-        )
-    return struct(module_name = entry_module, file = matches[0])
+    entry_module = select_entry_module(info.module_names, requested_entry_module)
+    return struct(module_name = entry_module, file = generated_entry_file(info.c_files.to_list(), entry_module))
 
 def _c_identifier(symbol):
     if not symbol:
@@ -142,27 +129,12 @@ def _normalize_exports(ctx):
         symbols[normalized] = True
     return sorted(symbols.keys())
 
-def _initializer_symbol(ctx, entry_module):
-    if ctx.attr.initializer_symbol:
-        if not _c_identifier(ctx.attr.initializer_symbol):
-            fail("initializer_symbol must be a C identifier, got %r" % ctx.attr.initializer_symbol)
-        return ctx.attr.initializer_symbol
-    output = "initialize_"
-    for index in range(len(entry_module)):
-        char = entry_module[index]
-        if char == ".":
-            output += "_"
-        elif char == "_":
-            output += "__"
-        elif ((char >= "a" and char <= "z") or (char >= "A" and char <= "Z") or (char >= "0" and char <= "9")):
-            output += char
-        else:
-            fail(
-                "cannot derive the C initializer for module %r; set initializer_symbol " %
-                entry_module +
-                "to the LEAN_EXPORT initialize_* name in its generated C",
-            )
-    return output
+def _write_adapter(ctx, entry, tc):
+    if ctx.attr.initializer_symbol and not _c_identifier(ctx.attr.initializer_symbol):
+        fail("initializer_symbol must be a C identifier, got %r" % ctx.attr.initializer_symbol)
+    return write_initializer_adapter(ctx, ctx.label.name + ".adapter",
+        _adapter_source(ctx, INITIALIZER_PLACEHOLDER, tc), entry.file,
+        ctx.attr.initializer_symbol, _execution_requirements(tc))
 
 def _adapter_source(ctx, initializer, tc):
     dispatch = ctx.attr.dispatch_function
@@ -171,14 +143,6 @@ def _adapter_source(ctx, initializer, tc):
     initialize = "lean_initialize" if ctx.attr.uses_lean_api else "lean_initialize_runtime_module"
     initializer_declarations = "extern lean_object *%s(uint8_t builtin);" % initializer
     initializer_call = "%s(1 /* builtin */)" % initializer
-    if not ctx.attr.initializer_symbol:
-        runtime_initializer = "runtime_" + initializer
-        initializer_declarations += "\nextern lean_object *%s(uint8_t builtin) __attribute__((weak));" % runtime_initializer
-        initializer_call = "(%s != NULL ? %s(1 /* builtin */) : %s(1 /* builtin */))" % (
-            runtime_initializer,
-            runtime_initializer,
-            initializer,
-        )
     if ctx.attr.dispatch_mode == "io":
         dispatch_call = """lean_object *dispatch_result = %s(request);
     if (lean_io_result_is_error(dispatch_result)) {
@@ -430,6 +394,10 @@ def _compile_object(ctx, tc, source, index, settings):
         "-ffp-contract=off",
         "-fPIC",
     ]
+    if not ctx.attr.uses_lean_api:
+        # Lean 4.34 also initializes the runtime inside generated module functions.
+        # Apply the target's core-runtime choice to those calls as well as the adapter.
+        profile_opts.append("-Dlean_initialize=lean_initialize_runtime_module")
     if settings.mode == "debug":
         profile_opts.extend([
             "-gsource-map=inline",
@@ -627,8 +595,7 @@ def _lean_wasm_binary_impl(ctx):
     if ctx.attr.stack_size_mb < 1:
         fail("stack_size_mb must be >= 1")
 
-    adapter = ctx.actions.declare_file(ctx.label.name + ".adapter.cpp")
-    ctx.actions.write(adapter, _adapter_source(ctx, _initializer_symbol(ctx, entry.module_name), tc))
+    adapter = _write_adapter(ctx, entry, tc)
     compilation_sources = sources + [adapter]
     objects = [_compile_object(ctx, tc, source, index, settings) for index, source in enumerate(compilation_sources)]
     module = ctx.actions.declare_file(ctx.label.name + ".mjs")
@@ -888,7 +855,7 @@ _BINARY_ATTRS = {
             doc = "Direct module to initialize; inferred only when there is one.",
         ),
         "initializer_symbol": attr.string(
-            doc = "Exact initializer C symbol. The default supports runtime_initialize_* and legacy initialize_* forms.",
+            doc = "Optional exact initializer C symbol. The default selects the compiler-emitted runtime_initialize_* or legacy initialize_* definition from generated C.",
         ),
         "dispatch_function": attr.string(
             default = "lean_wasm_dispatch",
@@ -906,7 +873,7 @@ _BINARY_ATTRS = {
         ),
         "uses_lean_api": attr.bool(
             default = True,
-            doc = "Call lean_initialize before the module initializer. Disable for applications that need only generated code and the core runtime; Lean.* imports alone do not require the native kernel API.",
+            doc = "Use full native kernel/library initialization in the adapter and generated modules. Disable for applications that need only generated code and the core runtime; Lean.* imports alone do not require the native kernel API.",
         ),
         "bundle_id": attr.string(
             doc = "Stable manifest identity; defaults to the workspace, package, and target name.",

@@ -40,3 +40,20 @@ LeanWasmBundleInfo = provider(
         "requires_cross_origin_isolation": "Whether deployment requires cross-origin isolation.",
     },
 )
+
+LeanWasmModuleToolchainInfo = provider(
+    doc = "Native compiler emitting wasm32-compatible interpreter modules (32-bit, non-GMP).",
+    fields = {
+        "toolchain": "LeanToolchainInfo for the native 32-bit compiler.",
+        "revision": "Exact Lean source revision.",
+    },
+)
+
+LeanWasmModuleInfo = provider(
+    doc = "Source or cached interpreter modules for a matching wasm32 compiler runtime.",
+    fields = {
+        "revision": "Exact Lean source revision; all modules are 32-bit, non-GMP.",
+        "entries": "Dictionary of canonical module artifact paths to File, including dependencies.",
+        "cache_manifest": "Content-addressed cache manifest carrying artifact layout and provenance.",
+    },
+)

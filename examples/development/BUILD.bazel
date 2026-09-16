@@ -2,6 +2,45 @@ load("@aspect_rules_ts//ts:defs.bzl", "ts_project")
 load("@aspect_rules_js//js:defs.bzl", "js_binary")
 load("@bazel_lib//lib:copy_to_directory.bzl", "copy_to_directory")
 load("//bazel/lean_wasm:testing.bzl", "browser_test")
+load("//bazel/lean_wasm:defs.bzl", "lean_wasm_module_library", "lean_wasm_module_cache", "lean_wasm_module_bundle")
+
+lean_wasm_module_library(
+    name = "user_source",
+    srcs = ["UserPackage.lean", "UserPackage/語句.lean", "UserPackage/數值.lean", "UserPackage/有 空格.lean", "UserPackage/帶.點.lean"],
+    strip_module_prefix = "examples/development",
+    module_toolchain = "@lean_wasm_modules//:toolchain",
+)
+
+filegroup(name = "user_cache_manifest", srcs = [":user_source"], output_group = "cache_manifest")
+
+lean_wasm_module_cache(
+    name = "user_cache",
+    srcs = [":user_source"],
+    manifest = ":user_cache_manifest",
+    strip_prefix = "examples/development/user_source.lib",
+    lean_revision = "293d5d0c0c3f3dded4688b3ccd6a33939ac5102b",
+)
+
+lean_wasm_module_library(
+    name = "user_consumer",
+    srcs = ["UserConsumer.lean"],
+    strip_module_prefix = "examples/development",
+    module_toolchain = "@lean_wasm_modules//:toolchain",
+    deps = [":user_cache"],
+)
+
+lean_wasm_module_library(
+    name = "legacy_user",
+    srcs = ["LegacyUser.lean"],
+    strip_module_prefix = "examples/development",
+    module_toolchain = "@lean_wasm_modules//:toolchain",
+)
+
+lean_wasm_module_bundle(
+    name = "user_modules",
+    srcs = [":user_consumer", ":legacy_user"],
+    lean_revision = "293d5d0c0c3f3dded4688b3ccd6a33939ac5102b",
+)
 
 ts_project(
     name = "client_ts",
@@ -41,6 +80,7 @@ copy_to_directory(
     srcs = [
         "index.html",
         ":client_ts",
+        ":user_modules",
         "//lean/LeanWasm/Development:compiler_wasm",
         "//lean/LeanWasm/Development:init_modules",
         "//lean/LeanWasm/Development:std_modules",

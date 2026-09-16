@@ -27,11 +27,14 @@ async function start(): Promise<void> {
   stop.disabled = true;
   try {
     const worker = new Worker(new URL("./worker.mjs", import.meta.url), { type: "module" });
-    const modules = new URLSearchParams(location.search).get("libraries") === "full"
+    const libraries = new URLSearchParams(location.search).get("libraries");
+    const modules = libraries === "full"
       ? ["init_modules", "std_modules", "lean_modules"] : ["init_modules"];
+    const moduleManifestUrls = modules.map(name => new URL(`../../lean/LeanWasm/Development/${name}.json`, import.meta.url).href);
+    if (libraries === "user") moduleManifestUrls.push(new URL("./user_modules.json", import.meta.url).href);
     const loaded = await DevelopmentCompilerClient.create(worker, {
       compilerManifestUrl: new URL("../../lean/LeanWasm/Development/compiler_wasm.manifest.json", import.meta.url).href,
-      moduleManifestUrls: modules.map(name => new URL(`../../lean/LeanWasm/Development/${name}.json`, import.meta.url).href),
+      moduleManifestUrls,
       deadlineMs: 120000,
     });
     if (version !== generation) { loaded.dispose(); return; }

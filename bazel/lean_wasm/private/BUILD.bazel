@@ -1,6 +1,6 @@
 package(default_visibility = ["//bazel/lean_wasm:__subpackages__"])
 
 exports_files(
-    ["module_bundle.bzl", "side_module.bzl", "side_module_provider.bzl", "platform.cpp"],
+    ["initializer.bzl", "module_bundle.bzl", "module_library.bzl", "side_module.bzl", "side_module_provider.bzl", "platform.cpp"],
     visibility = ["//bazel/lean_wasm:__subpackages__"],
 )

@@ -8,7 +8,7 @@ open Lean
 
 def protocol : String := "lean-wasm/development/1"
 
-def exactLeanRevision : String := "24bef91f9a20a45f074729e869461d374687de1c"
+def exactLeanRevision : String := "293d5d0c0c3f3dded4688b3ccd6a33939ac5102b"
 
 structure Request where
   operation : String

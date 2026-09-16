@@ -43,12 +43,26 @@ lean_wasm_side_library(
     dispatch_type = "bytes",
 )
 
+lean_library(
+    name = "unicode_side",
+    srcs = ["動態.測試.lean"],
+    strip_module_prefix = "examples/dynamic",
+    deps = [":host"],
+)
+
+lean_wasm_side_library(
+    name = "unicode_library",
+    lean = ":unicode_side",
+    base_lean = ":host",
+    dispatch_function = "lean_wasm_dynamic_unicode_dispatch",
+)
+
 lean_wasm_dynamic_binary(
     name = "host_wasm",
     lean = ":host",
     entry_module = "Host",
     dispatch_function = "lean_wasm_dynamic_host_dispatch",
-    dynamic_libraries = [":side_library", ":byte_library"],
+    dynamic_libraries = [":side_library", ":byte_library", ":unicode_library"],
     uses_lean_api = False,
 )
 
@@ -64,6 +78,13 @@ lean_wasm_side_module(
     library = ":byte_library",
     main = ":host_wasm",
     module_id = "lean-wasm.dynamic-example.bytes",
+)
+
+lean_wasm_side_module(
+    name = "unicode_module",
+    library = ":unicode_library",
+    main = ":host_wasm",
+    module_id = "lean-wasm.dynamic-example.unicode",
 )
 
 ts_project(
@@ -112,6 +133,7 @@ browser_test(
         ":host_wasm",
         ":byte_module",
         ":side_module",
+        ":unicode_module",
         ":worker_ts",
         "//runtime",
         "//testing:browser",

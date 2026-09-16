@@ -82,10 +82,10 @@ build rule generates the dispatch export and browser entry from a Lean applicati
 declaration. Execution can run in a worker or on the main thread. Components use
 typed, composable effect interpreters for browser calls, HTTP, and subscriptions.
 
-The adapter sends a complete serialized view to the DOM renderer after each
-transition. The renderer preserves keyed elements, controls, and event bindings.
-Incremental view messages and server-rendered hydration are separate work from
-this client-rendered application path.
+The adapter prepares changed component views and sends incremental updates to the
+DOM renderer, preserving keyed elements, controls, and event bindings. It also
+supports server-rendered hydration, independently mounted islands, and streamed
+content. Foreign components can supply their own rendering and hydration adapters.
 
 Lean application theorems do not verify the C/Emscripten toolchain, DOM adapter,
 or browser rendering.

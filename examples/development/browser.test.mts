@@ -40,6 +40,16 @@ for (const engine of ["chromium", "firefox", "webkit"] as const) test(`${engine}
     assert.match(await page.locator("#diagnostics").innerText(), /error/);
     assert.equal(await page.locator("#status").getAttribute("data-environments"), "1");
 
+    const modeEnvironments: string[] = [];
+    for (const source of ["module\npublic import Init\n#check Nat", "import Init\n#check Nat", "module\npublic import Init\n#check Nat"]) {
+      await page.locator("#source").fill(source);
+      await page.locator("#compile").click();
+      await waitForStatus(page, "Accepted", 120000);
+      modeEnvironments.push((await page.locator("#status").getAttribute("data-environments"))!);
+    }
+    assert.equal(Number(modeEnvironments[1]), Number(modeEnvironments[0]) + 1);
+    assert.equal(modeEnvironments[2], modeEnvironments[1]);
+
     await page.locator("#source").fill("def twice (n : Nat) := n * 2\n#eval twice 9007199254740993\n#eval \"Lean λ 🦀\"");
     await page.locator("#compile").click();
     await waitForStatus(page, "Accepted");
@@ -82,12 +92,47 @@ for (const engine of ["chromium", "firefox", "webkit"] as const) test(`${engine}
     assert.equal(await page.locator("#status").innerText(), "Stopped");
     assert.equal(await page.locator("#compile").isDisabled(), true);
 
+    await page.goto(`${server.origin}/examples/development/?libraries=user`);
+    await waitForStatus(page, "Ready", 180000);
+    await page.locator("#source").fill('module\npublic meta import UserConsumer\npublic meta import UserPackage.«數值»\npublic meta import UserPackage.«帶.點»\n#eval UserConsumer.answer\n#eval UserConsumer.message\n#eval UserPackage.dotted');
+    await page.locator("#compile").click();
+    await waitForStatus(page, "Accepted", 120000);
+    assert.match(await page.locator("#diagnostics").innerText(), /\b43\b/);
+    assert.match(await page.locator("#diagnostics").innerText(), /使用者 λ 🦀 42/);
+    await page.locator("#source").fill("module\npublic import LegacyUser\n#check Nat");
+    await page.locator("#compile").click();
+    await waitForStatus(page, "Rejected", 120000);
+    assert.match(await page.locator("#diagnostics").innerText(), /cannot import non-`module` LegacyUser/);
+    await page.locator("#source").fill("import LegacyUser\n#eval LegacyUser.answer\nexample : LegacyUser.answer = 73 := rfl");
+    await page.locator("#compile").click();
+    await waitForStatus(page, "Accepted", 120000);
+    assert.match(await page.locator("#diagnostics").innerText(), /73/);
+    await page.locator("#stop").click();
+
     await page.goto(`${server.origin}/examples/development/?libraries=full`);
     await waitForStatus(page, "Ready", 180000);
     await page.locator("#source").fill('import Lean\nmacro "browser_rfl" : tactic => `(tactic| rfl)\ntheorem reflection (n : Nat) : n = n := by browser_rfl\n#eval (Lean.mkConst ``Nat).isConst');
     await page.locator("#compile").click();
     await waitForStatus(page, "Accepted", 120000);
     assert.match(await page.locator("#diagnostics").innerText(), /true/);
+    await page.locator("#source").fill(`import Lean
+unsafe def roundtrip : IO Nat := do
+  let _ ← Lean.CompactedRegion.save "/tmp/data.olean" \`data (123 : Nat) #[] none
+  let (value, region) ← Lean.CompactedRegion.read (α := Nat) "/tmp/data.olean" #[]
+  region.free
+  return value
+#eval roundtrip`);
+    await page.locator("#compile").click();
+    await waitForStatus(page, "Accepted", 120000);
+    assert.match(await page.locator("#diagnostics").innerText(), /123/);
+    await page.locator("#source").fill(`import Lean
+unsafe def persistClosure : IO Unit := do
+  let _ ← Lean.CompactedRegion.save "/tmp/closure.olean" \`closure Nat.succ #[] none true
+  pure ()
+#eval persistClosure`);
+    await page.locator("#compile").click();
+    await waitForStatus(page, "Rejected", 120000);
+    assert.match(await page.locator("#diagnostics").innerText(), /closure function pointer does not belong to any loaded library/);
     await page.locator("#stop").click();
     assert.deepEqual(errors, []);
   } finally {

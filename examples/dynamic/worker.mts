@@ -39,11 +39,13 @@ try {
     output.every((value, index) => value === (input[index]! ^ 255)) &&
     input.every((value, index) => value === index % 256) &&
     binary.invokeBytes(new Uint8Array()).length === 0 && textRejected;
+  const unicode = await loaded.host.loadSideModule(new URL("./unicode_module.side.manifest.json", import.meta.url));
   globalThis.postMessage(JSON.stringify({
     host: loaded.host.invokeText("ready"),
     first,
     second,
     binaryRoundTrip,
+    unicode: unicode.invokeText("輸入"),
     initializedOnce: first === "side:1:alpha" && second === "side:2:beta",
     reused: side === same,
     mainMismatchRejected: mainMismatch.includes("different main runtime artifact"),

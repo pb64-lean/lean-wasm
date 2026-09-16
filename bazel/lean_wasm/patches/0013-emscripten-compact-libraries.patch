@@ -1,0 +1,37 @@
+--- a/src/runtime/compact.cpp
++++ b/src/runtime/compact.cpp
+@@ -25,7 +25,7 @@
+ #ifdef __APPLE__
+ #include <mach-o/dyld.h>
+ #include <mach-o/getsect.h>
+-#elif !defined(LEAN_WINDOWS)
++#elif !defined(LEAN_WINDOWS) && !defined(__EMSCRIPTEN__)
+ #include <link.h>
+ #endif
+ 
+@@ -70,7 +70,11 @@
+ 
+ LEAN_EXPORT std::vector<lib_info> get_loaded_libs() {
+     std::vector<lib_info> libs;
+-#ifdef LEAN_WINDOWS
++#ifdef __EMSCRIPTEN__
++    // WebAssembly function pointers are table indices, not ELF code addresses.
++    // Ordinary module artifacts contain no native closures, so their library
++    // relocation table is empty.
++#elif defined(LEAN_WINDOWS)
+     HANDLE proc = GetCurrentProcess();
+     std::vector<HMODULE> mods(128);
+     DWORD needed;
+@@ -360,6 +364,12 @@
+                         "`CompactedRegion.save (allowClosures := true)`). One possible cause of this error is "
+                         "trying to store a function in a persistent environment extension.");
+     }
++#ifdef __EMSCRIPTEN__
++    // Reject before traversing captured objects: an interpreted closure may retain
++    // its whole environment, and no traversal can create a valid ELF relocation
++    // for its WebAssembly table index. Match used_libs()'s existing failure.
++    throw exception("closure function pointer does not belong to any loaded library");
++#endif
+     unsigned n = lean_closure_num_fixed(o);
+     size_t base = m_tmp.size();
+     m_tmp.resize(base + n);

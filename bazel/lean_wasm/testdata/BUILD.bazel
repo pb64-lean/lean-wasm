@@ -157,3 +157,36 @@ js_test(
     ],
     entry_point = "json_dispatcher.test.mjs",
 )
+
+lean_library(
+    name = "unicode_dispatcher",
+    srcs = ["入口.測試.lean"],
+    strip_module_prefix = "bazel/lean_wasm/testdata",
+)
+
+lean_wasm_binary(
+    name = "unicode_dispatcher_wasm",
+    lean = ":unicode_dispatcher",
+    dispatch_function = "lean_wasm_unicode_dispatch",
+    uses_lean_api = False,
+)
+
+filegroup(name = "unicode_dispatcher_types", srcs = [":unicode_dispatcher_wasm"], output_group = "types")
+
+ts_project(
+    name = "unicode_dispatcher_test_ts",
+    testonly = True,
+    srcs = ["unicode_dispatcher.test.mts", ":unicode_dispatcher_types"],
+    declaration = True,
+    extends = "//:tsconfig",
+    transpiler = "tsc",
+    tsconfig = {},
+    deps = ["//:node_modules/@types/node"],
+)
+
+js_test(
+    name = "unicode_dispatcher_test",
+    size = "small",
+    entry_point = "unicode_dispatcher.test.mjs",
+    data = [":unicode_dispatcher_test_ts", ":unicode_dispatcher_wasm"],
+)

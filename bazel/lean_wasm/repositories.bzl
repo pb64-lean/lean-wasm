@@ -1,5 +1,20 @@
 """Nix-backed Lean/Wasm toolchain and module-data repositories."""
 
+def _host_lean_expression(ctx, nix_store, prefix):
+    # Preserve the producer derivation when available. Importing the exact .drv
+    # keeps native toolchain dependencies identical to direct Nix builds instead
+    # of replacing them with an unrelated input-source context for the same path.
+    deriver = ctx.execute([nix_store, "--query", "--deriver", prefix], timeout = 60)
+    if deriver.return_code == 0:
+        path = deriver.stdout.strip()
+        if path.startswith("/nix/store/") and path.endswith(".drv") and ctx.path(path).exists:
+            outputs = ctx.execute([nix_store, "--query", "--outputs", path], timeout = 60)
+            if outputs.return_code == 0 and outputs.stdout.strip().split("\n") == [prefix]:
+                return "import " + path
+    # A substituted toolchain can retain its output after its derivation has been
+    # collected; the exact selected store output remains a valid build input.
+    return "builtins.storePath " + json.encode(prefix)
+
 def _lean_wasm_nix_runtime_repository_impl(repository_ctx):
     nix_build = repository_ctx.which("nix-build")
     if not nix_build:
@@ -40,7 +55,7 @@ def _lean_wasm_nix_runtime_repository_impl(repository_ctx):
             str(nix_file),
             "--arg",
             "hostLean",
-            "builtins.storePath \"%s\"" % host_prefix,
+            _host_lean_expression(repository_ctx, nix_store, host_prefix),
             "--arg",
             "threaded",
             "true" if repository_ctx.attr.profile != "single_threaded" else "false",
@@ -141,8 +156,8 @@ lean_wasm_toolchain(
     execution_requirements = {"no-remote": "1"},
     emscripten_version = "6.0.9",
     environment = "web,worker,node",
-    lean_version = "4.31.0-pre",
-    lean_commit = "24bef91f9a20a45f074729e869461d374687de1c",
+    lean_version = "4.34.0",
+    lean_commit = "293d5d0c0c3f3dded4688b3ccd6a33939ac5102b",
     runtime_abi = 1,
     profile = "%s",
 )
@@ -175,8 +190,9 @@ lean_wasm_nix_runtime_repository = repository_rule(
 
 def _native_module_repository_impl(ctx):
     nix_build = ctx.which("nix-build")
-    if not nix_build:
-        fail("native module data requires nix-build")
+    nix_store = ctx.which("nix-store")
+    if not nix_build or not nix_store:
+        fail("native module data requires nix-build and nix-store")
     ctx.watch(ctx.path(ctx.attr.nix_file))
     for dependency in ctx.attr.nix_file_deps:
         ctx.watch(ctx.path(dependency))
@@ -186,28 +202,94 @@ def _native_module_repository_impl(ctx):
     result = ctx.execute([
         nix_build,
         str(ctx.path(ctx.attr.nix_file)),
-        "--arg", "hostLean", "builtins.storePath \"%s\"" % host.stdout.strip(),
+        "--arg", "hostLean", _host_lean_expression(ctx, nix_store, host.stdout.strip()),
         "--out-link", str(ctx.path(".native32-gc-root")),
     ], timeout = 86400, quiet = False)
     if result.return_code:
         fail("32-bit Lean build failed:\n" + result.stderr)
     output = result.stdout.strip().split("\n")[-1]
     ctx.symlink(output + "/lib/lean", "modules")
+    for directory in ["bin", "include", "lib"]:
+        ctx.symlink(output + "/" + directory, directory)
+    revision = ctx.execute([output + "/bin/lean", "--githash"], timeout = 60)
+    version = ctx.execute([output + "/bin/lean", "--version"], timeout = 60)
+    if revision.return_code or version.return_code:
+        fail("could not inspect the native32 module compiler")
     ctx.file("BUILD.bazel", """
+load(%r, "lean_toolchain")
+load(%r, "lean_wasm_module_toolchain")
 package(default_visibility = ["//visibility:public"])
+lean_toolchain(
+    name = "native32",
+    lean = "bin/lean",
+    leanc = "bin/leanc",
+    lake = "bin/lake",
+    lean_path = "lib/lean",
+    lean_include = "include",
+    lean_lib = "lib/lean",
+    libleanshared = "lib/lean/libleanshared.so",
+    runtime_headers = ":headers",
+    toolchain_root = %r,
+    version = %r,
+)
+filegroup(name = "headers", srcs = glob(["include/lean/**/*.h"]))
+lean_wasm_module_toolchain(
+    name = "toolchain",
+    lean_toolchain = ":native32",
+    lean_revision = %r,
+)
 filegroup(
     name = "init",
-    srcs = glob(["modules/Init.olean", "modules/Init.ir", "modules/Init/**/*.olean", "modules/Init/**/*.ir"]),
+    srcs = glob([
+        "modules/Init.olean",
+        "modules/Init.olean.server",
+        "modules/Init.olean.private",
+        "modules/Init.ir.sig",
+        "modules/Init.ir",
+        "modules/Init/**/*.olean",
+        "modules/Init/**/*.olean.server",
+        "modules/Init/**/*.olean.private",
+        "modules/Init/**/*.ir.sig",
+        "modules/Init/**/*.ir",
+    ]),
 )
 filegroup(
     name = "std",
-    srcs = glob(["modules/Std.olean", "modules/Std.ir", "modules/Std/**/*.olean", "modules/Std/**/*.ir"]),
+    srcs = glob([
+        "modules/Std.olean",
+        "modules/Std.olean.server",
+        "modules/Std.olean.private",
+        "modules/Std.ir.sig",
+        "modules/Std.ir",
+        "modules/Std/**/*.olean",
+        "modules/Std/**/*.olean.server",
+        "modules/Std/**/*.olean.private",
+        "modules/Std/**/*.ir.sig",
+        "modules/Std/**/*.ir",
+    ]),
 )
 filegroup(
     name = "lean",
-    srcs = glob(["modules/Lean.olean", "modules/Lean.ir", "modules/Lean/**/*.olean", "modules/Lean/**/*.ir"]),
+    srcs = glob([
+        "modules/Lean.olean",
+        "modules/Lean.olean.server",
+        "modules/Lean.olean.private",
+        "modules/Lean.ir.sig",
+        "modules/Lean.ir",
+        "modules/Lean/**/*.olean",
+        "modules/Lean/**/*.olean.server",
+        "modules/Lean/**/*.olean.private",
+        "modules/Lean/**/*.ir.sig",
+        "modules/Lean/**/*.ir",
+    ]),
 )
-""")
+""" % (
+        str(Label("@rules_lean//lean:toolchain.bzl")),
+        str(Label("//bazel/lean_wasm:defs.bzl")),
+        output,
+        version.stdout.strip(),
+        revision.stdout.strip(),
+    ))
 
 lean_wasm_module_repository = repository_rule(
     implementation = _native_module_repository_impl,

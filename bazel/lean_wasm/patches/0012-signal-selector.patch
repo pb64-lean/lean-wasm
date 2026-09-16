@@ -1,0 +1,11 @@
+--- a/src/Std/Async/Signal.lean
++++ b/src/Std/Async/Signal.lean
+@@ -235,7 +235,7 @@
+ def selector (s : Signal.Waiter) : Selector Unit :=
+   {
+     tryFn := do
+-      let signalWaiter : AsyncTask _ ← async s.wait
++      let signalWaiter ← s.wait
+       if ← IO.hasFinished signalWaiter then
+         return some ()
+       else

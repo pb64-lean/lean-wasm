@@ -7,22 +7,25 @@ let
   };
   pkgs = import nixpkgs { config = {}; overlays = []; };
   target = pkgs.pkgsi686Linux;
-  revision = "24bef91f9a20a45f074729e869461d374687de1c";
+  revision = "293d5d0c0c3f3dded4688b3ccd6a33939ac5102b";
   boxedValuesPatch = ./patches/0006-32bit-boxed-values.patch;
 in
 target.lean4.overrideAttrs (old: {
   pname = "lean-wasm-module-toolchain";
-  version = "4.31.0-pre-24bef91";
+  version = "4.34.0";
   src = pkgs.fetchFromGitHub {
     owner = "leanprover";
     repo = "lean4";
     rev = revision;
-    sha256 = "1fsj6zws1amgnzw8nl14iqb0gbq2l8cq5vldixgr1c9awm7ybxvn";
+    sha256 = "1avn224978ybv6a9jzmv8l04r6rvwqlqwxqdnw5yfxwhhyf4clbh";
   };
   nativeBuildInputs = [ target.cmake target.pkg-config ];
+  buildInputs = (old.buildInputs or []) ++ [ target.openssl ];
   patches = [];
   postPatch = ''
     patch -p1 < ${./patches/0010-http-duplex.patch}
+    patch -p1 < ${./patches/0011-http-upgrade.patch}
+    patch -p1 < ${./patches/0012-signal-selector.patch}
     patch -p1 < ${boxedValuesPatch}
     patch -d stage0 -p1 < ${boxedValuesPatch}
     for cmake in src/CMakeLists.txt stage0/src/CMakeLists.txt; do
@@ -37,6 +40,15 @@ target.lean4.overrideAttrs (old: {
     for source in src/runtime/thread.cpp stage0/src/runtime/thread.cpp; do
       substituteInPlace "$source" --replace-fail \
         '#ifdef LEAN_EMSCRIPTEN' '#if defined(LEAN_EMSCRIPTEN) || UINTPTR_MAX == UINT32_MAX'
+    done
+  '';
+  preConfigure = (old.preConfigure or "") + ''
+    for lean_stage_prefix in "" "STAGE0_"; do
+      cmakeFlagsArray+=(
+        "-D''${lean_stage_prefix}CMAKE_C_FLAGS=-msse2 -mfpmath=sse"
+        "-D''${lean_stage_prefix}CMAKE_CXX_FLAGS=-msse2 -mfpmath=sse"
+        "-D''${lean_stage_prefix}LEANC_EXTRA_CC_FLAGS=-msse2 -mfpmath=sse"
+      )
     done
   '';
   cmakeFlags = [
@@ -100,6 +112,12 @@ EOF
       echo "native32 invalid-input smoke returned status $invalidStatus instead of 1" >&2
       exit 1
     fi
+    cat > "$TMPDIR/LeanWasmNative32Header.c" <<'EOF'
+#include <lean/lean.h>
+int main(void) { return 0; }
+EOF
+    "$out/bin/leanc" "$TMPDIR/LeanWasmNative32Header.c" -o "$TMPDIR/lean-wasm-native32-header"
+    "$TMPDIR/lean-wasm-native32-header"
     runHook postInstallCheck
   '';
 })

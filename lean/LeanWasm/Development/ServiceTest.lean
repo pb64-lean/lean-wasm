@@ -17,6 +17,30 @@ def main : IO Unit := do
     throw <| IO.userError "invalid theorem was accepted or environment was not reused"
   let repeated ← handle { operation := "compile", source := "#check demo" }
   unless !repeated.accepted do throw <| IO.userError "source declarations leaked between requests"
+  let modern ← handle { operation := "compile", fileName := "Mode.lean", source := "module\npublic import Init\n#check Nat" }
+  unless modern.ok && modern.accepted do throw <| IO.userError (Lean.toJson modern).compress
+  let modernDoc := (← state.get).documents.find? (·.fileName == "Mode.lean")
+  unless modernDoc.any (·.snapshot.commandState.env.header.isModule) do
+    throw <| IO.userError "module header lost its module-system mode"
+  let ordinary ← handle { operation := "compile", fileName := "Mode.lean", source := "import Init\n#check Nat" }
+  unless ordinary.ok && ordinary.accepted do throw <| IO.userError (Lean.toJson ordinary).compress
+  let ordinaryDoc := (← state.get).documents.find? (·.fileName == "Mode.lean")
+  unless ordinaryDoc.any (fun doc => !doc.snapshot.commandState.env.header.isModule) do
+    throw <| IO.userError "ordinary document reused a module-system environment"
+  unless modernDoc.map (·.imports) == ordinaryDoc.map (·.imports) do
+    throw <| IO.userError "mode regression must use identical import keys"
+  let modernAgain ← handle { operation := "compile", fileName := "Mode.lean", source := "module\npublic import Init\n#check Nat" }
+  unless modernAgain.accepted && modernAgain.cachedEnvironments == ordinary.cachedEnvironments do
+    throw <| IO.userError "alternating document mode failed to reuse the matching environment"
+  let missing ← handle { operation := "compile", source := "import NotAnInstalledLibrary" }
+  unless missing.ok && !missing.accepted && missing.diagnostics.any (fun d => d.severity == "error" && d.message.contains "NotAnInstalledLibrary") do
+    throw <| IO.userError "import failure was not returned as a source diagnostic"
+  let missingCell ← handle { operation := "execute", session := "missing", source := "import NotAnInstalledLibrary" }
+  unless missingCell.ok && !missingCell.accepted && missingCell.diagnostics.any (fun d => d.severity == "error" && d.message.contains "NotAnInstalledLibrary") do
+    throw <| IO.userError "session import failure was not returned as a source diagnostic"
+  let fixedImport ← handle { operation := "compile", source := "#eval 11" }
+  unless fixedImport.ok && fixedImport.accepted && fixedImport.diagnostics.any (·.message.trimAscii.toString == "11") do
+    throw <| IO.userError "failed import stopped the next valid edit"
   let firstCell ← handle { operation := "execute", session := "left", source := "def shared := 41" }
   unless firstCell.accepted do throw <| IO.userError (Lean.toJson firstCell).compress
   let secondCell ← handle { operation := "execute", session := "left", source := "#eval shared + 1" }

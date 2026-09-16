@@ -8,12 +8,12 @@ let
   };
   pkgs = import nixpkgs { config = {}; overlays = []; };
 
-  leanRevision = "24bef91f9a20a45f074729e869461d374687de1c";
+  leanRevision = "293d5d0c0c3f3dded4688b3ccd6a33939ac5102b";
   leanSource = pkgs.fetchFromGitHub {
     owner = "leanprover";
     repo = "lean4";
     rev = leanRevision;
-    sha256 = "1fsj6zws1amgnzw8nl14iqb0gbq2l8cq5vldixgr1c9awm7ybxvn";
+    sha256 = "1avn224978ybv6a9jzmv8l04r6rvwqlqwxqdnw5yfxwhhyf4clbh";
   };
   libuvSource = pkgs.fetchurl {
     url = "https://github.com/libuv/libuv/archive/refs/tags/v1.48.0.tar.gz";
@@ -28,7 +28,7 @@ let
     } else null;
   in pkgs.stdenvNoCC.mkDerivation {
   pname = "lean-wasm-runtime" + pkgs.lib.optionalString threaded "-threaded" + pkgs.lib.optionalString compiler "-compiler";
-  version = "4.31.0-pre-${builtins.substring 0 7 leanRevision}";
+  version = "4.34.0";
   dontUnpack = true;
   dontConfigure = true;
   strictDeps = true;
@@ -54,12 +54,15 @@ let
     patch -d source -p1 < ${./patches/0005-wasm-erased-argument-abi.patch}
 
     patch -d source -p1 < ${./patches/0010-http-duplex.patch}
+    patch -d source -p1 < ${./patches/0011-http-upgrade.patch}
+    patch -d source -p1 < ${./patches/0012-signal-selector.patch}
 
     ${pkgs.lib.optionalString patchedRuntime ''
       patch -d source -p1 < ${./patches/0006-32bit-boxed-values.patch}
       patch -d source -p1 < ${./patches/0007-emscripten-async-timers.patch}
       patch -d source -p1 < ${./patches/0008-byte-array-copy-bool-abi.patch}
       patch -d source -p1 < ${./patches/0009-emscripten-native-io-errors.patch}
+      patch -d source -p1 < ${./patches/0013-emscripten-compact-libraries.patch}
     ''}${pkgs.lib.optionalString compiler ''
       substituteInPlace source/src/CMakeLists.txt \
         --replace-fail 'set(GIT_SHA1 "")' 'set(GIT_SHA1 "${leanRevision}")'
@@ -82,7 +85,7 @@ let
 
     host_version="$(${hostLean}/bin/lean --version)"
     case "$host_version" in
-      *24bef91f9a20a45f074729e869461d374687de1c*) ;;
+      *293d5d0c0c3f3dded4688b3ccd6a33939ac5102b*) ;;
       *)
         echo "host Lean must be exact revision ${leanRevision}; got: $host_version" >&2
         exit 1

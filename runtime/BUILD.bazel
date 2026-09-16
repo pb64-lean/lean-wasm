@@ -24,6 +24,7 @@ RUNTIME_SRCS = [
     "index.mts",
     "loader.mts",
     "manifest.mts",
+    "module-artifacts.mts",
     "packet.mts",
     "runtime-worker.mts",
     "scope.mts",

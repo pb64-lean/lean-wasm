@@ -125,9 +125,10 @@ identity, and remain loaded for the main runtime's lifetime.
 
 `lean_wasm_compiler_binary` adds the Lean compiler/interpreter service,
 revision-checked module loading, a virtual filesystem, and dynamic linking.
-The `module_data` extension builds matching 32-bit, GMP-disabled `.olean` and
-`.ir` files; `lean_wasm_module_bundle` packages selected files for browser
-loading. AOT applications ship neither artifact type. See the
+The `module_data` extension builds matching 32-bit, GMP-disabled `.olean`,
+`.olean.server`, `.olean.private`, `.ir.sig`, and `.ir` files.
+`lean_wasm_module_bundle` packages complete module sets for browser loading.
+AOT applications ship none of these artifacts. See the
 [compiler build](../../lean/LeanWasm/Development/BUILD.bazel).
 
 Threaded, dynamic, and development deployments require a worker and
@@ -137,3 +138,22 @@ cross-origin isolation, normally provided by these response headers:
 Cross-Origin-Opener-Policy: same-origin
 Cross-Origin-Embedder-Policy: require-corp
 ```
+
+Compiler-hosted user packages use `lean_wasm_module_library` with an explicit
+`module_toolchain` from a `lean_wasm.module_data` repository (`:toolchain`). This
+compiles Lean sources with the matching 32-bit, non-GMP compiler,
+including generated sources and dependencies, independently of the host-native
+application build. `lean_wasm_module_bundle` accepts these libraries directly.
+
+To distribute compiled inputs for reuse, export the library's `module_data` and
+`cache_manifest` output groups together. `lean_wasm_module_cache` restores those
+artifacts using their repository-relative `strip_prefix` and exact `lean_revision`;
+it checks layout metadata and every artifact's content hash before another source
+library can import them. Ordinary host-native `lean_library` outputs are not module
+cache inputs. The development example compiles a package with Unicode module
+names, imports it through its cache, and evaluates a dependent package in-browser.
+
+Legacy sources without a `module` declaration retain their ordinary Lean semantics.
+Their four empty sidecar placeholders travel through the cache and are omitted
+when mounting; module-system sources carry all five nonempty artifacts. As in Lean
+itself, a module-system source cannot import a legacy source.

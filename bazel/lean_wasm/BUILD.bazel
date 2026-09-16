@@ -24,4 +24,7 @@ exports_files([
     "patches/0008-byte-array-copy-bool-abi.patch",
     "patches/0009-emscripten-native-io-errors.patch",
     "patches/0010-http-duplex.patch",
+    "patches/0011-http-upgrade.patch",
+    "patches/0012-signal-selector.patch",
+    "patches/0013-emscripten-compact-libraries.patch",
 ])

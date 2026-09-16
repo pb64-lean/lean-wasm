@@ -26,30 +26,30 @@ seconds. The client deadline defaults to two minutes and is configurable.
 ## Module compatibility
 
 The compiler runtime and module files must use the same Lean commit and 32-bit
-object layout. The build therefore produces non-GMP wasm32-compatible `.olean`
-and `.ir` files with a matching native 32-bit Lean toolchain. Installed 64-bit
-Lean artifacts cannot replace them.
+object layout. The build produces non-GMP wasm32-compatible module artifacts
+with a matching native 32-bit Lean toolchain. Installed 64-bit Lean artifacts
+cannot replace them.
 
-`lean_wasm_module_bundle` packages paired module files into bounded compressed
-packs. The client verifies the pack manifest and digest before mounting the files
-in Emscripten's virtual filesystem. Additional packages, import modes, or Lean
-revisions require matching bundles and linked initializer or interpreter support.
+`lean_wasm_module_library` compiles user packages for the interpreter;
+`lean_wasm_module_bundle` packages complete module sets into compressed packs.
+The client verifies their manifests and digests before mounting them in the
+virtual filesystem. See the [Bazel guide](../bazel/lean_wasm/README.md) for source
+and cached package dependencies.
 
 ## Service model and limits
 
-`LeanWasm.Development.Service` exposes initialization, compilation, status,
-reset, and disposal through a `String -> IO String` dispatcher. The TypeScript
-client runs it through the worker transport. Each request compiles a complete
-source document against an imported environment; declarations from one request
-do not enter the next. The service retains at most four import sets.
+`DevelopmentCompilerClient.compile` replaces a named document and reuses unchanged
+command snapshots. `execute` retains successful cells in a named session; executed
+I/O is not rolled back on an error. `closeDocument` and `closeSession` release that
+state. `reset` drops all documents and sessions. Imported environments remain
+cached until the worker is disposed.
 
 Source-size, recursion, heartbeat, and wall-clock limits bound normal requests.
 Because metaprograms may ignore cooperative cancellation, a timeout stops the
 worker and requires a new compiler instance.
 
-This profile is a compiler service rather than a full IDE. It does not implement
-incremental documents, the Lean language-server protocol, package discovery,
-persistent package caching, or a browser package manager. Native processes,
+This profile does not implement the Lean language-server protocol, package
+discovery, persistent browser package caching, or a browser package manager. Native processes,
 unrestricted sockets, and host-filesystem access are unavailable. Imported
 metaprograms can use only facilities linked into the compiler and exposed by its
 browser host.

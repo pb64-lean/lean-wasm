@@ -5,6 +5,7 @@ import { gzipSync } from "node:zlib";
 import {
   decodeDevelopmentModulePack,
   DEVELOPMENT_PROTOCOL,
+  DEVELOPMENT_MODULE_PACK_SCHEMA,
   DevelopmentCompilerClient,
   DevelopmentRuntimeError,
   loadDevelopmentModulePack,
@@ -23,21 +24,28 @@ interface BuiltPack {
   readonly compressed: Uint8Array<ArrayBuffer>;
 }
 
-function buildPack(contents: Readonly<Record<string, string>>, revisionValue = revision): BuiltPack {
+function buildPack(contents: Readonly<Record<string, string | Uint8Array>>, revisionValue = revision, legacyModules: readonly string[] = []): BuiltPack {
   const files = Object.entries(contents)
-    .sort(([left], [right]) => left.localeCompare(right, "en"));
+    .sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0);
   let offset = 0;
   const entries = files.map(([path, value]) => {
-    const bytes = encoder.encode(value);
+    const bytes = typeof value === "string" ? new Uint8Array(84 + encoder.encode(value).byteLength) : value;
+    if (typeof value === "string") {
+      bytes.set(encoder.encode("olean"));
+      bytes[5] = 2;
+      bytes.set(encoder.encode(revisionValue), 40);
+      bytes.set(encoder.encode(value), 84);
+    }
     const entry = { path, offset, size: bytes.byteLength, bytes };
     offset += bytes.byteLength;
     return entry;
   });
   const header = encoder.encode(JSON.stringify({
-    schemaVersion: 1,
+    schemaVersion: DEVELOPMENT_MODULE_PACK_SCHEMA,
     revision: revisionValue,
     wordBits: 32,
     useGmp: false,
+    legacyModules,
     files: entries.map(({ path, offset: entryOffset, size }) => ({ path, offset: entryOffset, size })),
   }));
   const raw = new Uint8Array(4 + header.byteLength + offset);
@@ -48,7 +56,7 @@ function buildPack(contents: Readonly<Record<string, string>>, revisionValue = r
   const modules = files.filter(([path]) => path.endsWith(".olean")).length;
   return {
     manifest: {
-      schemaVersion: 1,
+      schemaVersion: DEVELOPMENT_MODULE_PACK_SCHEMA,
       revision: revisionValue,
       wordBits: 32,
       useGmp: false,
@@ -64,15 +72,21 @@ function buildPack(contents: Readonly<Record<string, string>>, revisionValue = r
 
 const validFiles = {
   "Init/Prelude.ir": "ir-data",
+  "Init/Prelude.ir.sig": "ir-signature",
   "Init/Prelude.olean": "olean-data",
+  "Init/Prelude.olean.private": "private-data",
+  "Init/Prelude.olean.server": "server-data",
 };
 
-test("development module packs authenticate, validate, and mount paired Lean artifacts", async () => {
+test("development module packs authenticate, validate, and mount complete Lean module artifacts", async () => {
   const built = buildPack(validFiles);
   const pack = await decodeDevelopmentModulePack(built.manifest, built.compressed, { expectedRevision: revision });
   assert.deepEqual(pack.files, [
-    { path: "Init/Prelude.ir", size: 7 },
-    { path: "Init/Prelude.olean", size: 10 },
+    { path: "Init/Prelude.ir", size: 91 },
+    { path: "Init/Prelude.ir.sig", size: 96 },
+    { path: "Init/Prelude.olean", size: 94 },
+    { path: "Init/Prelude.olean.private", size: 96 },
+    { path: "Init/Prelude.olean.server", size: 95 },
   ]);
   assert.equal("contents" in pack.files[0]!, false);
 
@@ -81,13 +95,16 @@ test("development module packs authenticate, validate, and mount paired Lean art
   const module = {
     FS: {
       mkdirTree: (path: string) => { directories.push(path); },
-      writeFile: (path: string, bytes: Uint8Array) => { writes.set(path, decoder.decode(bytes)); },
+      writeFile: (path: string, bytes: Uint8Array) => { writes.set(path, decoder.decode(bytes.subarray(84))); },
     },
   } as unknown as EmscriptenLeanWasmModule;
   await prepareDevelopmentModulePacks([pack], { libraryRoot: "/lean" })(module);
   assert.ok(directories.includes("/lean/lib/lean"));
   assert.equal(writes.get("/lean/lib/lean/Init/Prelude.ir"), "ir-data");
   assert.equal(writes.get("/lean/lib/lean/Init/Prelude.olean"), "olean-data");
+  assert.equal(writes.get("/lean/lib/lean/Init/Prelude.ir.sig"), "ir-signature");
+  assert.equal(writes.get("/lean/lib/lean/Init/Prelude.olean.private"), "private-data");
+  assert.equal(writes.get("/lean/lib/lean/Init/Prelude.olean.server"), "server-data");
 
   const damaged = Uint8Array.from(built.compressed);
   damaged[damaged.length - 1]! ^= 1;
@@ -97,14 +114,21 @@ test("development module packs authenticate, validate, and mount paired Lean art
   );
 });
 
-test("development module packs reject traversal, unpaired files, mixed revisions, and duplicate mounts", async () => {
-  const traversal = buildPack({ "../Bad.ir": "a", "../Bad.olean": "b" });
+test("development module packs reject traversal, incomplete modules, mixed revisions, and duplicate mounts", async () => {
+  const traversal = buildPack(Object.fromEntries(Object.entries(validFiles).map(([path, value]) => [path.replace("Init/Prelude", "../Bad"), value])));
   await assert.rejects(
     () => decodeDevelopmentModulePack(traversal.manifest, traversal.compressed),
     /invalid module path/,
   );
-  const unpaired = buildPack({ "Only.olean": "olean", "Other.ir": "ir" });
-  await assert.rejects(() => decodeDevelopmentModulePack(unpaired.manifest, unpaired.compressed), /no paired artifact/);
+  for (const missing of Object.keys(validFiles)) {
+    const incomplete = buildPack(Object.fromEntries(Object.entries(validFiles).filter(([path]) => path !== missing)));
+    await assert.rejects(() => decodeDevelopmentModulePack(incomplete.manifest, incomplete.compressed), /file count/, missing);
+  }
+  const orphaned = buildPack(Object.fromEntries(Object.entries(validFiles).map(([path, value]) =>
+    [path.endsWith(".ir.sig") ? "Other.ir.sig" : path, value])));
+  await assert.rejects(() => decodeDevelopmentModulePack(orphaned.manifest, orphaned.compressed), /missing module artifact/);
+  const legacy = buildPack(validFiles);
+  await assert.rejects(() => decodeDevelopmentModulePack({...legacy.manifest, schemaVersion: 1}, legacy.compressed), /unsupported module pack schema/);
 
   const firstBuilt = buildPack(validFiles);
   const secondBuilt = buildPack(validFiles, "b".repeat(40));
@@ -290,4 +314,20 @@ test("compiler deadlines and explicit disposal immediately terminate work and re
   await assert.rejects(pending, /disposed|closed/i);
   assert.equal(stopped.closed, true);
   assert.equal(stoppedWorker.terminated, true);
+});
+
+test("module artifacts validate their own revision and require explicit legacy metadata", async () => {
+  const wrongRevision = new Uint8Array(84);
+  wrongRevision.set(encoder.encode("olean")); wrongRevision[5] = 2;
+  wrongRevision.set(encoder.encode("b".repeat(40)), 40);
+  const mixed = buildPack({...validFiles, "Init/Prelude.ir.sig": wrongRevision});
+  await assert.rejects(decodeDevelopmentModulePack(mixed.manifest, mixed.compressed), /serialized module revision mismatch/);
+  const legacyFiles = Object.fromEntries(Object.entries(validFiles).map(([path, value]) => [path, path.endsWith(".olean") ? value : new Uint8Array()]));
+  const damaged = buildPack(legacyFiles);
+  await assert.rejects(decodeDevelopmentModulePack(damaged.manifest, damaged.compressed), /disagree with compiled legacy\/module metadata/);
+  const legacy = buildPack(legacyFiles, revision, ["Init/Prelude"]);
+  const pack = await decodeDevelopmentModulePack(legacy.manifest, legacy.compressed);
+  const paths: string[] = [];
+  pack.mount({FS: {mkdirTree() {}, writeFile(path: string) { paths.push(path); }}} as unknown as EmscriptenLeanWasmModule);
+  assert.deepEqual(paths, ["/lean/lib/lean/Init/Prelude.olean"]);
 });

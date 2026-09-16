@@ -1,3 +1,4 @@
+import { DEVELOPMENT_MODULE_PACK_SCHEMA, moduleArtifactBase, moduleArtifactSuffixes, moduleArtifactHeaderError } from "./module-artifacts.mjs";
 import { abortReason } from "./errors.mjs";
 import type {
   EmscriptenLeanWasmModule,
@@ -15,11 +16,10 @@ import type { WorkerGlobalEndpoint } from "./worker-transport.mjs";
 import { browserWorkerTransport, workerGlobalTransport } from "./worker-transport.mjs";
 
 export const DEVELOPMENT_PROTOCOL = "lean-wasm/development/1" as const;
-export const DEVELOPMENT_MODULE_PACK_SCHEMA = 1 as const;
+export { DEVELOPMENT_MODULE_PACK_SCHEMA } from "./module-artifacts.mjs";
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
-const modulePathPattern = /^(?:[A-Za-z_][A-Za-z0-9_]*\/)*[A-Za-z_][A-Za-z0-9_]*\.(?:olean|ir)$/;
 
 export interface DevelopmentModulePackManifest {
   readonly schemaVersion: typeof DEVELOPMENT_MODULE_PACK_SCHEMA;
@@ -170,7 +170,7 @@ export function validateDevelopmentModulePackManifest(
   if (!/^[0-9a-f]{64}$/.test(sha256)) {
     throw new DevelopmentRuntimeError("pack", "module pack SHA-256 must contain 64 hexadecimal characters");
   }
-  const modules = boundedInteger(input.modules, "module pack manifest.modules", Math.floor(resolved.maxFiles / 2));
+  const modules = boundedInteger(input.modules, "module pack manifest.modules", Math.floor(resolved.maxFiles / moduleArtifactSuffixes.length));
   return Object.freeze({
     schemaVersion: DEVELOPMENT_MODULE_PACK_SCHEMA,
     revision, wordBits: 32, useGmp: false, file, bytes, uncompressedBytes, sha256, modules,
@@ -260,12 +260,12 @@ function parsePackFiles(
   let headerValue: unknown;
   try { headerValue = parseStrictJson(decoder.decode(raw.subarray(4, 4 + headerLength))); }
   catch (cause) { throw new DevelopmentRuntimeError("pack", "module pack header is not strict UTF-8 JSON", { cause }); }
-  const header = exactObject(headerValue, "module pack header", ["schemaVersion", "revision", "wordBits", "useGmp", "files"]);
+  const header = exactObject(headerValue, "module pack header", ["schemaVersion", "revision", "wordBits", "useGmp", "files", "legacyModules"]);
   if (header.schemaVersion !== manifest.schemaVersion || header.revision !== manifest.revision ||
       header.wordBits !== manifest.wordBits || header.useGmp !== manifest.useGmp) {
     throw new DevelopmentRuntimeError("pack", "module pack header does not match its authenticated manifest");
   }
-  if (!Array.isArray(header.files) || header.files.length > resolved.maxFiles || header.files.length !== manifest.modules * 2) {
+  if (!Array.isArray(header.files) || header.files.length > resolved.maxFiles || header.files.length !== manifest.modules * moduleArtifactSuffixes.length) {
     throw new DevelopmentRuntimeError("pack", "module pack file count does not match its manifest");
   }
   const entries: HeaderEntry[] = [];
@@ -275,9 +275,9 @@ function parsePackFiles(
   for (let index = 0; index < header.files.length; index += 1) {
     const input = exactObject(header.files[index], `module pack header.files[${index}]`, ["path", "offset", "size"]);
     const path = nonemptyText(input.path, `module pack header.files[${index}].path`, 4096);
-    if (!modulePathPattern.test(path)) throw new DevelopmentRuntimeError("pack", `invalid module path ${path}`);
+    if (moduleArtifactBase(path) === undefined) throw new DevelopmentRuntimeError("pack", `invalid module path ${path}`);
     if (paths.has(path)) throw new DevelopmentRuntimeError("pack", `duplicate module path ${path}`);
-    if (priorPath !== "" && priorPath.localeCompare(path, "en") >= 0) {
+    if (priorPath !== "" && priorPath >= path) {
       throw new DevelopmentRuntimeError("pack", "module pack paths are not in canonical order");
     }
     paths.add(path);
@@ -287,19 +287,43 @@ function parsePackFiles(
     if (offset !== expectedOffset || size > raw.byteLength - 4 - headerLength - offset) {
       throw new DevelopmentRuntimeError("pack", "module pack entries overlap, have gaps, or exceed the payload");
     }
+    const contents = raw.subarray(4 + headerLength + offset, 4 + headerLength + offset + size);
+    if (size !== 0 || path.endsWith(".olean")) {
+      const error = moduleArtifactHeaderError(contents, manifest.revision);
+      if (error) throw new DevelopmentRuntimeError("pack", `${error}: ${path}`);
+    }
     expectedOffset += size;
     entries.push({ path, offset, size });
   }
   if (expectedOffset !== raw.byteLength - 4 - headerLength) {
     throw new DevelopmentRuntimeError("pack", "module pack payload contains unclaimed bytes");
   }
-  let oleanCount = 0;
-  for (const path of paths) {
-    const pair = path.endsWith(".olean") ? `${path.slice(0, -6)}.ir` : `${path.slice(0, -3)}.olean`;
-    if (!paths.has(pair)) throw new DevelopmentRuntimeError("pack", `module ${path} has no paired artifact ${pair}`);
-    if (path.endsWith(".olean")) oleanCount += 1;
+  const modules = new Set([...paths].map(path => moduleArtifactBase(path)!));
+  if (!Array.isArray(header.legacyModules) || header.legacyModules.some(name => typeof name !== "string" || !modules.has(name)) ||
+      new Set(header.legacyModules).size !== header.legacyModules.length) {
+    throw new DevelopmentRuntimeError("pack", "invalid legacy module metadata");
   }
-  if (oleanCount !== manifest.modules) throw new DevelopmentRuntimeError("pack", "module count is inconsistent");
+  const legacyModules = new Set(header.legacyModules as string[]);
+  const sidecarSizes = new Map<string, number[]>();
+  for (const entry of entries) {
+    if (!entry.path.endsWith(".olean")) {
+      const name = moduleArtifactBase(entry.path)!;
+      const sizes = sidecarSizes.get(name) ?? [];
+      sizes.push(entry.size);
+      sidecarSizes.set(name, sizes);
+    }
+  }
+  for (const module of modules) {
+    for (const suffix of moduleArtifactSuffixes) {
+      const path = module + suffix;
+      if (!paths.has(path)) throw new DevelopmentRuntimeError("pack", `missing module artifact ${path}`);
+    }
+    const sizes = sidecarSizes.get(module) ?? [];
+    if (sizes.some(size => legacyModules.has(module) ? size !== 0 : size === 0)) {
+      throw new DevelopmentRuntimeError("pack", `module sidecars disagree with compiled legacy/module metadata: ${module}`);
+    }
+  }
+  if (modules.size !== manifest.modules) throw new DevelopmentRuntimeError("pack", "module count is inconsistent");
   const payloadStart = 4 + headerLength;
   return Object.freeze(entries.map(entry => Object.freeze({
     path: entry.path,
@@ -331,6 +355,9 @@ export class DevelopmentModulePack {
     const destinationRoot = `${root}/lib/lean`;
     fs.mkdirTree(destinationRoot);
     for (const file of this.#stored) {
+      // Source rules represent absent legacy sidecars with empty outputs. Lean
+      // must see those files as absent, rather than try to import empty data.
+      if (file.size === 0) continue;
       const slash = file.path.lastIndexOf("/");
       if (slash >= 0) fs.mkdirTree(`${destinationRoot}/${file.path.slice(0, slash)}`);
       fs.writeFile(`${destinationRoot}/${file.path}`, Uint8Array.from(file.contents));
@@ -410,7 +437,7 @@ function validateLibraryRoot(value: string): string {
   return value === "/" ? "" : value;
 }
 
-/** Build the loader callback that mounts authenticated `.olean`/`.ir` data before Lean initializes. */
+/** Build the loader callback that mounts authenticated Lean module data before Lean initializes. */
 export function prepareDevelopmentModulePacks(
   packs: readonly DevelopmentModulePack[],
   options: { readonly libraryRoot?: string } = {},
