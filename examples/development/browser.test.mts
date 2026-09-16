@@ -8,7 +8,7 @@ import { serveStatic } from "../../testing/static-server.mjs";
 async function waitForStatus(page: Page, expected: string, timeout = 30000): Promise<void> {
   const deadline = Date.now() + timeout;
   for (;;) {
-    const actual = await page.locator("#status").innerText();
+    const actual = await page.locator("#status").innerText({ timeout: Math.max(1, deadline - Date.now()) });
     if (actual === expected) return;
     if (Date.now() >= deadline || actual === "Compiler unavailable" || actual === "Compiler stopped" ||
         (expected === "Accepted" && actual === "Rejected")) {
@@ -18,7 +18,8 @@ async function waitForStatus(page: Page, expected: string, timeout = 30000): Pro
   }
 }
 
-for (const engine of ["chromium", "firefox", "webkit"] as const) test(`${engine}: resident Lean documents and sessions`, { timeout: 600000 }, async () => {
+for (const engine of ["chromium", "firefox", "webkit"] as const) {
+test(`${engine}: resident Lean documents and sessions`, { timeout: 600000 }, async () => {
   const server = await serveStatic(new URL("./site/", import.meta.url), { crossOriginIsolated: true });
   const tools = await browserTools();
   const browser = await tools[engine].launch();
@@ -89,7 +90,7 @@ for (const engine of ["chromium", "firefox", "webkit"] as const) test(`${engine}
     await setTimeout(500);
     assert.equal(await page.locator("#status").innerText(), "Checking…");
     await page.locator("#stop").click();
-    assert.equal(await page.locator("#status").innerText(), "Stopped");
+    await waitForStatus(page, "Stopped");
     assert.equal(await page.locator("#compile").isDisabled(), true);
 
     await page.goto(`${server.origin}/examples/development/?libraries=user`);
@@ -108,7 +109,25 @@ for (const engine of ["chromium", "firefox", "webkit"] as const) test(`${engine}
     await waitForStatus(page, "Accepted", 120000);
     assert.match(await page.locator("#diagnostics").innerText(), /73/);
     await page.locator("#stop").click();
+    await waitForStatus(page, "Stopped");
 
+    assert.deepEqual(errors, []);
+  } finally {
+    await browser.close();
+    await server.close();
+  }
+});
+
+// A separate browser keeps the documented non-yielding termination defect from
+// contaminating full compiler import/evaluation acceptance.
+test(`${engine}: full Lean compiler imports, macros, and compacted data`, { timeout: 360000 }, async () => {
+  const server = await serveStatic(new URL("./site/", import.meta.url), { crossOriginIsolated: true });
+  const tools = await browserTools();
+  const browser = await tools[engine].launch();
+  try {
+    const page = await browser.newPage();
+    const errors: string[] = [];
+    page.on("pageerror", error => errors.push(error.message));
     await page.goto(`${server.origin}/examples/development/?libraries=full`);
     await waitForStatus(page, "Ready", 180000);
     await page.locator("#source").fill('import Lean\nmacro "browser_rfl" : tactic => `(tactic| rfl)\ntheorem reflection (n : Nat) : n = n := by browser_rfl\n#eval (Lean.mkConst ``Nat).isConst');
@@ -134,9 +153,67 @@ unsafe def persistClosure : IO Unit := do
     await waitForStatus(page, "Rejected", 120000);
     assert.match(await page.locator("#diagnostics").innerText(), /closure function pointer does not belong to any loaded library/);
     await page.locator("#stop").click();
+    await waitForStatus(page, "Stopped");
     assert.deepEqual(errors, []);
   } finally {
     await browser.close();
     await server.close();
   }
 });
+
+test(`${engine}: direct termination of non-yielding Wasm follows browser support`, { timeout: 30000 }, async context => {
+  const server = await serveStatic(new URL("./site/", import.meta.url), { crossOriginIsolated: true });
+  const tools = await browserTools();
+  const browser = await tools[engine].launch();
+  try {
+    const page = await browser.newPage();
+    await page.route("**/termination-probe", route => route.fulfill({
+      contentType: "text/html", body: "<!doctype html><title>Worker termination probe</title>",
+      headers: { "Cross-Origin-Opener-Policy": "same-origin", "Cross-Origin-Embedder-Policy": "require-corp" },
+    }));
+    await page.goto(`${server.origin}/termination-probe`);
+    const stopped = await page.evaluate(async () => {
+      const memory = new WebAssembly.Memory({ initial: 1, maximum: 1, shared: true });
+      const words = new Int32Array(memory.buffer);
+      const text = (value: string): number[] => [value.length, ...new TextEncoder().encode(value)];
+      const section = (id: number, bytes: number[]): number[] => [id, bytes.length, ...bytes];
+      // A tight Wasm loop increments memory[1]; memory[0] is an explicit probe
+      // cleanup flag, set only after observing whether termination worked.
+      const body = [0, 3, 0x40, 0x41, 4, 0x41, 1, 0xfe, 0x1e, 2, 0, 0x1a,
+        0x41, 0, 0xfe, 0x10, 2, 0, 0x45, 0x0d, 0, 0x0b, 0x0b];
+      const bytes = [0, 97, 115, 109, 1, 0, 0, 0,
+        ...section(1, [1, 0x60, 0, 0]),
+        ...section(2, [1, ...text("env"), ...text("memory"), 2, 3, 1, 1]),
+        ...section(3, [1, 0]), ...section(7, [1, ...text("run"), 0, 0]),
+        ...section(10, [1, body.length, ...body])];
+      const childUrl = URL.createObjectURL(new Blob([`onmessage = async ({data: memory}) => {
+        const {instance} = await WebAssembly.instantiate(new Uint8Array(${JSON.stringify(bytes)}), {env:{memory}});
+        postMessage("started"); instance.exports.run();
+      };`], { type: "text/javascript" }));
+      const owner = new Worker(childUrl);
+      try {
+        await new Promise<void>((resolve, reject) => {
+          owner.onmessage = () => resolve(); owner.onerror = event => reject(new Error(event.message));
+          owner.postMessage(memory);
+        });
+        while (Atomics.load(words, 1) === 0) await new Promise<void>(resolve => globalThis.setTimeout(resolve, 1));
+        owner.terminate();
+        await new Promise<void>(resolve => globalThis.setTimeout(resolve, 100));
+        const before = Atomics.load(words, 1);
+        await new Promise<void>(resolve => globalThis.setTimeout(resolve, 100));
+        return Atomics.load(words, 1) === before;
+      } finally {
+        Atomics.store(words, 0, 1);
+        owner.terminate(); URL.revokeObjectURL(childUrl);
+      }
+    });
+    if (!stopped && (engine === "webkit" || engine === "chromium")) {
+      context.todo(`${engine}: direct Worker.terminate can leave non-yielding Wasm active; the test explicitly releases its loop`);
+    }
+    assert.equal(stopped, true, "a directly terminated Wasm worker continued modifying shared memory");
+  } finally {
+    await browser.close();
+    await server.close();
+  }
+});
+}

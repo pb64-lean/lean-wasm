@@ -13,6 +13,7 @@ import { ResourceScope } from "./scope.mjs";
 import { installRuntimeWorker } from "./runtime-worker.mjs";
 import { WorkerClient } from "./worker-client.mjs";
 import type { WorkerGlobalEndpoint } from "./worker-transport.mjs";
+import { createBrokeredWorkerConstructor } from "./worker-broker.mjs";
 import { browserWorkerTransport, workerGlobalTransport } from "./worker-transport.mjs";
 
 export const DEVELOPMENT_PROTOCOL = "lean-wasm/development/1" as const;
@@ -585,18 +586,19 @@ function serviceRequest(operation: string, fields: Record<string, unknown> = {})
   }));
 }
 
-/** Typed client for the dedicated compiler worker. A deadline breach always terminates the worker. */
+/** Typed compiler client. Deadlines request hard worker termination; browser support varies. */
 export class DevelopmentCompilerClient {
-  readonly #worker: Worker;
   readonly #client: WorkerClient;
   readonly #libraryRoot: string;
   readonly #defaultDeadline: number;
   #initialization?: Promise<DevelopmentResponse>;
   #tail: Promise<void> = Promise.resolve();
   #closed = false;
+  #terminated = false;
+  #activeRequests = 0;
+  #disposal?: Promise<void>;
 
-  private constructor(worker: Worker, client: WorkerClient, libraryRoot: string, defaultDeadline: number) {
-    this.#worker = worker;
+  private constructor(client: WorkerClient, libraryRoot: string, defaultDeadline: number) {
     this.#client = client;
     this.#libraryRoot = libraryRoot;
     this.#defaultDeadline = defaultDeadline;
@@ -622,6 +624,7 @@ export class DevelopmentCompilerClient {
         absoluteUrl(value, `moduleManifestUrls[${index}]`))),
       libraryRoot,
     };
+    const transport = browserWorkerTransport(worker);
     const ready = new Promise<DevelopmentWorkerReady>((resolve, reject) => {
       let timer: ReturnType<typeof setTimeout>;
       const cleanup = (): void => {
@@ -661,18 +664,20 @@ export class DevelopmentCompilerClient {
       worker.addEventListener("messageerror", malformed);
       timer = setTimeout(() => {
         cleanup();
-        worker.terminate();
+        transport.terminate?.();
         reject(new DevelopmentRuntimeError("deadline", "compiler worker initialization exceeded its deadline"));
       }, initializationDeadline);
-      worker.postMessage(initialization);
+      try { worker.postMessage(initialization); }
+      catch (error) { cleanup(); reject(error); }
     });
-    try { await ready; }
-    catch (error) { try { worker.terminate(); } catch {} throw error; }
-    const client = new WorkerClient(browserWorkerTransport(worker), {
-      maxMessageBytes: options.maxMessageBytes,
-      ownWorker: true,
-    });
-    return new DevelopmentCompilerClient(worker, client, libraryRoot, defaultDeadline);
+    try {
+      await ready;
+      const client = new WorkerClient(transport, {
+        maxMessageBytes: options.maxMessageBytes,
+        ownWorker: true,
+      });
+      return new DevelopmentCompilerClient(client, libraryRoot, defaultDeadline);
+    } catch (error) { try { transport.terminate?.(); } catch {} throw error; }
   }
 
   get closed(): boolean { return this.#closed; }
@@ -749,8 +754,21 @@ export class DevelopmentCompilerClient {
   }
 
   dispose(): Promise<void> {
-    this.#terminate();
-    return Promise.resolve();
+    if (this.#disposal !== undefined) return this.#disposal;
+    if (this.#closed) return Promise.resolve();
+    this.#closed = true;
+    if (this.#activeRequests !== 0) {
+      this.#terminate();
+      return Promise.resolve();
+    }
+    // Idle runtimes can release their task manager and nested pthreads before
+    // terminating the worker. Never wait indefinitely for an unresponsive host.
+    this.#disposal = new Promise<void>(resolve => {
+      const finish = (): void => { clearTimeout(timer); this.#terminate(); resolve(); };
+      const timer = setTimeout(finish, 1000);
+      void this.#client.call("dispose", new Uint8Array()).then(finish, finish);
+    });
+    return this.#disposal;
   }
 
   #schedule<Result>(operation: () => Promise<Result>): Promise<Result> {
@@ -761,6 +779,7 @@ export class DevelopmentCompilerClient {
 
   #request(body: Uint8Array, timeout: number): Promise<DevelopmentResponse> {
     if (this.#closed) return Promise.reject(new DevelopmentRuntimeError("disposed", "compiler worker is closed"));
+    this.#activeRequests += 1;
     return new Promise<DevelopmentResponse>((resolve, reject) => {
       const timer = setTimeout(() => {
         const error = new DevelopmentRuntimeError("deadline", `compiler command exceeded ${timeout} milliseconds`);
@@ -779,15 +798,14 @@ export class DevelopmentCompilerClient {
         clearTimeout(timer);
         reject(error);
       });
-    });
+    }).finally(() => { this.#activeRequests -= 1; });
   }
 
   #terminate(): void {
-    if (this.#closed) return;
     this.#closed = true;
+    if (this.#terminated) return;
+    this.#terminated = true;
     this.#client.dispose();
-    // Also terminate when transport setup failed before WorkerClient took ownership.
-    try { this.#worker.terminate(); } catch {}
   }
 }
 
@@ -880,7 +898,10 @@ export async function installDevelopmentCompilerWorker(
       fetch: options.fetch,
       signal: options.signal,
       importModule: options.importModule,
-      moduleOptions: options.moduleOptions,
+      moduleOptions: {
+        ...options.moduleOptions,
+        pthreadWorkerConstructor: createBrokeredWorkerConstructor(endpoint),
+      },
       maxGlueBytes: options.maxGlueBytes ?? 256 * 1024 * 1024,
       maxWasmBytes: options.maxWasmBytes,
       maxInputBytes: options.maxInputBytes,

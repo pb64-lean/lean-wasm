@@ -107,19 +107,22 @@ clear.addEventListener("click", () => {
   });
 });
 
-stop.addEventListener("click", () => {
-  generation += 1;
-  client?.dispose();
+stop.addEventListener("click", async () => {
+  const version = ++generation;
+  const closing = client?.dispose();
   client = undefined;
-  status.textContent = "Stopped";
+  status.textContent = "Stopping…";
   compile.disabled = true;
   clear.disabled = true;
   reset.disabled = false;
   stop.disabled = true;
+  await closing;
+  if (version === generation) status.textContent = "Stopped";
 });
 
-reset.addEventListener("click", () => {
-  client?.dispose();
+reset.addEventListener("click", async () => {
+  reset.disabled = true;
+  await client?.dispose();
   client = undefined;
   output.textContent = "";
   void start();

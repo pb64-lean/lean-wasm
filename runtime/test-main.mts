@@ -13,6 +13,7 @@ import "./manifest.test.mjs";
 import "./scope.test.mjs";
 import "./sha256.test.mjs";
 import "./worker.test.mjs";
+import "./worker-broker.test.mjs";
 
 import "./file-capability.test.mjs";
 import "./subscriptions.test.mjs";

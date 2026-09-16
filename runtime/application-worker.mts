@@ -14,6 +14,7 @@ import { ResourceScope } from "./scope.mjs";
 import { hasUnpairedUtf16Surrogate } from "./strict-json.mjs";
 import { WorkerClient } from "./worker-client.mjs";
 import { WorkerHost } from "./worker-host.mjs";
+import { createBrokeredWorkerConstructor } from "./worker-broker.mjs";
 import { browserWorkerTransport, workerGlobalTransport } from "./worker-transport.mjs";
 import type { WorkerGlobalEndpoint } from "./worker-transport.mjs";
 
@@ -384,52 +385,57 @@ export async function connectLeanApplicationWorker(
 ): Promise<LeanApplicationWorkerConnection> {
   if (worker === null || typeof worker !== "object" || typeof worker.postMessage !== "function" ||
       typeof worker.terminate !== "function") throw new TypeError("application worker is invalid");
+  const transport = browserWorkerTransport(worker);
   try {
     const timeout = positiveInteger(options.startupDeadlineMs, defaultStartupDeadline, "startupDeadlineMs");
     return await withinStartupDeadline(timeout, options.signal, async signal => {
-      const loadedManifest = await loadLeanWasmManifest(source, {
-        baseUrl: options.baseUrl,
-        fetch: options.fetch,
-        signal,
-        maxManifestBytes: options.maxManifestBytes,
-        expected: { ...options.expected, profile: "application" },
-      });
-      const manifest = loadedManifest.manifest;
-      const token = newToken();
-      const initialization: WorkerInitialization = {
-        protocol: APPLICATION_WORKER_PROTOCOL,
-        kind: "initialize",
-        token,
-        manifest,
-        baseUrl: loadedManifest.baseUrl?.href ?? null,
-      };
-      const response = await waitForWorkerReady(
-        worker,
-        token,
-        timeout,
-        () => worker.postMessage(initialization),
-        signal,
-      );
-      if (response.kind === "failure") {
-        throw new WorkerProtocolError(response.code, response.message);
-      }
-      const digests = manifest.sha256!;
-      if (response.manifestId !== manifest.id || response.glueSha256 !== digests.glue ||
-          response.wasmSha256 !== digests.wasm || !sameRuntimeInfo(response.runtimeInfo, manifest)) {
-        throw new WorkerProtocolError("startup-mismatch", "application worker loaded a different runtime bundle");
-      }
-      return new LeanApplicationWorkerConnection(
-        manifest,
-        response.runtimeInfo,
-        new WorkerClient(browserWorkerTransport(worker), {
-          maxMessageBytes: options.maxMessageBytes,
-          ownWorker: true,
-        }),
-        options.shutdownDeadlineMs,
-      );
+      const stop = (): void => transport.terminate?.();
+      signal.addEventListener("abort", stop, { once: true });
+      try {
+        const loadedManifest = await loadLeanWasmManifest(source, {
+          baseUrl: options.baseUrl,
+          fetch: options.fetch,
+          signal,
+          maxManifestBytes: options.maxManifestBytes,
+          expected: { ...options.expected, profile: "application" },
+        });
+        const manifest = loadedManifest.manifest;
+        const token = newToken();
+        const initialization: WorkerInitialization = {
+          protocol: APPLICATION_WORKER_PROTOCOL,
+          kind: "initialize",
+          token,
+          manifest,
+          baseUrl: loadedManifest.baseUrl?.href ?? null,
+        };
+        const response = await waitForWorkerReady(
+          worker,
+          token,
+          timeout,
+          () => worker.postMessage(initialization),
+          signal,
+        );
+        if (response.kind === "failure") {
+          throw new WorkerProtocolError(response.code, response.message);
+        }
+        const digests = manifest.sha256!;
+        if (response.manifestId !== manifest.id || response.glueSha256 !== digests.glue ||
+            response.wasmSha256 !== digests.wasm || !sameRuntimeInfo(response.runtimeInfo, manifest)) {
+          throw new WorkerProtocolError("startup-mismatch", "application worker loaded a different runtime bundle");
+        }
+        return new LeanApplicationWorkerConnection(
+          manifest,
+          response.runtimeInfo,
+          new WorkerClient(transport, {
+            maxMessageBytes: options.maxMessageBytes,
+            ownWorker: true,
+          }),
+          options.shutdownDeadlineMs,
+        );
+      } finally { signal.removeEventListener("abort", stop); }
     });
   } catch (error) {
-    try { worker.terminate(); } catch {}
+    try { transport.terminate?.(); } catch {}
     throw error;
   }
 }
@@ -489,7 +495,12 @@ export async function installLeanApplicationWorker(
   try {
     const loaded = await loadLeanWasm(initialization.manifest, {
       importModule: options.importModule,
-      moduleOptions: options.moduleOptions,
+      moduleOptions: {
+        ...options.moduleOptions,
+        ...(initialization.manifest.features.threads ? {
+          pthreadWorkerConstructor: createBrokeredWorkerConstructor(endpoint),
+        } : {}),
+      },
       maxGlueBytes: options.maxGlueBytes,
       maxWasmBytes: options.maxWasmBytes,
       maxInputBytes: options.maxInputBytes,

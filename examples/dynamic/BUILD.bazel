@@ -90,6 +90,7 @@ lean_wasm_side_module(
 ts_project(
     name = "client_ts",
     srcs = ["client.mts"],
+    deps = ["//runtime:runtime_ts"],
     declaration = True,
     extends = "//:tsconfig",
     transpiler = "tsc",

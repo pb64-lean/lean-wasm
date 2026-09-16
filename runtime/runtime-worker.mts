@@ -11,5 +11,10 @@ export function installRuntimeWorker(
   options: WorkerHostOptions = {},
 ): WorkerHost {
   scope.defer(() => runtime.dispose());
-  return WorkerHost.scoped(scope, transport, { invoke: body => runtime.invokeBytes(body) }, options);
+  return WorkerHost.scoped(scope, transport, {
+    invoke: body => runtime.invokeBytes(body),
+    // Acknowledge only after Lean's task manager and Emscripten pthreads stop.
+    // Disposing the whole scope here would remove the host before its reply.
+    dispose: () => { runtime.dispose(); return new Uint8Array(); },
+  }, options);
 }

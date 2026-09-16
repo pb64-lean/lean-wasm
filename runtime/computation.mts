@@ -8,7 +8,7 @@ export interface ComputationExecutor {
   run(input: Uint8Array, context?: CapabilityContext): Promise<Uint8Array>;
 }
 
-/** Each worker belongs to exactly one invocation and must stop synchronously on termination. */
+/** Each worker belongs to one invocation; terminate requests cleanup of every worker it owns. */
 export interface ComputationWorker {
   invoke(input: Uint8Array): Promise<Uint8Array>;
   terminate(): void;

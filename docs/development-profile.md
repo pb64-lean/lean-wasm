@@ -18,7 +18,7 @@ HTTPS because a plain-HTTP LAN origin is not a secure context.
 The page initially loads `Init`. Add `?libraries=full` to load `Std` and `Lean`.
 Enter a source document and select **Check source**. The service supports
 declarations, theorems, tactics, macros, and `#eval`, and returns positioned
-diagnostics. **Stop** terminates the worker; **Restart** starts a clean compiler.
+diagnostics. **Stop** closes the client; **Restart** starts a clean compiler.
 
 Full library loading is a large download and a cold import can take tens of
 seconds. The client deadline defaults to two minutes and is configurable.
@@ -45,8 +45,17 @@ state. `reset` drops all documents and sessions. Imported environments remain
 cached until the worker is disposed.
 
 Source-size, recursion, heartbeat, and wall-clock limits bound normal requests.
-Because metaprograms may ignore cooperative cancellation, a timeout stops the
-worker and requires a new compiler instance.
+Idle disposal first shuts down Lean's task manager and its pthread workers. The
+browser host owns each pthread directly; startup failure, cancellation, and
+shutdown terminate those children before their outer worker. A running request
+or deadline requires a new compiler instance.
+
+Hard interruption still depends on the browser's direct `Worker.terminate()`
+behavior. Chromium 153 and WebKit 26.6 can leave a tight non-yielding WebAssembly
+loop running after that call; Firefox 155 stops the same test. The browser tests
+retain this explicit capability check and release its loop cooperatively, while
+compiler functionality runs in fresh browser instances. See also
+[WebKit issue 289686](https://bugs.webkit.org/show_bug.cgi?id=289686).
 
 This profile does not implement the Lean language-server protocol, package
 discovery, persistent browser package caching, or a browser package manager. Native processes,

@@ -18,6 +18,7 @@ export * from "./dom-access.mjs";
 export * from "./vfs.mjs";
 export * from "./worker-protocol.mjs";
 export * from "./worker-transport.mjs";
+export * from "./worker-broker.mjs";
 export * from "./worker-client.mjs";
 export * from "./worker-host.mjs";
 export * from "./runtime-worker.mjs";

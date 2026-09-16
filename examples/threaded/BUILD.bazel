@@ -43,6 +43,7 @@ ts_project(
         "//:node_modules/playwright-core",
         "//testing:browser",
         "//testing:static_server",
+        "//runtime:runtime_ts",
     ],
 )
 
@@ -58,5 +59,6 @@ browser_test(
         "//runtime",
         "//testing:browser",
         "//testing:static_server",
+        "//runtime:runtime_ts",
     ],
 )

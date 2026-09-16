@@ -1,3 +1,5 @@
+import { WorkerBrokerHost } from "./worker-broker.mjs";
+
 export interface WorkerTransport {
   post(message: unknown, transfer?: readonly Transferable[]): void;
   onMessage(listener: (message: unknown) => void): () => void;
@@ -5,7 +7,15 @@ export interface WorkerTransport {
   terminate?(): void;
 }
 
+const browserOwners = new WeakMap<Worker, { children: WorkerBrokerHost; terminated: boolean }>();
+
 export function browserWorkerTransport(worker: Worker): WorkerTransport {
+  let owner = browserOwners.get(worker);
+  if (!owner) {
+    owner = { children: new WorkerBrokerHost(worker), terminated: false };
+    browserOwners.set(worker, owner);
+  }
+  const currentOwner = owner;
   return {
     post(message, transfer = []) { worker.postMessage(message, [...transfer]); },
     onMessage(listener) {
@@ -23,7 +33,12 @@ export function browserWorkerTransport(worker: Worker): WorkerTransport {
         worker.removeEventListener("messageerror", malformed);
       };
     },
-    terminate() { worker.terminate(); },
+    terminate() {
+      if (currentOwner.terminated) return;
+      currentOwner.terminated = true;
+      currentOwner.children.dispose();
+      worker.terminate();
+    },
   };
 }
 

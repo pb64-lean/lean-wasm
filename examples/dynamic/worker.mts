@@ -1,7 +1,9 @@
-import { loadLeanWasmDynamic } from "../../runtime/index.mjs";
+import { createBrokeredWorkerConstructor, loadLeanWasmDynamic } from "../../runtime/index.mjs";
 
 const mainUrl = new URL("./host_wasm.manifest.json", import.meta.url);
-const loaded = await loadLeanWasmDynamic(mainUrl);
+const loaded = await loadLeanWasmDynamic(mainUrl, {
+  moduleOptions: { pthreadWorkerConstructor: createBrokeredWorkerConstructor(globalThis) },
+});
 try {
   const sideUrl = new URL("./side_module.side.manifest.json", import.meta.url);
   const manifestValue: unknown = await (await fetch(sideUrl)).json();

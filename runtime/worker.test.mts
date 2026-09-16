@@ -4,6 +4,9 @@ import { WorkerProtocolError } from "./errors.mjs";
 import { ResourceScope } from "./scope.mjs";
 import { WorkerClient } from "./worker-client.mjs";
 import { WorkerHost } from "./worker-host.mjs";
+import { LeanWasmRuntime } from "./loader.mjs";
+import { installRuntimeWorker } from "./runtime-worker.mjs";
+import { emscriptenEchoFixture } from "./test-fixture.mjs";
 import { parseWorkerMessage, requestMessage } from "./worker-protocol.mjs";
 import type { WorkerTransport } from "./worker-transport.mjs";
 
@@ -47,6 +50,26 @@ function transportPair(): readonly [LoopbackTransport, LoopbackTransport] {
   right.peer = left;
   return [left, right];
 }
+
+test("runtime worker acknowledges disposal after finalization and pthread shutdown", async () => {
+  const [clientTransport, hostTransport] = transportPair();
+  const events: string[] = [];
+  const module = await emscriptenEchoFixture();
+  const runtime = LeanWasmRuntime.fromEmscriptenModule({
+    ...module,
+    _lean_wasm_finalize: () => events.push("finalize"),
+    PThread: { terminateAllThreads: () => events.push("threads") },
+  });
+  const scope = new ResourceScope();
+  installRuntimeWorker(scope, hostTransport, runtime);
+  const client = new WorkerClient(clientTransport);
+  await client.call("dispose", new Uint8Array());
+  assert.deepEqual(events, ["finalize", "threads"]);
+  await assert.rejects(client.call("invoke", new Uint8Array()), /disposed|closed/);
+  await scope.dispose();
+  assert.deepEqual(events, ["finalize", "threads"]);
+  client.dispose();
+});
 
 test("worker client and host correlate binary calls and typed failures", async () => {
   const [clientTransport, hostTransport] = transportPair();

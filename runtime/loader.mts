@@ -18,6 +18,7 @@ export interface EmscriptenModuleOptions {
   readonly onAbort?: (reason: unknown) => void;
   readonly onExit?: (status: number) => void;
   readonly mainScriptUrlOrBlob?: string;
+  readonly pthreadWorkerConstructor?: new (scriptURL: string | URL, options?: WorkerOptions) => Worker;
 }
 
 /** The stable adapter surface exported by a lean_wasm_binary module. */

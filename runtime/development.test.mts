@@ -189,6 +189,9 @@ class FakeCompilerWorker {
   readonly operations: string[] = [];
   readonly requests: Record<string, unknown>[] = [];
   ignoreCompile = false;
+  deferDispose = false;
+  disposeRequests = 0;
+  disposeReply?: () => void;
   terminated = false;
 
   addEventListener(type: string, listener: EventListenerOrEventListenerObject): void {
@@ -216,6 +219,12 @@ class FakeCompilerWorker {
     }
     const message = parseWorkerMessage(value);
     if (message === null || message.kind !== "request") return;
+    if (message.method === "dispose") {
+      this.disposeRequests += 1;
+      this.disposeReply = () => this.emit("message", successMessage(message.id, new Uint8Array()));
+      if (!this.deferDispose) queueMicrotask(this.disposeReply);
+      return;
+    }
     const request = JSON.parse(decoder.decode(message.body)) as Record<string, unknown> & { operation: string; source?: string };
     this.requests.push(request);
     this.operations.push(request.operation);
@@ -292,6 +301,31 @@ test("compiler sessions and document release share the serialized worker queue",
   await client.dispose();
 });
 
+test("idle compiler disposal waits for runtime cleanup and shares concurrent completion", async () => {
+  const worker = new FakeCompilerWorker();
+  const client = await DevelopmentCompilerClient.create(worker as unknown as Worker, clientOptions());
+  await client.initialize();
+  worker.deferDispose = true;
+  const closing = client.dispose();
+  assert.equal(client.dispose(), closing);
+  assert.equal(client.closed, true);
+  assert.equal(worker.terminated, false);
+  assert.equal(worker.disposeRequests, 1);
+  await assert.rejects(client.status(), /disposed|closed/i);
+  worker.disposeReply!();
+  await closing;
+  assert.equal(worker.terminated, true);
+});
+
+test("idle compiler disposal still terminates an unresponsive cleanup host", async () => {
+  const worker = new FakeCompilerWorker();
+  const client = await DevelopmentCompilerClient.create(worker as unknown as Worker, clientOptions());
+  worker.deferDispose = true;
+  await client.dispose();
+  assert.equal(worker.terminated, true);
+  assert.equal(worker.disposeRequests, 1);
+});
+
 test("compiler deadlines and explicit disposal immediately terminate work and reject pending calls", async () => {
   const timedWorker = new FakeCompilerWorker();
   const timed = await DevelopmentCompilerClient.create(timedWorker as unknown as Worker, clientOptions(20));
@@ -330,4 +364,13 @@ test("module artifacts validate their own revision and require explicit legacy m
   const paths: string[] = [];
   pack.mount({FS: {mkdirTree() {}, writeFile(path: string) { paths.push(path); }}} as unknown as EmscriptenLeanWasmModule);
   assert.deepEqual(paths, ["/lean/lib/lean/Init/Prelude.olean"]);
+});
+
+
+test("development initialization releases a ready worker when client construction fails", async () => {
+  const worker = new FakeCompilerWorker();
+  await assert.rejects(DevelopmentCompilerClient.create(worker as unknown as Worker, {
+    ...clientOptions(), maxMessageBytes: 0,
+  }), /maxMessageBytes/);
+  assert.equal(worker.terminated, true);
 });

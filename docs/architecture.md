@@ -46,6 +46,8 @@ stale completions, and disposes its resource scope.
 Each Lean invocation is synchronous. Asynchronous effects resume through later
 commands; they do not suspend arbitrary blocking Lean `IO`. Keep short updates on
 the main thread and run long or non-cooperative computations in a worker.
+Direct interruption remains subject to [browser termination limits](development-profile.md),
+including for AOT applications and isolated computations.
 
 ## Browser facilities
 
