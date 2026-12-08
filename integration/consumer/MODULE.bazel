@@ -13,24 +13,31 @@ local_path_override(
     path = "../..",
 )
 
+bazel_dep(name = "aspect_rules_js", version = "3.4.1")
+
 # Root modules select overrides; this revision must match lean-wasm.
 bazel_dep(name = "rules_lean", version = "0.1.0")
 archive_override(
     module_name = "rules_lean",
-    integrity = "sha256-uOKwWzQTFRRrLlL70Vl/LYGln6g+Kx7in5bGr01GkV8=",
-    strip_prefix = "rules_lean-945812c9b672f4eda9ac9ea87c2129d7a6842ce6",
-    urls = [
-        "https://github.com/pb64-lean/rules_lean/archive/945812c9b672f4eda9ac9ea87c2129d7a6842ce6.tar.gz",
-    ],
+    integrity = "sha256-+mvsMahwFY5/WcxE89Gqskio6HCFi1XSWEZonNSISpo=",
+    strip_prefix = "rules_lean-9803f8057d142ca3d652a8ba30f91cc260d05acc",
+    urls = ["https://github.com/pb64-lean/rules_lean/archive/9803f8057d142ca3d652a8ba30f91cc260d05acc.tar.gz"],
 )
 
 # This host toolchain emits C and must match the wasm32 runtime revision.
 lean = use_extension("@rules_lean//lean:extensions.bzl", "lean")
 lean.nix_toolchain(
     name = "lean4",
-    attr = "lean4_upstream_std",
-    nix_file = "@rules_lean//:nixpkgs.nix",
-    nix_file_deps = ["@rules_lean//:nixpkgs.json"],
+    attr = "lean4_upstream_std_http",
+    nix_file = "@rules_lean//nix:toolchain.nix",
+    nix_file_deps = [
+        "@rules_lean//nix:default.nix",
+        "@rules_lean//nix:lean-overlay.nix",
+        "@rules_lean//nix:sources.json",
+        "@rules_lean//nix:patches/0001-http-duplex.patch",
+        "@rules_lean//nix:patches/0002-http-upgrade.patch",
+        "@rules_lean//nix:patches/0003-signal-selector.patch",
+    ],
 )
 use_repo(lean, "lean4_toolchain")
 register_toolchains("@lean4_toolchain//:all")
@@ -46,11 +53,17 @@ wasm_runtime.runtime(
     nix_file = "@lean-wasm//bazel/lean_wasm:runtime.nix",
     nix_file_deps = [
         "@lean-wasm//bazel/lean_wasm:patches/0001-emscripten-pthreads-follow-multi-thread.patch",
-        "@lean-wasm//bazel/lean_wasm:patches/0002-emscripten-event-loop-stub-abi.patch",
         "@lean-wasm//bazel/lean_wasm:patches/0003-emscripten-os-group-stub-abi.patch",
         "@lean-wasm//bazel/lean_wasm:patches/0004-emscripten-temp-path-stub-abi.patch",
         "@lean-wasm//bazel/lean_wasm:patches/0005-wasm-erased-argument-abi.patch",
+        "@lean-wasm//bazel/lean_wasm:patches/0010-http-duplex.patch",
+        "@lean-wasm//bazel/lean_wasm:patches/0011-http-upgrade.patch",
+        "@lean-wasm//bazel/lean_wasm:patches/0012-signal-selector.patch",
         "@lean-wasm//bazel/lean_wasm:patches/0006-32bit-boxed-values.patch",
+        "@lean-wasm//bazel/lean_wasm:patches/0007-emscripten-async-timers.patch",
+        "@lean-wasm//bazel/lean_wasm:patches/0008-byte-array-copy-bool-abi.patch",
+        "@lean-wasm//bazel/lean_wasm:patches/0009-emscripten-native-io-errors.patch",
+        "@lean-wasm//bazel/lean_wasm:patches/0013-emscripten-compact-libraries.patch",
     ],
 )
 use_repo(wasm_runtime, "lean_wasm_runtime")

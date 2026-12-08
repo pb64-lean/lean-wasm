@@ -24,7 +24,7 @@
  
  static bool should_abort_on_panic() {
  #ifdef LEAN_EMSCRIPTEN
-@@ -787,6 +791,13 @@
+@@ -782,6 +786,13 @@
      }
  
      void enqueue_core(unique_lock<mutex> & lock, lean_task_object * t) {
@@ -38,7 +38,7 @@
          lean_task_imp* imp = t->m_imp.load(std::memory_order_relaxed);
          lean_assert(imp);
          unsigned prio = imp->m_prio;
-@@ -1105,6 +1116,9 @@
+@@ -1100,6 +1111,9 @@
      if (num_workers > 0) {
          g_task_manager = new task_manager(num_workers);
      }
@@ -48,7 +48,7 @@
  #endif
  }
  
-@@ -1127,6 +1141,9 @@
+@@ -1122,6 +1136,9 @@
  }
  
  extern "C" LEAN_EXPORT void lean_finalize_task_manager() {
@@ -58,7 +58,7 @@
      if (g_task_manager) {
          delete g_task_manager;
          g_task_manager = nullptr;
-@@ -1139,6 +1156,9 @@
+@@ -1134,6 +1151,9 @@
      if (num_workers > 0) {
          g_task_manager = new task_manager(num_workers);
      }
@@ -88,7 +88,7 @@
  
  namespace lean {
  #ifndef LEAN_EMSCRIPTEN
-@@ -291,36 +301,473 @@
+@@ -295,36 +305,473 @@
  
  #else
  

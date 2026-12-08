@@ -13,7 +13,7 @@
  
  namespace Connection
  
-@@ -473,7 +479,7 @@
+@@ -481,7 +487,7 @@
      (connection : Connection α)
      (config : Config)
      (connectionContext : CancellationContext)
@@ -22,7 +22,7 @@
  
    let _ : Body (Handler.ResponseBody σ) := Handler.responseBodyInstance
  
-@@ -506,6 +512,17 @@
+@@ -514,6 +520,17 @@
          Handler.onFailure handler e
          break
  
@@ -40,7 +40,7 @@
      -- Phase 2: process all events emitted by this step.
      state ← processH1Events handler config connectionContext step.events state
  
-@@ -555,8 +572,9 @@
+@@ -563,8 +580,9 @@
  def serveConnection
      {σ : Type} [Transport t] [Handler σ]
      (client : t) (handler : σ)

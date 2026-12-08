@@ -8,12 +8,12 @@ let
   };
   pkgs = import nixpkgs { config = {}; overlays = []; };
 
-  leanRevision = "293d5d0c0c3f3dded4688b3ccd6a33939ac5102b";
+  leanRevision = "eb6cafb7290e8bd5f2937522d8d804f58f02bafc";
   leanSource = pkgs.fetchFromGitHub {
     owner = "leanprover";
     repo = "lean4";
     rev = leanRevision;
-    sha256 = "1avn224978ybv6a9jzmv8l04r6rvwqlqwxqdnw5yfxwhhyf4clbh";
+    sha256 = "19fi389i88glh4n94a59idlrbkjdly2gkssxmg6zkgc1im38hg2s";
   };
   libuvSource = pkgs.fetchurl {
     url = "https://github.com/libuv/libuv/archive/refs/tags/v1.48.0.tar.gz";
@@ -28,7 +28,7 @@ let
     } else null;
   in pkgs.stdenvNoCC.mkDerivation {
   pname = "lean-wasm-runtime" + pkgs.lib.optionalString threaded "-threaded" + pkgs.lib.optionalString compiler "-compiler";
-  version = "4.34.0";
+  version = "4.35.0";
   dontUnpack = true;
   dontConfigure = true;
   strictDeps = true;
@@ -48,7 +48,6 @@ let
     cp -R ${leanSource} source
     chmod -R u+w source
     patch -d source -p1 < ${./patches/0001-emscripten-pthreads-follow-multi-thread.patch}
-    patch -d source -p1 < ${./patches/0002-emscripten-event-loop-stub-abi.patch}
     patch -d source -p1 < ${./patches/0003-emscripten-os-group-stub-abi.patch}
     patch -d source -p1 < ${./patches/0004-emscripten-temp-path-stub-abi.patch}
     patch -d source -p1 < ${./patches/0005-wasm-erased-argument-abi.patch}
@@ -85,7 +84,7 @@ let
 
     host_version="$(${hostLean}/bin/lean --version)"
     case "$host_version" in
-      *293d5d0c0c3f3dded4688b3ccd6a33939ac5102b*) ;;
+      *${leanRevision}*) ;;
       *)
         echo "host Lean must be exact revision ${leanRevision}; got: $host_version" >&2
         exit 1

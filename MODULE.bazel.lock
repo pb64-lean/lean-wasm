@@ -195,8 +195,8 @@
   "moduleExtensions": {
     "//bazel/lean_wasm:extensions.bzl%lean_wasm": {
       "general": {
-        "bzlTransitiveDigest": "9hqIh2QZ7kPaXADauef8XiU2hAaXFas4hOaxjdeF4OI=",
-        "usagesDigest": "LTZuQOCymfKskaP8pmC09yHnRi07LO523VTAuJ1QTfA=",
+        "bzlTransitiveDigest": "DR6hFeE6JZnOOYNokW9XYGLFxpLTuOCiPfrN1YV4wFk=",
+        "usagesDigest": "EvwrkOiYfaDaWsFLHTuHOc86HX517yBnGvFDbwme9FA=",
         "recordedFileInputs": {},
         "recordedDirentsInputs": {},
         "envVariables": {},
@@ -207,18 +207,17 @@
               "nix_file": "@@//bazel/lean_wasm:runtime.nix",
               "nix_file_deps": [
                 "@@//bazel/lean_wasm:patches/0001-emscripten-pthreads-follow-multi-thread.patch",
-                "@@//bazel/lean_wasm:patches/0002-emscripten-event-loop-stub-abi.patch",
                 "@@//bazel/lean_wasm:patches/0003-emscripten-os-group-stub-abi.patch",
                 "@@//bazel/lean_wasm:patches/0004-emscripten-temp-path-stub-abi.patch",
                 "@@//bazel/lean_wasm:patches/0005-wasm-erased-argument-abi.patch",
+                "@@//bazel/lean_wasm:patches/0010-http-duplex.patch",
+                "@@//bazel/lean_wasm:patches/0011-http-upgrade.patch",
+                "@@//bazel/lean_wasm:patches/0012-signal-selector.patch",
                 "@@//bazel/lean_wasm:patches/0006-32bit-boxed-values.patch",
                 "@@//bazel/lean_wasm:patches/0007-emscripten-async-timers.patch",
                 "@@//bazel/lean_wasm:patches/0008-byte-array-copy-bool-abi.patch",
                 "@@//bazel/lean_wasm:patches/0009-emscripten-native-io-errors.patch",
-                "@@//bazel/lean_wasm:patches/0013-emscripten-compact-libraries.patch",
-                "@@//bazel/lean_wasm:patches/0010-http-duplex.patch",
-                "@@//bazel/lean_wasm:patches/0011-http-upgrade.patch",
-                "@@//bazel/lean_wasm:patches/0012-signal-selector.patch"
+                "@@//bazel/lean_wasm:patches/0013-emscripten-compact-libraries.patch"
               ],
               "host_lean": "@@rules_lean++lean+lean4_toolchain//:bin/lean",
               "profile": "single_threaded"
@@ -230,18 +229,17 @@
               "nix_file": "@@//bazel/lean_wasm:runtime.nix",
               "nix_file_deps": [
                 "@@//bazel/lean_wasm:patches/0001-emscripten-pthreads-follow-multi-thread.patch",
-                "@@//bazel/lean_wasm:patches/0002-emscripten-event-loop-stub-abi.patch",
                 "@@//bazel/lean_wasm:patches/0003-emscripten-os-group-stub-abi.patch",
                 "@@//bazel/lean_wasm:patches/0004-emscripten-temp-path-stub-abi.patch",
                 "@@//bazel/lean_wasm:patches/0005-wasm-erased-argument-abi.patch",
+                "@@//bazel/lean_wasm:patches/0010-http-duplex.patch",
+                "@@//bazel/lean_wasm:patches/0011-http-upgrade.patch",
+                "@@//bazel/lean_wasm:patches/0012-signal-selector.patch",
                 "@@//bazel/lean_wasm:patches/0006-32bit-boxed-values.patch",
                 "@@//bazel/lean_wasm:patches/0007-emscripten-async-timers.patch",
                 "@@//bazel/lean_wasm:patches/0008-byte-array-copy-bool-abi.patch",
                 "@@//bazel/lean_wasm:patches/0009-emscripten-native-io-errors.patch",
-                "@@//bazel/lean_wasm:patches/0013-emscripten-compact-libraries.patch",
-                "@@//bazel/lean_wasm:patches/0010-http-duplex.patch",
-                "@@//bazel/lean_wasm:patches/0011-http-upgrade.patch",
-                "@@//bazel/lean_wasm:patches/0012-signal-selector.patch"
+                "@@//bazel/lean_wasm:patches/0013-emscripten-compact-libraries.patch"
               ],
               "host_lean": "@@rules_lean++lean+lean4_toolchain//:bin/lean",
               "profile": "threaded"
@@ -253,18 +251,17 @@
               "nix_file": "@@//bazel/lean_wasm:runtime.nix",
               "nix_file_deps": [
                 "@@//bazel/lean_wasm:patches/0001-emscripten-pthreads-follow-multi-thread.patch",
-                "@@//bazel/lean_wasm:patches/0002-emscripten-event-loop-stub-abi.patch",
                 "@@//bazel/lean_wasm:patches/0003-emscripten-os-group-stub-abi.patch",
                 "@@//bazel/lean_wasm:patches/0004-emscripten-temp-path-stub-abi.patch",
                 "@@//bazel/lean_wasm:patches/0005-wasm-erased-argument-abi.patch",
+                "@@//bazel/lean_wasm:patches/0010-http-duplex.patch",
+                "@@//bazel/lean_wasm:patches/0011-http-upgrade.patch",
+                "@@//bazel/lean_wasm:patches/0012-signal-selector.patch",
                 "@@//bazel/lean_wasm:patches/0006-32bit-boxed-values.patch",
                 "@@//bazel/lean_wasm:patches/0007-emscripten-async-timers.patch",
                 "@@//bazel/lean_wasm:patches/0008-byte-array-copy-bool-abi.patch",
                 "@@//bazel/lean_wasm:patches/0009-emscripten-native-io-errors.patch",
-                "@@//bazel/lean_wasm:patches/0013-emscripten-compact-libraries.patch",
-                "@@//bazel/lean_wasm:patches/0010-http-duplex.patch",
-                "@@//bazel/lean_wasm:patches/0011-http-upgrade.patch",
-                "@@//bazel/lean_wasm:patches/0012-signal-selector.patch"
+                "@@//bazel/lean_wasm:patches/0013-emscripten-compact-libraries.patch"
               ],
               "host_lean": "@@rules_lean++lean+lean4_toolchain//:bin/lean",
               "profile": "compiler"
@@ -516,8 +513,8 @@
     },
     "@@rules_lean+//lean:extensions.bzl%lean": {
       "general": {
-        "bzlTransitiveDigest": "yUE386sf/IF42kbW5L/PrxxyfmPnZ7dLeSJAzaE1+kw=",
-        "usagesDigest": "fmc/RtoUFoQZGDYUzRaQokkGaKCJ4bXm1vYd/2HmWEQ=",
+        "bzlTransitiveDigest": "wBGvgrtpyQNQj/b0vK6QfL6t2D8rHEpWAlVk7wgQ9h0=",
+        "usagesDigest": "LjCvuRU/558bVZ7FqoqYUkM+wmeqZMxytrxJ62cC3c0=",
         "recordedFileInputs": {},
         "recordedDirentsInputs": {},
         "envVariables": {},
@@ -525,14 +522,16 @@
           "lean4_toolchain": {
             "repoRuleId": "@@rules_lean+//lean:repositories.bzl%lean_nix_toolchain_repository",
             "attributes": {
-              "nix_file": "@@rules_lean+//:nixpkgs.nix",
+              "nix_file": "@@rules_lean+//nix:toolchain.nix",
               "nix_file_deps": [
-                "@@rules_lean+//:nixpkgs.json",
-                "@@rules_lean+//:patches/0001-http-duplex.patch",
-                "@@rules_lean+//:patches/0002-http-upgrade.patch",
-                "@@rules_lean+//:patches/0003-signal-selector.patch"
+                "@@rules_lean+//nix:default.nix",
+                "@@rules_lean+//nix:lean-overlay.nix",
+                "@@rules_lean+//nix:sources.json",
+                "@@rules_lean+//nix:patches/0001-http-duplex.patch",
+                "@@rules_lean+//nix:patches/0002-http-upgrade.patch",
+                "@@rules_lean+//nix:patches/0003-signal-selector.patch"
               ],
-              "attr": "lean4_upstream_std"
+              "attr": "lean4_upstream_std_http"
             }
           }
         },

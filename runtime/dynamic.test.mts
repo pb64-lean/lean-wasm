@@ -3,7 +3,7 @@ import test from "node:test";
 import { LEAN_WASM_SIDE_EXPORTS, validateLeanWasmSideManifest } from "./dynamic.mjs";
 import type { LeanWasmManifest } from "./manifest.mjs";
 
-const revision = "293d5d0c0c3f3dded4688b3ccd6a33939ac5102b";
+const revision = "eb6cafb7290e8bd5f2937522d8d804f58f02bafc";
 const mainDigest = "1".repeat(64);
 const sideDigest = "2".repeat(64);
 
@@ -12,7 +12,7 @@ function main(): LeanWasmManifest {
     schemaVersion: 1,
     runtimeAbi: 1,
     id: "dynamic.host",
-    leanVersion: "4.34.0",
+    leanVersion: "4.35.0",
     leanRevision: revision,
     target: "wasm32-emscripten",
     wordBits: 32,
@@ -35,7 +35,7 @@ function side(): Record<string, unknown> {
     schemaVersion: 1,
     runtimeAbi: 1,
     id: "dynamic.side",
-    leanVersion: "4.34.0",
+    leanVersion: "4.35.0",
     leanRevision: revision,
     emscriptenVersion: "6.0.9",
     target: "wasm32-emscripten",

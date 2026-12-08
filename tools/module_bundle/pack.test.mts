@@ -10,7 +10,7 @@ import { decodeDevelopmentModulePack, prepareDevelopmentModulePacks } from "../.
 import type { EmscriptenLeanWasmModule } from "../../runtime/loader.mjs";
 
 const execute = promisify(execFile);
-const revision = "293d5d0c0c3f3dded4688b3ccd6a33939ac5102b";
+const revision = "eb6cafb7290e8bd5f2937522d8d804f58f02bafc";
 const suffixes = [".olean", ".olean.server", ".olean.private", ".ir.sig", ".ir"];
 const command = fileURLToPath(new URL("./pack.mjs", import.meta.url));
 
@@ -23,7 +23,7 @@ async function fixture(directory: string) {
       const bytes = Buffer.alloc(84 + Buffer.byteLength(path));
       bytes.write("olean");
       bytes[5] = 2;
-      bytes.write("4.34.0", 7);
+      bytes.write("4.35.0", 7);
       bytes.write(revision, 40);
       bytes.write(path, 84);
       const source = join(directory, `artifact-${files.length}`);

@@ -395,7 +395,7 @@ def _compile_object(ctx, tc, source, index, settings):
         "-fPIC",
     ]
     if not ctx.attr.uses_lean_api:
-        # Lean 4.34 also initializes the runtime inside generated module functions.
+        # Lean also initializes the runtime inside generated module functions.
         # Apply the target's core-runtime choice to those calls as well as the adapter.
         profile_opts.append("-Dlean_initialize=lean_initialize_runtime_module")
     if settings.mode == "debug":

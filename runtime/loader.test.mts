@@ -19,8 +19,8 @@ const validManifest = () => ({
   schemaVersion: 1,
   runtimeAbi: 1,
   id: "fixture",
-  leanVersion: "4.34.0",
-  leanRevision: "293d5d0c0c3f3dded4688b3ccd6a33939ac5102b",
+  leanVersion: "4.35.0",
+  leanRevision: "eb6cafb7290e8bd5f2937522d8d804f58f02bafc",
   target: "wasm32-emscripten",
   wordBits: 32,
   profile: "application",
@@ -234,7 +234,7 @@ test("fetched manifests reject nested and escaped duplicate keys and ill-formed 
   );
 
   const unpairedSurrogate = encoded.replace(
-    '"leanVersion":"4.34.0"',
+    '"leanVersion":"4.35.0"',
     '"leanVersion":"\\ud800"',
   );
   await assert.rejects(
@@ -243,11 +243,11 @@ test("fetched manifests reject nested and escaped duplicate keys and ill-formed 
   );
 
   const pairedSurrogate = encoded.replace(
-    '"leanVersion":"4.34.0"',
-    '"leanVersion":"4.34.0 \\ud83d\\ude80"',
+    '"leanVersion":"4.35.0"',
+    '"leanVersion":"4.35.0 \\ud83d\\ude80"',
   );
   const unicodeManifest = await loadLeanWasmManifest(new Response(pairedSurrogate));
-  assert.equal(unicodeManifest.manifest.leanVersion, "4.34.0 🚀");
+  assert.equal(unicodeManifest.manifest.leanVersion, "4.35.0 🚀");
 });
 
 test("a declared checksum is verified before the Wasm bytes reach the factory", async () => {

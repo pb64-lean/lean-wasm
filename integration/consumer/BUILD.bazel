@@ -1,3 +1,4 @@
+load("@aspect_rules_js//js:defs.bzl", "js_test")
 load("@lean-wasm//bazel/lean_wasm:defs.bzl", "lean_wasm_binary")
 load("@rules_lean//lean:defs.bzl", "lean_library")
 
@@ -18,4 +19,11 @@ lean_wasm_binary(
     lean = ":app",
     # App imports only Init and does not need the native Lean API.
     uses_lean_api = False,
+)
+
+js_test(
+    name = "app_test",
+    size = "small",
+    entry_point = "app.test.mjs",
+    data = [":app_wasm"],
 )

@@ -1,7 +1,7 @@
 diff --git a/src/runtime/uv/dns.cpp b/src/runtime/uv/dns.cpp
 --- a/src/runtime/uv/dns.cpp
 +++ b/src/runtime/uv/dns.cpp
-@@ -174,16 +174,12 @@
+@@ -180,16 +180,12 @@
  
  // Std.Internal.IO.Async.DNS.getAddrInfo (host service : @& String) (family : UInt8) : IO (IO.Promise (Except IO.Error (Array IPAddr)))
  extern "C" LEAN_EXPORT lean_obj_res lean_uv_dns_get_info(b_obj_arg name, b_obj_arg service, uint8_t family) {
@@ -23,7 +23,7 @@ diff --git a/src/runtime/uv/dns.cpp b/src/runtime/uv/dns.cpp
 diff --git a/src/runtime/uv/tcp.cpp b/src/runtime/uv/tcp.cpp
 --- a/src/runtime/uv/tcp.cpp
 +++ b/src/runtime/uv/tcp.cpp
-@@ -718,57 +718,40 @@
+@@ -771,57 +771,40 @@
  // TCP Socket Operations
  
  extern "C" LEAN_EXPORT lean_obj_res lean_uv_tcp_new() {
@@ -91,7 +91,7 @@ diff --git a/src/runtime/uv/tcp.cpp b/src/runtime/uv/tcp.cpp
  }
  
  
-@@ -776,27 +759,19 @@
+@@ -829,27 +812,19 @@
  // TCP Socket Utility Functions
  
  extern "C" LEAN_EXPORT lean_obj_res lean_uv_tcp_getpeername(b_obj_arg socket) {
@@ -126,7 +126,7 @@ diff --git a/src/runtime/uv/tcp.cpp b/src/runtime/uv/tcp.cpp
 diff --git a/src/runtime/uv/udp.cpp b/src/runtime/uv/udp.cpp
 --- a/src/runtime/uv/udp.cpp
 +++ b/src/runtime/uv/udp.cpp
-@@ -545,84 +545,59 @@
+@@ -586,84 +586,59 @@
  #else
  
  extern "C" LEAN_EXPORT lean_obj_res lean_uv_udp_new() {
@@ -228,7 +228,7 @@ diff --git a/src/runtime/uv/udp.cpp b/src/runtime/uv/udp.cpp
 diff --git a/src/runtime/uv/signal.cpp b/src/runtime/uv/signal.cpp
 --- a/src/runtime/uv/signal.cpp
 +++ b/src/runtime/uv/signal.cpp
-@@ -274,30 +274,22 @@
+@@ -297,30 +297,22 @@
  
  /* Std.Internal.UV.Signal.mk (signum : Int32) (repeating : Bool) : IO Signal */
  extern "C" LEAN_EXPORT lean_obj_res lean_uv_signal_mk(uint32_t signum_obj, uint8_t repeating) {
@@ -266,7 +266,7 @@ diff --git a/src/runtime/uv/signal.cpp b/src/runtime/uv/signal.cpp
 diff --git a/src/runtime/uv/system.cpp b/src/runtime/uv/system.cpp
 --- a/src/runtime/uv/system.cpp
 +++ b/src/runtime/uv/system.cpp
-@@ -552,193 +552,137 @@
+@@ -557,193 +557,137 @@
  
  // Std.Internal.UV.System.getProcessTitle : IO String
  extern "C" LEAN_EXPORT lean_obj_res lean_uv_get_process_title() {

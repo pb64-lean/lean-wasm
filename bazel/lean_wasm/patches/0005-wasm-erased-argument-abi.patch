@@ -29,7 +29,7 @@
      bool is_mmap = lean_ctor_get_uint8(region, sizeof(void*) * 5) != 0;
 --- a/src/library/ir_interpreter.cpp
 +++ b/src/library/ir_interpreter.cpp
-@@ -1206,7 +1206,7 @@
+@@ -1200,7 +1200,7 @@
      }
  }
  

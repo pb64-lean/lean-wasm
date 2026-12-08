@@ -65,9 +65,11 @@ toolchains their targets use; development-dependency registrations from
 
 The bundled repository implementation requires `nix-build` and `nix-store`.
 It provides a pinned Emscripten SDK and revision-matched wasm32 Init, Std, Lean,
-runtime, and libuv archives. The native `rules_lean` toolchain that emits C must
-use the same exact Lean revision. Its Emscripten actions run `no-remote` because
-the compiler wrapper refers to its immutable Nix closure.
+runtime, and libuv archives. For Lean 4.35.0, select `lean4_upstream_std_http`
+from `@rules_lean//nix:toolchain.nix` as the host toolchain. The host compiler,
+wasm32 runtimes, and native32 module compiler share the same Lean revision and
+Std HTTP and signal patches. Emscripten actions run `no-remote` because the
+compiler wrapper refers to its immutable Nix closure.
 
 `lean_wasm_toolchain` also accepts a separately packaged SDK/runtime. All
 headers and archives in one toolchain must agree on Lean revision, wasm32

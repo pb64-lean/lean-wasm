@@ -6,7 +6,12 @@ module(
 )
 
 bazel_dep(name = "rules_lean", version = "0.1.0")
-local_path_override(module_name = "rules_lean", path = "../rules_lean")
+archive_override(
+    module_name = "rules_lean",
+    integrity = "sha256-+mvsMahwFY5/WcxE89Gqskio6HCFi1XSWEZonNSISpo=",
+    strip_prefix = "rules_lean-9803f8057d142ca3d652a8ba30f91cc260d05acc",
+    urls = ["https://github.com/pb64-lean/rules_lean/archive/9803f8057d142ca3d652a8ba30f91cc260d05acc.tar.gz"],
+)
 
 bazel_dep(name = "rules_cc", version = "0.2.17")
 bazel_dep(name = "aspect_rules_js", version = "3.4.1")
@@ -17,13 +22,15 @@ bazel_dep(name = "bazel_lib", version = "3.7.2")
 lean = use_extension("@rules_lean//lean:extensions.bzl", "lean", dev_dependency = True)
 lean.nix_toolchain(
     name = "lean4",
-    attr = "lean4_upstream_std",
-    nix_file = "@rules_lean//:nixpkgs.nix",
+    attr = "lean4_upstream_std_http",
+    nix_file = "@rules_lean//nix:toolchain.nix",
     nix_file_deps = [
-        "@rules_lean//:nixpkgs.json",
-        "@rules_lean//:patches/0001-http-duplex.patch",
-        "@rules_lean//:patches/0002-http-upgrade.patch",
-        "@rules_lean//:patches/0003-signal-selector.patch",
+        "@rules_lean//nix:default.nix",
+        "@rules_lean//nix:lean-overlay.nix",
+        "@rules_lean//nix:sources.json",
+        "@rules_lean//nix:patches/0001-http-duplex.patch",
+        "@rules_lean//nix:patches/0002-http-upgrade.patch",
+        "@rules_lean//nix:patches/0003-signal-selector.patch",
     ],
 )
 use_repo(lean, "lean4_toolchain")
@@ -34,25 +41,25 @@ wasm_runtime = use_extension(
     "lean_wasm",
     dev_dependency = True,
 )
+wasm_runtime_patches = [
+    "//bazel/lean_wasm:patches/0001-emscripten-pthreads-follow-multi-thread.patch",
+    "//bazel/lean_wasm:patches/0003-emscripten-os-group-stub-abi.patch",
+    "//bazel/lean_wasm:patches/0004-emscripten-temp-path-stub-abi.patch",
+    "//bazel/lean_wasm:patches/0005-wasm-erased-argument-abi.patch",
+    "//bazel/lean_wasm:patches/0010-http-duplex.patch",
+    "//bazel/lean_wasm:patches/0011-http-upgrade.patch",
+    "//bazel/lean_wasm:patches/0012-signal-selector.patch",
+    "//bazel/lean_wasm:patches/0006-32bit-boxed-values.patch",
+    "//bazel/lean_wasm:patches/0007-emscripten-async-timers.patch",
+    "//bazel/lean_wasm:patches/0008-byte-array-copy-bool-abi.patch",
+    "//bazel/lean_wasm:patches/0009-emscripten-native-io-errors.patch",
+    "//bazel/lean_wasm:patches/0013-emscripten-compact-libraries.patch",
+]
 wasm_runtime.runtime(
     name = "lean_wasm_runtime",
     host_lean = "@lean4_toolchain//:bin/lean",
     nix_file = "//bazel/lean_wasm:runtime.nix",
-    nix_file_deps = [
-        "//bazel/lean_wasm:patches/0001-emscripten-pthreads-follow-multi-thread.patch",
-        "//bazel/lean_wasm:patches/0002-emscripten-event-loop-stub-abi.patch",
-        "//bazel/lean_wasm:patches/0003-emscripten-os-group-stub-abi.patch",
-        "//bazel/lean_wasm:patches/0004-emscripten-temp-path-stub-abi.patch",
-        "//bazel/lean_wasm:patches/0005-wasm-erased-argument-abi.patch",
-        "//bazel/lean_wasm:patches/0006-32bit-boxed-values.patch",
-        "//bazel/lean_wasm:patches/0007-emscripten-async-timers.patch",
-        "//bazel/lean_wasm:patches/0008-byte-array-copy-bool-abi.patch",
-        "//bazel/lean_wasm:patches/0009-emscripten-native-io-errors.patch",
-        "//bazel/lean_wasm:patches/0013-emscripten-compact-libraries.patch",
-        "//bazel/lean_wasm:patches/0010-http-duplex.patch",
-        "//bazel/lean_wasm:patches/0011-http-upgrade.patch",
-        "//bazel/lean_wasm:patches/0012-signal-selector.patch",
-    ],
+    nix_file_deps = wasm_runtime_patches,
 )
 use_repo(wasm_runtime, "lean_wasm_runtime")
 register_toolchains("@lean_wasm_runtime//:toolchain", dev_dependency = True)
@@ -61,21 +68,7 @@ wasm_runtime.runtime(
     name = "lean_wasm_threaded_runtime",
     host_lean = "@lean4_toolchain//:bin/lean",
     nix_file = "//bazel/lean_wasm:runtime.nix",
-    nix_file_deps = [
-        "//bazel/lean_wasm:patches/0001-emscripten-pthreads-follow-multi-thread.patch",
-        "//bazel/lean_wasm:patches/0002-emscripten-event-loop-stub-abi.patch",
-        "//bazel/lean_wasm:patches/0003-emscripten-os-group-stub-abi.patch",
-        "//bazel/lean_wasm:patches/0004-emscripten-temp-path-stub-abi.patch",
-        "//bazel/lean_wasm:patches/0005-wasm-erased-argument-abi.patch",
-        "//bazel/lean_wasm:patches/0006-32bit-boxed-values.patch",
-        "//bazel/lean_wasm:patches/0007-emscripten-async-timers.patch",
-        "//bazel/lean_wasm:patches/0008-byte-array-copy-bool-abi.patch",
-        "//bazel/lean_wasm:patches/0009-emscripten-native-io-errors.patch",
-        "//bazel/lean_wasm:patches/0013-emscripten-compact-libraries.patch",
-        "//bazel/lean_wasm:patches/0010-http-duplex.patch",
-        "//bazel/lean_wasm:patches/0011-http-upgrade.patch",
-        "//bazel/lean_wasm:patches/0012-signal-selector.patch",
-    ],
+    nix_file_deps = wasm_runtime_patches,
     profile = "threaded",
 )
 use_repo(wasm_runtime, "lean_wasm_threaded_runtime")
@@ -85,21 +78,7 @@ wasm_runtime.runtime(
     name = "lean_wasm_compiler_runtime",
     host_lean = "@lean4_toolchain//:bin/lean",
     nix_file = "//bazel/lean_wasm:runtime.nix",
-    nix_file_deps = [
-        "//bazel/lean_wasm:patches/0001-emscripten-pthreads-follow-multi-thread.patch",
-        "//bazel/lean_wasm:patches/0002-emscripten-event-loop-stub-abi.patch",
-        "//bazel/lean_wasm:patches/0003-emscripten-os-group-stub-abi.patch",
-        "//bazel/lean_wasm:patches/0004-emscripten-temp-path-stub-abi.patch",
-        "//bazel/lean_wasm:patches/0005-wasm-erased-argument-abi.patch",
-        "//bazel/lean_wasm:patches/0006-32bit-boxed-values.patch",
-        "//bazel/lean_wasm:patches/0007-emscripten-async-timers.patch",
-        "//bazel/lean_wasm:patches/0008-byte-array-copy-bool-abi.patch",
-        "//bazel/lean_wasm:patches/0009-emscripten-native-io-errors.patch",
-        "//bazel/lean_wasm:patches/0013-emscripten-compact-libraries.patch",
-        "//bazel/lean_wasm:patches/0010-http-duplex.patch",
-        "//bazel/lean_wasm:patches/0011-http-upgrade.patch",
-        "//bazel/lean_wasm:patches/0012-signal-selector.patch",
-    ],
+    nix_file_deps = wasm_runtime_patches,
     profile = "compiler",
 )
 use_repo(wasm_runtime, "lean_wasm_compiler_runtime")

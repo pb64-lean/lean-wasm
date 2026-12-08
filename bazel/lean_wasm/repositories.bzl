@@ -156,8 +156,8 @@ lean_wasm_toolchain(
     execution_requirements = {"no-remote": "1"},
     emscripten_version = "6.0.9",
     environment = "web,worker,node",
-    lean_version = "4.34.0",
-    lean_commit = "293d5d0c0c3f3dded4688b3ccd6a33939ac5102b",
+    lean_version = "4.35.0",
+    lean_commit = "eb6cafb7290e8bd5f2937522d8d804f58f02bafc",
     runtime_abi = 1,
     profile = "%s",
 )

@@ -18,7 +18,7 @@ lean_wasm_module_cache(
     srcs = [":user_source"],
     manifest = ":user_cache_manifest",
     strip_prefix = "examples/development/user_source.lib",
-    lean_revision = "293d5d0c0c3f3dded4688b3ccd6a33939ac5102b",
+    lean_revision = "eb6cafb7290e8bd5f2937522d8d804f58f02bafc",
 )
 
 lean_wasm_module_library(
@@ -39,7 +39,7 @@ lean_wasm_module_library(
 lean_wasm_module_bundle(
     name = "user_modules",
     srcs = [":user_consumer", ":legacy_user"],
-    lean_revision = "293d5d0c0c3f3dded4688b3ccd6a33939ac5102b",
+    lean_revision = "eb6cafb7290e8bd5f2937522d8d804f58f02bafc",
 )
 
 ts_project(

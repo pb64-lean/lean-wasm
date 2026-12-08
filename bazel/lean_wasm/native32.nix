@@ -7,19 +7,20 @@ let
   };
   pkgs = import nixpkgs { config = {}; overlays = []; };
   target = pkgs.pkgsi686Linux;
-  revision = "293d5d0c0c3f3dded4688b3ccd6a33939ac5102b";
+  revision = "eb6cafb7290e8bd5f2937522d8d804f58f02bafc";
   boxedValuesPatch = ./patches/0006-32bit-boxed-values.patch;
 in
 target.lean4.overrideAttrs (old: {
   pname = "lean-wasm-module-toolchain";
-  version = "4.34.0";
+  version = "4.35.0";
   src = pkgs.fetchFromGitHub {
     owner = "leanprover";
     repo = "lean4";
     rev = revision;
-    sha256 = "1avn224978ybv6a9jzmv8l04r6rvwqlqwxqdnw5yfxwhhyf4clbh";
+    sha256 = "19fi389i88glh4n94a59idlrbkjdly2gkssxmg6zkgc1im38hg2s";
   };
-  nativeBuildInputs = [ target.cmake target.pkg-config ];
+  # CMake checks for Git when declaring Lean's optional independent checkers.
+  nativeBuildInputs = [ target.cmake target.pkg-config pkgs.gitMinimal ];
   buildInputs = (old.buildInputs or []) ++ [ target.openssl ];
   patches = [];
   postPatch = ''
