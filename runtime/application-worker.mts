@@ -5,11 +5,13 @@ import { abortReason, LeanWasmError, WasmAbiError, WorkerProtocolError } from ".
 import { loadLeanWasm, loadLeanWasmManifest } from "./loader.mjs";
 import type {
   LoadedLeanWasm,
+  LoadedLeanWasmManifest,
   LoadOptions,
   ManifestLoadOptions,
   ManifestSource,
 } from "./loader.mjs";
 import type { LeanWasmManifest, ManifestExpectations } from "./manifest.mjs";
+import { DEFAULT_PACKET_BYTE_LIMIT } from "./packet.mjs";
 import { ResourceScope } from "./scope.mjs";
 import { hasUnpairedUtf16Surrogate } from "./strict-json.mjs";
 import { WorkerClient } from "./worker-client.mjs";
@@ -380,7 +382,7 @@ function waitForWorkerReady(
 
 export async function connectLeanApplicationWorker(
   worker: Worker,
-  source: ManifestSource,
+  source: ManifestSource | (() => Promise<LoadedLeanWasmManifest>),
   options: ConnectLeanApplicationWorkerOptions = {},
 ): Promise<LeanApplicationWorkerConnection> {
   if (worker === null || typeof worker !== "object" || typeof worker.postMessage !== "function" ||
@@ -392,8 +394,10 @@ export async function connectLeanApplicationWorker(
       const stop = (): void => transport.terminate?.();
       signal.addEventListener("abort", stop, { once: true });
       try {
-        const loadedManifest = await loadLeanWasmManifest(source, {
-          baseUrl: options.baseUrl,
+        // Waiting for a shared manifest still counts against this worker's startup deadline.
+        const resolved = typeof source === "function" ? await source() : { manifest: source, baseUrl: options.baseUrl };
+        const loadedManifest = await loadLeanWasmManifest(resolved.manifest, {
+          baseUrl: resolved.baseUrl ?? options.baseUrl,
           fetch: options.fetch,
           signal,
           maxManifestBytes: options.maxManifestBytes,
@@ -427,7 +431,8 @@ export async function connectLeanApplicationWorker(
           manifest,
           response.runtimeInfo,
           new WorkerClient(transport, {
-            maxMessageBytes: options.maxMessageBytes,
+            // The worker counts only the body, which is the entire UTF-8 or binary packet.
+            maxMessageBytes: options.maxMessageBytes ?? DEFAULT_PACKET_BYTE_LIMIT,
             ownWorker: true,
           }),
           options.shutdownDeadlineMs,
@@ -517,7 +522,7 @@ export async function installLeanApplicationWorker(
     const host = WorkerHost.scoped(scope, transport, {
       invoke: body => loaded.runtime.invokeBytes(body),
       dispose: () => { loaded.runtime.dispose(); return new Uint8Array(); },
-    }, { maxMessageBytes: options.maxMessageBytes });
+    }, { maxMessageBytes: options.maxMessageBytes ?? DEFAULT_PACKET_BYTE_LIMIT });
     const info = runtimeInfo(loaded.manifest, loaded.runtime.memoryByteLength, "worker");
     endpoint.postMessage({
       protocol: APPLICATION_WORKER_PROTOCOL,

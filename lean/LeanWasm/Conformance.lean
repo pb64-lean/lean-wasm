@@ -130,12 +130,13 @@ private def floatComputation : UInt64 × Bool :=
     nan.isNaN && !nan.isFinite && infinity.isInf && !infinity.isFinite &&
       negativeZero.toBits == 0x8000000000000000)
 
+/-- Rotate the range by a runtime offset so each dispatch allocates it with the same checksum. -/
 @[noinline]
-private def allocationPressureComputation : Nat :=
-  let values := (Array.range 65536).map fun value => value * 3 + 1
+private def allocationPressureComputation (offset : Nat) : Nat :=
+  let values := (Array.range' offset 65536).map fun value => value % 65536 * 3 + 1
   values.foldl (init := 0) (· + ·)
 
-def run : Report :=
+private def runWithOffset (offset : Nat) : Report :=
   let natExact : Nat := 2 ^ 80 + 12345
   let intExact : Int := -((2 ^ 80 : Nat) : Int) - 54321
   let uint8Wrapped := UInt8.ofNat (2 ^ 8 - 1) + 2
@@ -188,8 +189,10 @@ def run : Report :=
     isizeWrapped
     floatResultBits
     floatSpecialValues
-    allocationChecksum := allocationPressureComputation
+    allocationChecksum := allocationPressureComputation offset
   }
+
+def run : Report := runWithOffset 0
 
 def Report.passed (report : Report) : Bool :=
   report.natExact == 1208925819614629174718521 &&
@@ -286,7 +289,7 @@ def dispatchRequest (request : Wire.Request) : Wire.Response :=
   else if request.operation == Wire.manifestOperation then
     Wire.success request.requestId manifest
   else if request.operation == Wire.conformanceOperation then
-    Wire.success request.requestId Conformance.encoded
+    Wire.success request.requestId (Conformance.runWithOffset request.operation.utf8ByteSize).encode
   else
     Wire.failure request.requestId "unsupported operation"
 

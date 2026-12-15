@@ -1,9 +1,9 @@
 import LeanWasm.Protocol
+import Std.Data.HashSet
 import Std.Internal.Parsec
 
 /-!
-This parser retains object members in source order because `Lean.Json` maps overwrite duplicate
-names that the host protocol must reject.
+This parser preserves object member order and rejects duplicate names after escape decoding.
 -/
 
 namespace LeanWasm.Json
@@ -18,7 +18,7 @@ inductive Value where
   | object (members : Array (String × Value))
   deriving BEq, Repr
 
-/-- Encode a parsed value without losing duplicate object members or exact number spelling. -/
+/-- Encode a parsed value without losing object member order or exact number spelling. -/
 partial def Value.encode : Value → String
   | .null => "null"
   | .bool true => "true"
@@ -171,9 +171,11 @@ mutual
     | ',' => ws; arrayCore depth output
     | _ => fail "expected ',' or ']' in array"
 
-  private partial def objectCore (depth : Nat)
+  private partial def objectCore (depth : Nat) (keys : Std.HashSet String)
       (output : Array (String × Value)) : JsonParser (Array (String × Value)) := do
     let name ← string
+    let (duplicate, keys) := keys.containsThenInsert name
+    if duplicate then fail "duplicate JSON object key"
     ws
     skipChar ':'
     ws
@@ -181,13 +183,14 @@ mutual
     let output := output.push (name, member)
     match ← any with
     | '}' => ws; return output
-    | ',' => ws; objectCore depth output
+    | ',' => ws; objectCore depth keys output
     | _ => fail "expected ',' or '}' in object"
 
   private partial def valueCore (depth : Nat) : JsonParser Value := do
-    if depth == 0 then
+    let first ← peek!
+    if depth == 0 && (first == '[' || first == '{') then
       fail "maximum JSON nesting depth exceeded"
-    match ← peek! with
+    match first with
     | '[' =>
       skip
       ws
@@ -203,7 +206,7 @@ mutual
         skip
         ws
         return .object #[]
-      return .object (← objectCore (depth - 1) #[])
+      return .object (← objectCore (depth - 1) {} #[])
     | '"' =>
       let result ← string
       ws
@@ -225,7 +228,7 @@ private def document (maxDepth : Nat) : JsonParser Value := do
   eof
   return result
 
-/-- Parse exactly one JSON document, rejecting trailing input and excessive nesting. -/
+/-- Parse one JSON document with unique object keys and at most `maxDepth` nested containers. -/
 def parse (input : String) (maxDepth : Nat := 128) : Except String Value :=
   if maxDepth == 0 then
     .error "maximum JSON nesting depth must be positive"

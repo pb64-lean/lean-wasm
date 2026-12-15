@@ -1,5 +1,5 @@
 import { decodePacket, encodeJsonPacket } from "./packet.mjs";
-import { stringifyText } from "./host-protocol.mjs";
+import { isHostErrorCode, stringifyText } from "./host-protocol.mjs";
 import type { ResourceScope } from "./scope.mjs";
 import type { SubscriptionEnvironment } from "./subscriptions.mjs";
 import { snapshotBrowserEvent } from "./event-snapshot.mjs";
@@ -22,9 +22,9 @@ import {
   encodeReleaseCommand,
 } from "./application-protocol.mjs";
 import type {
-  ApplicationDisposed,
   ApplicationFrame,
   ApplicationProtocolLimits,
+  ApplicationRemoteError,
   ApplicationResponse,
   ApplicationResourceScopeWire,
   ApplicationSubscriptionWire,
@@ -39,6 +39,7 @@ export interface LeanApplicationClientOptions<View = unknown, Output = unknown>
     extends ApplicationProtocolLimits {
   readonly session?: string;
   readonly maxQueuedCommands?: number;
+  /** Overflow closes local resources, rejects disposal, and queues a best-effort Lean shutdown. */
   readonly maxWaitingCompletions?: number;
   readonly root?: ParentNode;
   readonly subscriptionEnvironment?: Omit<SubscriptionEnvironment, "root">;
@@ -90,6 +91,10 @@ function sameHandle(left: OpaqueHandle, right: OpaqueHandle): boolean {
   return left.slot === right.slot && left.generation === right.generation;
 }
 
+function remoteError(response: ApplicationRemoteError): ApplicationProtocolError {
+  return new ApplicationProtocolError("remote", `${response.code}: ${response.message}`);
+}
+
 function sameSubscription(left: ApplicationSubscriptionWire, right: ApplicationSubscriptionWire): boolean {
   return left.key === right.key && left.resourceScope === right.resourceScope &&
     JSON.stringify(left.source) === JSON.stringify(right.source);
@@ -121,7 +126,8 @@ export class LeanApplicationClient<View = unknown, Output = unknown> {
   readonly #subscriptions = new Map<string, InstalledSubscription>();
   readonly #failedSubscriptions = new Map<string, ApplicationSubscriptionWire>();
   readonly #consumedSubscriptions = new Map<string, ApplicationSubscriptionWire>();
-  #running = false;
+  #running?: QueueJob;
+  #mayHaveSession = false;
   #initialized = false;
   #disposing = false;
   #disposed = false;
@@ -175,7 +181,7 @@ export class LeanApplicationClient<View = unknown, Output = unknown> {
     if (decodePacket(request).attachments.length) throw new ApplicationProtocolError("malformed", "application queries do not accept binary attachments");
     const packet = decodePacket(this.#invoke.invokeBytesSync(request));
     const response = decodeApplicationResponse(packet.metadata, {...this.#options, attachments: packet.attachments});
-    if (response.kind === "error") throw new ApplicationProtocolError("remote", `${response.code}: ${response.message}`);
+    if (response.kind === "error") throw remoteError(response);
     if (response.kind !== "query" || response.session !== this.#session) {
       throw new ApplicationProtocolError("malformed", "Lean returned an incompatible application query response");
     }
@@ -221,9 +227,15 @@ export class LeanApplicationClient<View = unknown, Output = unknown> {
     catch (error) { return Promise.reject(error); }
     return this.#enqueue(async () => {
       if (this.#initialized) throw new ApplicationProtocolError("malformed", "application is already initialized");
-      const response = await this.#call(command);
+      // A transport or decoding failure can hide a successful remote commit.
+      const previous = this.#mayHaveSession;
+      this.#mayHaveSession = true;
+      const response = await this.#exchange(command);
+      if (response.kind === "error") {
+        this.#mayHaveSession = previous;
+        throw remoteError(response);
+      }
       if (response.kind !== "frame") throw new ApplicationProtocolError("malformed", "initialize did not return a frame");
-      if (this.#disposing || this.#disposed) throw new ApplicationQueueError("disposed", "application was disposed");
       this.#initialized = true;
       await this.#acceptFrame(response);
       return response;
@@ -246,40 +258,56 @@ export class LeanApplicationClient<View = unknown, Output = unknown> {
   }
 
   dispose(reason: unknown = new Error("application was disposed")): Promise<void> {
-    return this.#disposal ??= this.#dispose(reason);
+    return this.#beginDisposal(reason, false);
   }
 
-  async #dispose(reason: unknown): Promise<void> {
+  #beginDisposal(reason: unknown, overflow: boolean): Promise<void> {
+    if (this.#disposal !== undefined) return this.#disposal;
     this.#disposing = true;
-    this.#removeSubscriptions();
+    // Abort handlers can call dispose synchronously. Publish the shared promise first.
+    this.#disposal = Promise.resolve().then(() => this.#finishDisposal(reason, overflow));
     const cancellation = new ApplicationQueueError("disposed", "application was disposed");
+    if (overflow) this.#running?.reject(cancellation);
     for (const job of this.#queue.splice(0)) job.reject(cancellation);
     for (const job of this.#waitingCompletions.splice(0)) job.reject(cancellation);
+    this.#removeSubscriptions();
+    // Lean may return an empty cancellation list to keep its disposal reply within the frame limit.
+    for (const requestId of this.#effects.keys()) this.#cancelEffect(requestId, reason);
+    return this.#disposal;
+  }
+
+  async #disposeRemote(): Promise<void> {
+    if (!this.#mayHaveSession) return;
+    const response = await this.#exchange(encodeDisposeCommand(this.#session, this.#encode));
+    if (response.kind === "error") {
+      if (!this.#initialized && response.code === "application" && response.message === "application is not initialized") return;
+      throw remoteError(response);
+    }
+    if (response.kind !== "disposed") {
+      throw new ApplicationProtocolError("malformed", "dispose did not return a disposed response");
+    }
+  }
+
+  async #finishDisposal(reason: unknown, overflow: boolean): Promise<void> {
+    this.#resourceScopes.clear();
+    this.#consumedSubscriptions.clear();
+    this.#failedSubscriptions.clear();
     try {
-      if (this.#initialized) {
-        await this.#enqueue(async () => {
-          const response = await this.#call(encodeDisposeCommand(this.#session, this.#encode));
-          if (response.kind !== "disposed") {
-            throw new ApplicationProtocolError("malformed", "dispose did not return a disposed response");
-          }
-          this.#acceptDisposed(response, reason);
-        }, true);
+      const local = this.#provider.closeScope(this.#scope, reason);
+      const remote = this.#enqueue(() => this.#disposeRemote(), true);
+      if (overflow) {
+        // Keep Lean calls serialized, but don't strand callers behind a stalled invocation.
+        void remote.catch(error => this.#report(error));
+        await local;
+        throw reason;
+      }
+      for (const result of await Promise.allSettled([local, remote])) {
+        if (result.status === "rejected") throw result.reason;
       }
     } finally {
-      this.#effects.clear();
-      this.#effectScopes.clear();
-      this.#resourceScopes.clear();
-      this.#consumedSubscriptions.clear();
-      this.#failedSubscriptions.clear();
-      try { await this.#provider.closeScope(this.#scope, reason); }
-      finally {
-        this.#initialized = false;
-        this.#disposed = true;
-        this.#disposing = false;
-        const error = new ApplicationQueueError("disposed", "application was disposed");
-        for (const job of this.#queue.splice(0)) job.reject(error);
-        for (const job of this.#waitingCompletions.splice(0)) job.reject(error);
-      }
+      this.#initialized = false;
+      this.#disposed = true;
+      this.#disposing = false;
     }
   }
 
@@ -299,7 +327,11 @@ export class LeanApplicationClient<View = unknown, Output = unknown> {
           return;
         }
         if (this.#waitingCompletions.length >= this.#maxWaitingCompletions) {
-          reject(new ApplicationQueueError("overflow", `application completion backlog exceeds ${this.#maxWaitingCompletions} entries`));
+          const error = new ApplicationQueueError("overflow", `application completion backlog exceeds ${this.#maxWaitingCompletions} entries`);
+          reject(error);
+          void this.#beginDisposal(error, true).catch(failure => {
+            if (failure !== error) this.#report(failure);
+          });
           return;
         }
         this.#waitingCompletions.push(job);
@@ -316,19 +348,25 @@ export class LeanApplicationClient<View = unknown, Output = unknown> {
     if (job === undefined) return;
     const waiting = this.#waitingCompletions.shift();
     if (waiting !== undefined) this.#queue.push(waiting);
-    this.#running = true;
+    this.#running = job;
     void job.run().then(value => {
-      this.#running = false;
+      this.#running = undefined;
       this.#pump();
       job.resolve(value);
     }, error => {
-      this.#running = false;
+      this.#running = undefined;
       this.#pump();
       job.reject(error);
     });
   }
 
   async #call(request: string | Uint8Array): Promise<ApplicationResponse<View, Output>> {
+    const response = await this.#exchange(request);
+    if (response.kind === "error") throw remoteError(response);
+    return response;
+  }
+
+  async #exchange(request: string | Uint8Array): Promise<ApplicationResponse<View, Output>> {
     let source: string;
     let attachments: readonly Uint8Array[] | undefined;
     if (typeof this.#invoke === "function") {
@@ -342,10 +380,7 @@ export class LeanApplicationClient<View = unknown, Output = unknown> {
     }
     const response = decodeApplicationResponse<View, Output>(source, {...this.#options,
       ...(attachments === undefined ? {} : {attachments})});
-    if (response.kind === "error") {
-      throw new ApplicationProtocolError("remote", `${response.code}: ${response.message}`);
-    }
-    if (response.session !== this.#session) {
+    if (response.kind !== "error" && response.session !== this.#session) {
       throw new ApplicationProtocolError("malformed", "Lean returned a frame for another application session");
     }
     return response;
@@ -369,6 +404,7 @@ export class LeanApplicationClient<View = unknown, Output = unknown> {
       .filter(scope => scope.parent === null || !removed.has(scope.parent));
     for (const key of removed) this.#resourceScopes.delete(key);
     const failures = await Promise.allSettled(owners.map(scope => this.#provider.closeScope(scope.handle)));
+    this.#assertActive();
     // Resolve arbitrary declaration order without recursive calls for deep trees.
     for (const source of frame.resourceScopes) {
       const path: (typeof frame.resourceScopes)[number][] = [];
@@ -386,8 +422,12 @@ export class LeanApplicationClient<View = unknown, Output = unknown> {
     return failures.flatMap(result => result.status === "rejected" ? [result.reason] : []);
   }
 
-  async #acceptFrame(frame: ApplicationFrame<View, Output>): Promise<void> {
+  #assertActive(): void {
     if (this.#disposing || this.#disposed) throw new ApplicationQueueError("disposed", "application was disposed");
+  }
+
+  async #acceptFrame(frame: ApplicationFrame<View, Output>): Promise<void> {
+    this.#assertActive();
     const revision = BigInt(frame.revision);
     if (revision <= this.#revision) throw new ApplicationProtocolError("malformed", "application frame revision did not increase");
     for (const effect of frame.effects) {
@@ -399,7 +439,7 @@ export class LeanApplicationClient<View = unknown, Output = unknown> {
       }
     }
     const cleanupErrors = await this.#reconcileResourceScopes(frame);
-    if (this.#disposing || this.#disposed) throw new ApplicationQueueError("disposed", "application was disposed");
+    this.#assertActive();
     this.#revision = revision;
 
     for (const requestId of frame.cancellations) {
@@ -407,22 +447,34 @@ export class LeanApplicationClient<View = unknown, Output = unknown> {
     }
     const retiredBindings = this.#removeSubscriptions(frame.subscriptions);
     try {
+      this.#assertActive();
       try { this.#options.onFrame?.(frame); }
       catch (error) {
+        this.#assertActive();
         const recovery = this.#options.recoverView?.(frame, error);
+        this.#assertActive();
         if (!recovery) throw error;
         const payload = await this.#sendControl(this.#controlCommand(recovery.payload));
-        if (this.#disposing || this.#disposed) throw new ApplicationQueueError("disposed", "application was disposed");
+        this.#assertActive();
         frame = {...frame, view: recovery.decode(payload)};
+        this.#assertActive();
         this.#options.onFrame?.(frame);
       }
+      this.#assertActive();
       this.#installSubscriptions(frame.subscriptions);
     } finally {
+      // A custom subscription or EventTarget can dispose the client during registration.
+      if (this.#disposing || this.#disposed) this.#removeSubscriptions();
       this.#releaseBindings(retiredBindings);
     }
-    for (const output of frame.outputs) this.#options.onOutput?.(output, frame);
+    this.#assertActive();
+    for (const output of frame.outputs) {
+      this.#options.onOutput?.(output, frame);
+      this.#assertActive();
+    }
 
     for (const effect of frame.effects) {
+      this.#assertActive();
       if (!sameHandle(effect.scope, this.#scope)) {
         throw new ApplicationProtocolError("malformed", `effect ${effect.requestId} belongs to another host scope`);
       }
@@ -438,13 +490,6 @@ export class LeanApplicationClient<View = unknown, Output = unknown> {
         .catch(error => this.#report(error));
     }
     for (const error of cleanupErrors) this.#report(error);
-  }
-
-  #acceptDisposed(response: ApplicationDisposed, reason: unknown): void {
-    for (const requestId of response.cancellations) {
-      this.#cancelEffect(requestId, reason);
-    }
-    this.#removeSubscriptions();
   }
 
   #cancelEffect(requestId: string, reason?: unknown): void {
@@ -502,6 +547,7 @@ export class LeanApplicationClient<View = unknown, Output = unknown> {
           this.#failedSubscriptions.set(source.key, source);
           continue;
         }
+        this.#assertActive();
         try {
           const owner = source.resourceScope === null ? this.#scope : this.#resourceScopes.get(source.resourceScope)!.handle;
           let installed: {source: ApplicationSubscriptionWire; scope: ResourceScope; targets: readonly (Element | null)[]};
@@ -543,6 +589,7 @@ export class LeanApplicationClient<View = unknown, Output = unknown> {
         if (previous === undefined || !sameSubscription(previous, source)) this.#subscriptionError(source, error);
         continue;
       }
+      this.#assertActive();
       this.#failedSubscriptions.delete(source.key);
       const listener: EventListener = event => {
         if (dom.options.once) {
@@ -617,12 +664,13 @@ export class LeanApplicationClient<View = unknown, Output = unknown> {
   }
 
   #subscriptionError(source: ApplicationSubscriptionWire, error: unknown): void {
+    const detail = error !== null && typeof error === "object" ? error : undefined;
     void this.#enqueue(async () => {
       const response = await this.#call(encodeSubscriptionErrorCommand(
-        this.#session, source.bindingId, source.generation,
-        error !== null && typeof error === "object" && "code" in error && "message" in error
-          ? error as import("./host-protocol.mjs").HostFailureWire
-          : { code: "unavailable", message: error instanceof Error ? error.message : String(error) },
+        this.#session, source.bindingId, source.generation, {
+          code: detail && "code" in detail && isHostErrorCode(detail.code) ? detail.code : "unavailable",
+          message: detail && "message" in detail && typeof detail.message === "string" ? detail.message : String(error),
+        },
         this.#encode,
       ));
       if (response.kind !== "frame") throw new ApplicationProtocolError("malformed", "subscription failure did not return a frame");

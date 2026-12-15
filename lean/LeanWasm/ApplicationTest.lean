@@ -168,11 +168,79 @@ private def resourceScopeChecks : IO Unit := do
   check (contains completed "\"outputs\":[\"clock completed\"]")
     "Retained scopes lost their effect continuation"
 
+private def fetchOriginChecks : IO Unit := do
+  let runtime ← Application.Runtime.create { description with
+    initCodec := Codec.array (.json String)
+    init := fun origins => pure {
+      model := (0 : UInt64)
+      effects := #[{ clockEffect with call := .fetch {
+        url := "https://example.test"
+        request := { line := { method := .get, version := .v11 }, body := .buffered ByteArray.empty }
+        originPolicy := .allowed origins
+      }}]
+    }
+  }
+  let init := fun (origins : Array String) => runtime.dispatch (
+    "{\"version\":2,\"kind\":\"initialize\",\"session\":\"fetch\",\"scope\":{\"slot\":1,\"generation\":1},\"payload\":" ++
+    (Lean.toJson origins).compress ++ "}")
+  let origins := (Array.range 64).map fun i => s!"https://{i}.example.test"
+  for invalid in #[origins.push "https://extra.example.test", #["https://example.test", "https://example.test"]] do
+    check (contains (← init invalid) "allowed origins") "Invalid Fetch origin policy was accepted"
+  check (contains (← init origins) "\"requestId\":\"1\"")
+    "Rejected Fetch initialization committed state or 64 unique origins were rejected"
+
+private def wireLimitChecks : IO Unit := do
+  let request : Browser.FetchRequest := {
+    url := "https://example.test"
+    request := { line := { method := .get, version := .v11 }, body := .buffered ByteArray.empty }
+    limits := { headerBytes := 2 * 1024 * 1024 }
+  }
+  let withHeaders := fun headers => Browser.HostCall.fetch {request with request.line.headers := headers}
+  let headers := (Array.range 256).foldl (init := Std.Http.Headers.empty) fun h _ => h.insert! "x" "y"
+  let tooLong := "".pushn 'a' (1024 * 1024 + 1)
+  let handle : Browser.Handle := {slot := 1, generation := 1}
+  let key := "".pushn '🙂' 128
+  let runtime ← Runtime.create { description with
+    init := fun initial => do
+      let call : Browser.HostCall := match initial with
+        | 1 => .fetch {request with originPolicy := .allowed #[tooLong]}
+        | 2 => .fetchOpen {request with url := ""}
+        | 3 => withHeaders (headers.insert! "x" "y")
+        | 4 => .fetchRead handle 8388609
+        | 5 => .fetch {request with url := tooLong}
+        | 6 => withHeaders (Std.Http.Headers.empty.insert! ("".pushn 'a' 257) "v")
+        | 7 => withHeaders (Std.Http.Headers.empty.insert! "x" tooLong)
+        | _ => .fetchRead handle 8388608
+      pure { model := initial, effects := #[{clockEffect with call}] }
+    resourceScopes := fun model => #[{key := if model == 8 then key ++ "🙂" else key}]
+  }
+  let init := fun (model : Nat) => runtime.dispatch (
+    "{\"version\":2,\"kind\":\"initialize\",\"session\":\"limits\",\"scope\":{\"slot\":1,\"generation\":1},\"payload\":\"" ++
+    toString model ++ "\"}")
+  for (model, error) in #[(1, "allowed origin exceeds"), (2, "URL has an invalid length"),
+      (3, "exceeds 256 headers"), (4, "Fetch read limit"), (5, "URL has an invalid length"),
+      (6, "header name"), (7, "header value"), (8, "resource scope key")] do
+    let result ← init model
+    check (contains result "\"kind\":\"error\"" && contains result error) s!"Invalid initialization accepted: {error}"
+  check (contains (← init 0) "\"requestId\":\"1\"") "Failed initialization changed state or valid wire limits failed"
+  let _ ← IO.ofExcept (Browser.Wire.HostRequest.encode
+    {requestId := 1, scope := {slot := 1, generation := 1}, call := withHeaders headers})
+  check ((SubscriptionSource.dom "#test" ("".pushn '🙂' 65)).validate matches .error _)
+    "DOM event type exceeded its UTF-16 limit"
+
 private def rejected {α : Type} : Except String α → Bool
   | .error _ => true
   | .ok _ => false
 
 private def codecChecks : IO Unit := do
+  let json := Codec.json Lean.Json
+  for duplicate in ["{\"a\":1,\"a\":2}", "{\"nested\":[{\"a\":1,\"\\u0061\":2}]}"] do
+    check (rejected (json.decode duplicate) && rejected (json.decodeBinary duplicate #[]) &&
+      rejected (Codec.rawJson.decode duplicate)) "A duplicate object key was accepted"
+  let _ ← IO.ofExcept (json.decode "[{\"a\":1},{\"a\":2}]")
+  let nested := fun value => String.ofList (List.replicate 128 '[') ++ value ++ String.ofList (List.replicate 128 ']')
+  let _ ← IO.ofExcept (Codec.rawJson.decode (nested "0"))
+  check (rejected (Codec.rawJson.decode (nested "{}"))) "An empty object exceeded the JSON nesting limit"
   let codec := Codec.pair (Codec.array (Codec.option (Codec.pair Codec.bytes (Codec.json String)))) Codec.rawJson
   let value := (#[none, some (ByteArray.mk #[0, 255, 128], "λ"), some (ByteArray.empty, "")],
     "{\"$object\":{\"$binary\":0}}")
@@ -212,6 +280,120 @@ private def binaryFrameChecks : IO Unit := do
   check (contains failed.source "attachment limit") "Oversized attachment table was not rejected"
   let next ← call "{\"version\":2,\"kind\":\"dispatch\",\"session\":\"binary-limit\",\"payload\":false}"
   check (contains next.source "\"view\":1,") "Rejected binary frame changed resident state"
+
+private def effectAttachmentChecks : IO Unit := do
+  let body := ByteArray.mk #[1]
+  let fetch := { clockEffect with call := .fetch {
+    url := "https://example.test"
+    request := { line := { method := .post, version := .v11 }, body := .buffered body }
+    limits := { requestBytes := 1 }
+  }}
+  let codec := fun (target : String) (replacement : ByteArray) => { Codec.json String with
+    encodeBinary := fun value => do
+      if value == target then set #[replacement]
+      return LeanWasm.Wire.jsonString value
+  }
+  let app : Description String String Msg String String := {
+    initCodec := .json String, messageCodec
+    viewCodec := codec "view" (ByteArray.mk #[1, 2])
+    outputCodec := codec "output" (ByteArray.mk #[2])
+    init := fun model => pure { model, effects := #[fetch], outputs := #[model] }
+    update := fun model _ => pure (.pure model)
+    view := .ok
+  }
+  let runtime ← Runtime.create app
+  let init := fun value => do
+    let source := "{\"version\":2,\"kind\":\"initialize\",\"session\":\"fetch\",\"scope\":{\"slot\":1,\"generation\":1},\"payload\":" ++
+      LeanWasm.Wire.jsonString value ++ "}"
+    let input ← IO.ofExcept (Packet.encode {source})
+    IO.ofExcept (Packet.decode (← runtime.dispatchBytes input))
+  for target in ["view", "output"] do
+    let failed ← init target
+    check (contains failed.source "changed a validated effect attachment")
+      s!"The {target} codec overwrote the Fetch body"
+  let frame ← init "valid"
+  check (contains frame.source "\"revision\":\"1\"" && contains frame.source "\"requestId\":\"1\"" &&
+    frame.attachments == #[body]) "Rejected codec changed resident state or corrupted the Fetch body"
+
+private def dispatchCommand (runtime : Runtime Model Init Message View Output) (binary : Bool)
+    (source : String) : IO String := do
+  if !binary then return ← runtime.dispatch source
+  let input ← IO.ofExcept (Packet.encode {source})
+  let output ← IO.ofExcept (Packet.decode (← runtime.dispatchBytes input))
+  return output.source
+
+private def responseChecks : IO Unit := do
+  let nested := fun (depth : Nat) (value : String) => ("".pushn '[' depth ++ value).pushn ']' depth
+  let app : Description Nat Nat String String String := {
+    initCodec := .json Nat, messageCodec := .json String, viewCodec := .rawJson, outputCodec := .rawJson
+    init := fun model => pure (.pure model)
+    update := fun model message => pure <| match message with
+      | "view" => .pure 128
+      | "output" => { model := 42, outputs := #[nested 127 "0"] }
+      | "escaped" => { model := 42, outputs := #[nested 125 "{\"$binary\":0}"] }
+      | "units" => .pure 300
+      | "bytes" => .pure 301
+      | _ => { model := model + 1, outputs := #[nested 126 "0"] }
+    view := fun model => pure <| match model with
+      | 0 => nested 127 "0"
+      | 128 => nested 128 "0"
+      | 300 => LeanWasm.Wire.jsonString ("".pushn '🙂' 300)
+      | 301 => LeanWasm.Wire.jsonString ("".pushn 'λ' 300)
+      | _ => toString model
+    control := fun _ payload => pure (42, if payload == .null then
+      .object #[("key", .null), ("key", .null)] else .number "0,\"extra\":1")
+    maxFrameChars := 640
+    maxFrameBytes := 700
+  }
+  let init := fun (model : Nat) =>
+    "{\"version\":2,\"kind\":\"initialize\",\"session\":\"test\",\"scope\":{\"slot\":1,\"generation\":1},\"payload\":" ++
+    toString model ++ "}"
+  let dispatch := fun message =>
+    "{\"version\":2,\"kind\":\"dispatch\",\"session\":\"test\",\"payload\":" ++ LeanWasm.Wire.jsonString message ++ "}"
+  for binary in [false, true] do
+    let runtime ← Runtime.create app
+    let call := dispatchCommand runtime binary
+    let reject := fun source expected => do
+      let result ← call source
+      check (contains result "\"kind\":\"error\"" && contains result expected) s!"Expected {expected}, got {result}"
+    reject (init 128) "nesting depth"
+    check (contains (← call (init 0)) "\"revision\":\"1\"") "Invalid initialization committed or valid depth failed"
+    reject (dispatch "view") "nesting depth"
+    reject (dispatch "output") "nesting depth"
+    reject (dispatch "units") "UTF-16"
+    reject "{\"version\":2,\"kind\":\"control\",\"session\":\"test\",\"payload\":null}" "duplicate JSON object key"
+    reject "{\"version\":2,\"kind\":\"control\",\"session\":\"test\",\"payload\":1}" "unknown field extra"
+    reject (dispatch "bytes") "byte limit"
+    if binary then reject (dispatch "escaped") "nesting depth"
+    let next ← call (dispatch "next")
+    check (contains next "\"revision\":\"2\"" && contains next "\"view\":1," &&
+      contains next ("\"outputs\":[" ++ nested 126 "0" ++ "]")) "Rejected response changed the model or revision"
+
+private def disposalChecks : IO Unit := do
+  let app := {description with
+    init := fun model => pure {model}
+    update := fun model _ => pure {
+      model := model + 1
+      effects := #[{key := s!"timer-{model}", call := .sleep 60000, resume := fun _ => pure .increment}]
+    }
+    subscriptions := fun _ => #[]
+    maxFrameChars := 450
+  }
+  let init := "{\"version\":2,\"kind\":\"initialize\",\"session\":\"timers\",\"scope\":{\"slot\":1,\"generation\":1},\"payload\":\"0\"}"
+  let dispatch := "{\"version\":2,\"kind\":\"dispatch\",\"session\":\"timers\",\"payload\":\"increment\"}"
+  let dispose := "{\"version\":2,\"kind\":\"dispose\",\"session\":\"timers\"}"
+  for binary in [false, true] do
+    let runtime ← Runtime.create app
+    let call := dispatchCommand runtime binary
+    check (contains (← call init) "\"revision\":\"1\"") "Timer session failed to initialize"
+    for i in [1:101] do
+      check (contains (← call dispatch) s!"\"requestId\":\"{i}\"") s!"Failed to schedule timer {i}"
+    let disposed ← call dispose
+    check (disposed == "{\"version\":2,\"kind\":\"disposed\",\"session\":\"timers\",\"cancellations\":[]}")
+      s!"Expected a bounded disposal acknowledgement, got {disposed}"
+    check (contains (← call init) "\"revision\":\"1\"") "Disposal left the timer session live"
+    check (contains (← call dispatch) "\"requestId\":\"101\"") "Disposal reused a timer ID"
+    check (contains (← call dispose) "\"cancellations\":[\"101\"]") "Normal disposal lost its cancellations"
 
 private def queryChecks : IO Unit := do
   let queryDescription := {description with
@@ -288,13 +470,18 @@ private def controlChecks : IO Unit := do
   check (contains current "\"payload\":\"4\"") "Rejected control committed its model change"
 
 def testMain : IO Unit := do
+  disposalChecks
   controlChecks
   queryChecks
   codecChecks
   binaryFrameChecks
+  effectAttachmentChecks
+  responseChecks
+  wireLimitChecks
   transitionChecks
   subscriptionChecks
   resourceScopeChecks
+  fetchOriginChecks
   let runtime ← Application.Runtime.create description
   let initialized ← runtime.dispatch (
     "{\"version\":2,\"kind\":\"initialize\",\"session\":\"test\"," ++

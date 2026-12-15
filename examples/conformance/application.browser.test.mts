@@ -3,7 +3,7 @@ import test from "node:test";
 import { browserTools } from "../../testing/browser.mjs";
 import { serveStatic } from "../../testing/static-server.mjs";
 
-test("real Lean application shutdown handles pending frames, rejected startup, and an infinite computation", {timeout: 120000}, async () => {
+test("real Lean applications roll back invalid frames and shut down after rejected startup or blocked work", {timeout: 120000}, async () => {
   const server = await serveStatic(new URL("../../", import.meta.url));
   const tools = await browserTools();
   try {
@@ -18,7 +18,7 @@ test("real Lean application shutdown handles pending frames, rejected startup, a
         const results = await page.evaluate(async () => {
           const {BrowserEffectProvider, connectLeanApplicationWorker} = await import("../../runtime/index.mjs");
           const results: unknown[] = [];
-          for (const mode of ["pending", "rejected", "hang"] as const) {
+          for (const mode of ["limits", "pending", "rejected", "hang"] as const) {
             const worker = new Worker("./application-worker.mjs", {type: "module"});
             const entered = new Promise<void>(resolve => worker.addEventListener("message", event => {
               if (event.data?.kind === "entering-hang") resolve();
@@ -32,7 +32,24 @@ test("real Lean application shutdown handles pending frames, rejected startup, a
             const errors: string[] = [];
             const client = loaded.createClient(provider, {onFrame: frame => frames.push(frame.view), onError: error => errors.push(String(error))});
             let result: unknown;
-            if (mode === "rejected") {
+            if (mode === "limits") {
+              await client.initialize(false);
+              for (const [message, reason] of [
+                ["long-origin", "browser Fetch allowed origin exceeds"],
+                ["empty-url", "browser Fetch URL has an invalid length"],
+                ["many-headers", "browser Fetch request exceeds 256 headers"],
+                ["large-read", "browser Fetch read limit"],
+                ["long-key", "resource scope key has an invalid length"],
+              ]) {
+                const failure = await client.dispatch(message).then(() => undefined, error => error);
+                if (failure?.code !== "remote" || !failure.message.startsWith("application: " + reason)) {
+                  throw new Error(`Expected Lean to reject ${message}, got ${failure ?? "a frame"}`);
+                }
+              }
+              const {revision} = await client.dispatch("increment");
+              await Promise.all([client.dispose(), loaded.dispose()]);
+              result = {mode, revision, frames};
+            } else if (mode === "rejected") {
               const failure = await client.initialize(true).then(() => "accepted", error => error.message);
               await Promise.all([client.dispose(), loaded.dispose()]);
               result = {mode, failure, frames};
@@ -55,6 +72,7 @@ test("real Lean application shutdown handles pending frames, rejected startup, a
           return results;
         });
         assert.deepEqual(results, [
+          {mode: "limits", revision: "2", frames: [0, 1], terminated: 1, disposed: true, errors: []},
           {mode: "pending", failure: "disposed", frames: [0, 1], bounded: true, terminated: 1, disposed: true, errors: []},
           {mode: "rejected", failure: "application: requested initialization failure", frames: [], terminated: 1, disposed: true, errors: []},
           {mode: "hang", failure: "closed", frames: [0, 1], bounded: true, terminated: 1, disposed: true, errors: []},

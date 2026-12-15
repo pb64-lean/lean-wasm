@@ -129,7 +129,10 @@ identity, and remain loaded for the main runtime's lifetime.
 revision-checked module loading, a virtual filesystem, and dynamic linking.
 The `module_data` extension builds matching 32-bit, GMP-disabled `.olean`,
 `.olean.server`, `.olean.private`, `.ir.sig`, and `.ir` files.
-`lean_wasm_module_bundle` packages complete module sets for browser loading.
+`lean_wasm_module_bundle` accepts the repository's `:init`, `:std`, and `:lean`
+targets, source libraries, and verified caches. Each must supply a producer
+manifest with the compiler revision, object layout, and artifact hashes.
+Raw files lack the word size needed to verify compatibility.
 AOT applications ship none of these artifacts. See the
 [compiler build](../../lean/LeanWasm/Development/BUILD.bazel).
 

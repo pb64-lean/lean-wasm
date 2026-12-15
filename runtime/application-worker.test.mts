@@ -6,7 +6,10 @@ import {
   connectLeanApplicationWorker,
   installLeanApplicationWorker,
 } from "./application-worker.mjs";
+import { createWasmComputation } from "./computation.mjs";
+import { BrowserEffectProvider } from "./effect-provider.mjs";
 import type { LeanWasmManifest } from "./manifest.mjs";
+import { encodeJsonPacket } from "./packet.mjs";
 import { requestMessage, successMessage, WORKER_PROTOCOL } from "./worker-protocol.mjs";
 import { echoFixture, emscriptenEchoFixture } from "./test-fixture.mjs";
 
@@ -105,6 +108,53 @@ test("application worker connection checks startup identity, invokes text, and t
   const first = connection.dispose();
   assert.equal(connection.dispose(), first);
   await first;
+  assert.equal(worker.terminated, 1);
+});
+
+test("isolated computations share one Response manifest and its final URL across workers", async () => {
+  const source = { ...manifest(), dispatchType: "bytes" as const };
+  const response = new Response(JSON.stringify(source));
+  const url = "https://cdn.example.test/release/application.manifest.json";
+  Object.defineProperty(response, "url", { value: url });
+  const workers: FakeBrowserWorker[] = [];
+  const executor = createWasmComputation(() => {
+    const worker = new FakeBrowserWorker();
+    workers.push(worker);
+    worker.respond = value => {
+      const input = value as Record<string, unknown>;
+      if (input.protocol === APPLICATION_WORKER_PROTOCOL) {
+        assert.equal(input.baseUrl, url);
+        worker.emit(ready(input, source));
+      } else if (input.kind === "request") {
+        worker.emit(successMessage(input.id as number, input.body as Uint8Array));
+      }
+    };
+    return worker as unknown as Worker;
+  }, response);
+  const cancellation = new AbortController();
+  const cancelled = assert.rejects(executor.run(Uint8Array.of(0), { signal: cancellation.signal }), { name: "AbortError" });
+  const inputs = [Uint8Array.of(1), Uint8Array.of(2)];
+  const concurrent = Promise.all(inputs.map(input => executor.run(input)));
+  cancellation.abort();
+  await cancelled;
+  assert.deepEqual(workers[0].sent, []);
+  assert.deepEqual(await concurrent, inputs);
+  assert.deepEqual(await executor.run(Uint8Array.of(3)), Uint8Array.of(3));
+  executor.dispose();
+  assert.deepEqual(workers.map(worker => worker.terminated), [1, 1, 1, 1]);
+});
+
+test("disposing an executor cancels its pending shared manifest read", async () => {
+  let cancelled = false;
+  const response = new Response(new ReadableStream({ cancel() { cancelled = true; } }));
+  const worker = new FakeBrowserWorker();
+  const executor = createWasmComputation(() => worker as unknown as Worker, response);
+  const pending = assert.rejects(executor.run(new Uint8Array()), { name: "AbortError" });
+  assert.equal(response.body!.locked, true);
+  executor.dispose();
+  await pending;
+  assert.equal(cancelled, true);
+  assert.equal(response.body!.locked, false);
   assert.equal(worker.terminated, 1);
 });
 
@@ -256,8 +306,58 @@ test("worker installer loads authenticated bytes and serves the generic invoke t
   await installed.dispose();
 });
 
+for (const dispatchType of ["text", "bytes"] as const) {
+  test(`default application worker delivers a frame above 16 MiB (${dispatchType})`, async () => {
+    const binary = dispatchType === "bytes";
+    const size = 16 * 1024 * 1024;
+    const view = binary ? new Uint8Array(size).fill(7) : "🦀".repeat(size / 4);
+    const encode = (response: unknown) => binary ? encodeJsonPacket(response) : encoder.encode(JSON.stringify(response));
+    const frame = encode({
+      version: 2, kind: "frame", session: "large", revision: "1", generation: "1", view,
+      resourceScopes: [], effects: [], cancellations: [], subscriptions: [], outputs: [],
+    });
+    assert.ok(frame.byteLength > size);
+    const replies = [frame, encode({version: 2, kind: "disposed", session: "large", cancellations: []})];
+    const glue = encoder.encode("export default function application() {}");
+    const wasm = echoFixture({growMemory: false});
+    const source = {...manifest(digest(glue), digest(wasm)), dispatchType};
+    const module = await emscriptenEchoFixture(wasm);
+    const heap = new Uint8Array(module.HEAPU8.byteLength + frame.byteLength);
+    const worker = new FakeBrowserWorker();
+    const endpoint = new FakeWorkerGlobal();
+    worker.respond = value => endpoint.emit(value);
+    endpoint.postMessage = value => worker.emit(value);
+    const installation = installLeanApplicationWorker(endpoint, {
+      fetch: async input => new Response(String(input).endsWith(".mjs") ? glue : wasm),
+      importModule: async () => ({default: () => ({
+        ...module,
+        HEAPU8: heap,
+        _lean_wasm_dispatch_type: () => binary ? 1 : 0,
+        _lean_wasm_invoke(pointer: number) {
+          // Let the Wasm fixture echo the application response in place of the command.
+          const reply = replies.shift()!;
+          heap.set(reply, pointer);
+          return module._lean_wasm_invoke(pointer, reply.byteLength);
+        },
+      })}),
+    });
+    const [installed, connection] = await Promise.all([
+      installation,
+      connectLeanApplicationWorker(worker as unknown as Worker, source, {baseUrl: "https://example.test/app.json"}),
+    ]);
+    const provider = new BrowserEffectProvider({}, {allowedCapabilities: []});
+    const client = connection.createClient(provider, {session: "large"});
+    try {
+      assert.deepEqual((await client.initialize(null)).view, view);
+    } finally {
+      await connection.dispose();
+      await installed.dispose();
+      await provider.dispose();
+    }
+  });
+}
+
 test("worker shutdown drains its application before closing the transport", async () => {
-  const {BrowserEffectProvider} = await import("./effect-provider.mjs");
   const worker = new FakeBrowserWorker();
   const commands: string[] = [];
   worker.respond = value => {
@@ -289,7 +389,6 @@ test("worker shutdown drains its application before closing the transport", asyn
 });
 
 test("application-aware shutdown terminates a worker stuck in a Lean invocation", async () => {
-  const {BrowserEffectProvider} = await import("./effect-provider.mjs");
   const worker = new FakeBrowserWorker();
   worker.respond = value => {
     const request = value as Record<string, unknown>;

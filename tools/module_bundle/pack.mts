@@ -1,4 +1,5 @@
 import { DEVELOPMENT_MODULE_PACK_SCHEMA, moduleArtifactBase, moduleArtifactSuffixes, moduleArtifactHeaderError } from "../../runtime/module-artifacts.mjs";
+import { parseStrictJson } from "../../runtime/strict-json.mjs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { gzipSync } from "node:zlib";
@@ -12,13 +13,16 @@ interface Input {
   readonly files: readonly { readonly source: string; readonly path: string; readonly destination?: string }[];
 }
 
-interface CacheManifest {
-  readonly schemaVersion: 1;
+interface ProducerMetadata {
   readonly revision: string;
   readonly wordBits: 32;
   readonly useGmp: false;
-  readonly files: readonly { readonly path: string; readonly bytes: number; readonly sha256: string }[];
   readonly legacyModules: readonly string[];
+}
+
+interface CacheManifest extends ProducerMetadata {
+  readonly schemaVersion: 1;
+  readonly files: readonly { readonly path: string; readonly bytes: number; readonly sha256: string }[];
 }
 
 const args = process.argv.slice(2);
@@ -26,7 +30,7 @@ const mode = args[0]?.startsWith("--") ? args.shift() : "--pack";
 const [specPath, output, manifestPath] = args;
 if (!specPath || !output || (mode === "--pack" && !manifestPath)) throw new Error("expected specification, output and (for packs) manifest paths");
 if (!["--pack", "--cache-index", "--cache-import"].includes(mode!)) throw new Error(`unknown module artifact operation: ${mode}`);
-const spec = JSON.parse(await readFile(specPath, "utf8")) as Input;
+const spec = parseStrictJson(await readFile(specPath, "utf8")) as Input;
 if (!/^[a-f0-9]{40}$/.test(spec.revision)) throw new Error("module package requires an exact Lean revision");
 const entries: { path: string; offset: number; size: number }[] = [];
 const contents: Buffer[] = [];
@@ -47,27 +51,37 @@ for (const file of files) {
   offset += bytes.byteLength;
 }
 const modules = new Set([...paths].map(path => moduleArtifactBase(path)!));
-let prior: CacheManifest | undefined;
-if (mode === "--cache-import") {
-  if (!spec.manifest) throw new Error("cached modules require their producer manifest");
-  prior = JSON.parse(await readFile(spec.manifest, "utf8")) as CacheManifest;
-}
+const manifests: CacheManifest[] = [];
 const legacyModules = new Set<string>();
-function addLegacy(value: unknown): void {
-  if (!Array.isArray(value) || value.some(name => typeof name !== "string" || !modules.has(name))) {
+function checkProducer(producer: ProducerMetadata) {
+  const {revision, wordBits, useGmp} = producer;
+  if (revision !== spec.revision || wordBits !== 32 || useGmp !== false) {
+    throw new Error("module provenance does not match the wasm32 compiler revision/layout");
+  }
+  if (!Array.isArray(producer.legacyModules) || producer.legacyModules.some(name => !modules.has(name))) {
     throw new Error("invalid legacy module metadata");
   }
-  for (const name of value as string[]) legacyModules.add(name);
+  for (const name of producer.legacyModules) legacyModules.add(name);
+  return {revision, wordBits, useGmp};
 }
-if (spec.metadata) addLegacy(JSON.parse(await readFile(spec.metadata, "utf8")));
-if (prior) addLegacy(prior.legacyModules);
-for (const path of spec.moduleManifests ?? []) {
-  const manifest = JSON.parse(await readFile(path, "utf8")) as CacheManifest;
-  if (manifest.schemaVersion !== 1 || manifest.revision !== spec.revision || manifest.wordBits !== 32 || manifest.useGmp !== false) {
-    throw new Error("module manifest provenance does not match the wasm32 compiler revision/layout");
+
+// Only the compiler's indexing action can create a new manifest. Packaging
+// and cache imports require manifests covering the exact artifacts supplied.
+let provenance: ReturnType<typeof checkProducer> | undefined;
+if (mode === "--cache-index") {
+  if (!spec.metadata) throw new Error("module indexing requires compiler metadata");
+  provenance = checkProducer(parseStrictJson(await readFile(spec.metadata, "utf8")) as ProducerMetadata);
+} else {
+  const sources = mode === "--pack" ? spec.moduleManifests : [spec.manifest];
+  for (const source of sources ?? []) {
+    if (!source) throw new Error("module artifacts require a producer manifest");
+    const manifest = parseStrictJson(await readFile(source, "utf8")) as CacheManifest;
+    if (manifest.schemaVersion !== 1 || !Array.isArray(manifest.files)) throw new Error("invalid module manifest");
+    provenance = checkProducer(manifest);
+    manifests.push(manifest);
   }
-  addLegacy(manifest.legacyModules);
 }
+if (!provenance) throw new Error("module artifacts require a producer manifest");
 const sidecarSizes = new Map<string, number[]>();
 for (const entry of entries) {
   if (!entry.path.endsWith(".olean")) {
@@ -89,19 +103,29 @@ for (const module of modules) {
 }
 const digest = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
 const cache: CacheManifest = {
-  schemaVersion: 1, revision: spec.revision, wordBits: 32, useGmp: false,
+  schemaVersion: 1, ...provenance,
   legacyModules: [...legacyModules].sort(),
   files: entries.map((entry, index) => ({path: entry.path, bytes: entry.size, sha256: digest(contents[index]!)})),
 };
-if (mode === "--cache-import") {
-  if (!prior) throw new Error("cached modules require their producer manifest");
-  if (prior.schemaVersion !== 1 || prior.revision !== cache.revision || prior.wordBits !== 32 || prior.useGmp !== false) {
-    throw new Error("cached module provenance does not match the wasm32 compiler revision/layout");
+if (manifests.length) {
+  const actual = new Map(cache.files.map(file => [file.path, file]));
+  const covered = new Set<string>();
+  for (const manifest of manifests) {
+    // Producer manifests are sorted and unique. Different packages may
+    // legitimately share the same transitive dependency.
+    let previous = "";
+    for (const file of manifest.files) {
+      const current = actual.get(file.path);
+      if (file.path <= previous || !current || file.bytes !== current.bytes || file.sha256 !== current.sha256) {
+        throw new Error("module content does not match its producer manifest: " + file.path);
+      }
+      previous = file.path;
+      covered.add(file.path);
+    }
   }
-  if (!Array.isArray(prior.files) || prior.files.length !== cache.files.length || prior.files.some((file, index) => {
-    const current = cache.files[index]!;
-    return file.path !== current.path || file.bytes !== current.bytes || file.sha256 !== current.sha256;
-  })) throw new Error("cached module content does not match its producer manifest");
+  if (covered.size !== actual.size) throw new Error("module artifacts missing from producer manifests");
+}
+if (mode === "--cache-import") {
   // Validate the complete cache before making any artifacts available to dependents.
   for (const [index, file] of files.entries()) {
     if (!file.destination) throw new Error(`missing cache destination: ${file.path}`);
@@ -112,7 +136,7 @@ if (mode === "--cache-import") {
 if (mode !== "--pack") {
   await writeFile(output, JSON.stringify(cache) + "\n");
 } else {
-  const header = Buffer.from(JSON.stringify({ schemaVersion: DEVELOPMENT_MODULE_PACK_SCHEMA, revision: spec.revision, wordBits: 32, useGmp: false, legacyModules: [...legacyModules].sort(), files: entries }));
+  const header = Buffer.from(JSON.stringify({ schemaVersion: DEVELOPMENT_MODULE_PACK_SCHEMA, ...provenance, legacyModules: cache.legacyModules, files: entries }));
   const length = Buffer.alloc(4);
   length.writeUInt32LE(header.byteLength);
   const raw = Buffer.concat([length, header, ...contents]);
@@ -120,7 +144,7 @@ if (mode !== "--pack") {
   await writeFile(output, packed);
   await writeFile(manifestPath!, JSON.stringify({
     schemaVersion: DEVELOPMENT_MODULE_PACK_SCHEMA,
-    revision: spec.revision, wordBits: 32, useGmp: false,
+    ...provenance,
     file: basename(output), bytes: packed.byteLength, uncompressedBytes: raw.byteLength,
     sha256: digest(packed), modules: modules.size,
   }) + "\n");

@@ -158,6 +158,10 @@ const fetchCredentials = new Set<FetchCredentialsWire>(["omit", "same-origin", "
 const fetchRedirects = new Set<FetchRedirectWire>(["follow", "error", "manual"]);
 const fetchResponseTypes = new Set<FetchResponseTypeWire>(["basic", "cors", "default", "error", "opaque", "opaqueredirect"]);
 
+export function isHostErrorCode(value: unknown): value is HostErrorCode {
+  return typeof value === "string" && hostErrorCodes.has(value as HostErrorCode);
+}
+
 function positive(value: number | undefined, fallback: number, label: string): number {
   const result = value ?? fallback;
   if (!Number.isSafeInteger(result) || result <= 0) throw new RangeError(`${label} must be a positive safe integer`);

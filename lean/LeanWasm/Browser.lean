@@ -313,6 +313,19 @@ namespace Wire
 
 def version : UInt32 := 2
 
+-- host-protocol.mts counts Unicode scalars, including for individual Fetch origins.
+private def maxTextScalars : Nat := 1024 * 1024
+private def maxBinaryBytes : Nat := 8 * 1024 * 1024
+private def maxHeaders : Nat := 256
+
+private def checkText (value label : String) (maximum := maxTextScalars) (allowEmpty := true) :
+    Except String Unit := do
+  if value.length > maximum || (!allowEmpty && value.isEmpty) then
+    throw s!"{label} has an invalid length"
+
+private def checkBinary (bytes : ByteArray) : Except String Unit := do
+  if bytes.size > maxBinaryBytes then throw "host binary value exceeds its byte limit"
+
 private def handleJson (handle : Handle) : String :=
   "{\"slot\":" ++ toString handle.slot ++
   ",\"generation\":" ++ toString handle.generation ++ "}"
@@ -489,6 +502,7 @@ private def validateFetchPolicy (request : FetchRequest) : Except String Unit :=
     | _ => throw "browser Fetch keyed retry requires exactly one Idempotency-Key"
 
 private def validateFetchRequest (request : FetchRequest) (streaming : Bool) : Except String Unit := do
+  checkText request.url "browser Fetch URL" maxTextScalars false
   let method := request.methodName
   unless !method.isEmpty && method.length ≤ 32 && method.toList.all (fun c =>
       c.isAlphanum && c.toNat < 128 || "!#$%&'*+-.^_`|~".contains c) do
@@ -501,19 +515,28 @@ private def validateFetchRequest (request : FetchRequest) (streaming : Bool) : E
       request.limits.responseBytes > 0 && request.limits.responseBytes ≤ safeMaximum &&
       request.limits.headerBytes > 0 && request.limits.headerBytes ≤ safeMaximum do
     throw "browser Fetch byte limits must be positive JavaScript safe integers"
-  let headerBytes := request.request.line.headers.toList.foldl (init := 0) fun total (name, value) =>
-    total + (toString name).utf8ByteSize + (toString value).utf8ByteSize + 4
+  let headers := request.request.line.headers.toList
+  if headers.length > maxHeaders then throw s!"browser Fetch request exceeds {maxHeaders} headers"
+  let mut headerBytes := 0
+  for (name, value) in headers do
+    let name := toString name
+    let value := toString value
+    checkText name "browser Fetch header name" 256 false
+    checkText value "browser Fetch header value"
+    headerBytes := headerBytes + name.utf8ByteSize + value.utf8ByteSize + 4
   if headerBytes > request.limits.headerBytes.toNat then
     throw "browser Fetch request headers exceed the configured byte limit"
   match request.authentication with
   | .anonymous => pure ()
-  | .required permission =>
-      if permission.isEmpty || permission.length > 1024 then
-        throw "browser Fetch authentication permission has an invalid length"
+  | .required permission => checkText permission "browser Fetch authentication permission" 1024 false
   match request.originPolicy with
   | .allowed origins =>
-      if origins.isEmpty || origins.size > 256 || origins.any (·.isEmpty) then
-        throw "browser Fetch allowed origins must be a nonempty bounded list"
+      if origins.isEmpty || origins.size > 64 || origins.any (·.isEmpty) then
+        throw "browser Fetch allowed origins must contain between 1 and 64 nonempty origins"
+      if origins.any (·.length > maxTextScalars) then
+        throw s!"browser Fetch allowed origin exceeds {maxTextScalars} Unicode scalar values"
+      if (Std.HashSet.ofArray origins).size != origins.size then
+        throw "browser Fetch allowed origins contain duplicates"
   | .sameOrigin | .any => pure ()
   if request.redirect == .follow && request.originPolicy != .any then
     throw "browser Fetch redirect follow requires an unrestricted origin policy"
@@ -521,6 +544,7 @@ private def validateFetchRequest (request : FetchRequest) (streaming : Bool) : E
   | .buffered bytes =>
       if bytes.size > request.limits.requestBytes.toNat then
         throw "browser Fetch request body exceeds the configured byte limit"
+      checkBinary bytes
   | .stream expectedBytes =>
       unless streaming do throw "buffered Fetch requires a buffered request body"
       if let some expectedBytes := expectedBytes then
@@ -644,6 +668,13 @@ def validMemberName (name : String) : Bool :=
 private partial def validateDomValue (value : LeanWasm.Json.Value) (depth : Nat := 0) : Except String Unit := do
   if depth > 64 then throw "DOM value exceeds its nesting limit"
   match value with
+  | .number source =>
+      -- DOM values must stay finite after JavaScript converts the JSON number to binary64.
+      let magnitude := (source.dropPrefix "-").toString
+      let finite : Bool := match Lean.Syntax.decodeScientificLitVal? magnitude with
+        | some (m, sign, e) => (Float.ofScientific m sign e).isFinite
+        | none => magnitude.toNat?.any (·.toFloat.isFinite)
+      unless finite do throw "DOM numbers must be finite"
   | .object members =>
       if members.size > 4096 then throw "DOM value has too many fields"
       let mut names : Array String := #[]
@@ -662,9 +693,15 @@ private def validateDomOperation (operation : DomOperation) : Except String Unit
       unless validMemberName name do throw "Invalid DOM member name"
   | _ => pure ()
   match operation with
+  | .setText value => checkText value "DOM text"
+  | .setAttribute name value =>
+      checkText name "DOM attribute name" 256 false
+      checkText value "DOM attribute value"
   | .write _ value =>
+      checkText value "DOM property value"
       validateDomValue (← LeanWasm.Json.Parser.parse value)
   | .invoke _ arguments =>
+      checkText arguments "DOM arguments"
       let value ← LeanWasm.Json.Parser.parse arguments
       let .array _ := value | throw "DOM method arguments must be a JSON array"
       validateDomValue value
@@ -676,17 +713,41 @@ private def validateDomOperation (operation : DomOperation) : Except String Unit
 
 private def validateHostRequest (request : HostRequest) : Except String Unit := do
   match request.call with
-  | .domCall _ operation => validateDomOperation operation
   | .extension name _ | .compute name _ =>
     unless validExtensionName name do throw "Invalid host operation name"
+  | _ => pure ()
+  match request.call with
+  | .domCall _ operation => validateDomOperation operation
+  | .domQuery selector => checkText selector "DOM selector" 4096 false
+  | .domCreate tag => checkText tag "DOM tag" 256 false
+  | .consoleWrite _ text | .webSocketSend _ (.text text) | .extension _ (.text text) =>
+    checkText text "host text"
+  | .storageGet _ key | .storageRemove _ key => checkText key "storage key"
+  | .storageSet _ key value =>
+    checkText key "storage key"
+    checkText value "storage value"
+  | .readFile path | .removeFile path => checkText path "file path" 4096 false
+  | .writeFile path contents =>
+    checkText path "file path" 4096 false
+    checkBinary contents
+  | .fileRead _ _ maximumBytes =>
+    if maximumBytes.toNat > maxBinaryBytes then throw "file read exceeds its byte limit"
+  | .webSocketClose _ code reason =>
+    unless code == 1000 || (3000 ≤ code && code ≤ 4999) do throw "invalid WebSocket close code"
+    if reason.utf8ByteSize > 123 then throw "WebSocket close reason exceeds 123 UTF-8 bytes"
+  | .fetchWrite _ bytes | .workerCall _ bytes | .webSocketSend _ (.bytes bytes)
+  | .extension _ (.bytes bytes) | .compute _ bytes => checkBinary bytes
   | .fetch fetchRequest =>
     validateFetchRequest fetchRequest false
   | .fetchOpen fetchRequest =>
     validateFetchRequest fetchRequest true
   | .fetchRead _ maximumBytes =>
-    unless maximumBytes > 0 && maximumBytes ≤ 9007199254740991 do
-      throw "browser Fetch read limit must be a positive JavaScript safe integer"
+    unless maximumBytes > 0 && maximumBytes.toNat ≤ maxBinaryBytes do
+      throw s!"browser Fetch read limit must be between 1 and {maxBinaryBytes} bytes"
+  | .randomBytes count =>
+    if count ≥ 10 ^ 100 then throw "random byte count exceeds 100 decimal digits"
   | _ => pure ()
+
 private def encodeRequest (request : HostRequest) (operation : String) : String :=
   "{\"version\":" ++ toString version ++
     ",\"requestId\":\"" ++ toString request.requestId ++ "\"" ++
@@ -709,9 +770,9 @@ structure CompletionDecodeLimits where
   attachments : Option (Array ByteArray) := none
   /-- Maximum encoded JSON input length in Unicode scalar values. -/
   maxJsonChars : Nat := 16 * 1024 * 1024
-  maxBinaryBytes : Nat := 8 * 1024 * 1024
-  maxTextScalars : Nat := 1024 * 1024
-  maxHeaders : Nat := 256
+  maxBinaryBytes : Nat := Wire.maxBinaryBytes
+  maxTextScalars : Nat := Wire.maxTextScalars
+  maxHeaders : Nat := Wire.maxHeaders
   maxDepth : Nat := 128
 
 private abbrev JsonMembers := Array (String × LeanWasm.Json.Value)

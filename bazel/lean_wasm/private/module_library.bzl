@@ -65,6 +65,9 @@ def _library_impl(ctx):
     for file in result.lean_info.transitive_oleans.to_list() + result.lean_info.transitive_module_data.to_list():
         path = file.path.split(".lib/", 1)[1]
         _add_entry(entries, path, file)
+    return [result.lean_info] + _compiled_modules(ctx, compiler, entries)
+
+def _compiled_modules(ctx, compiler, entries):
     manifest = ctx.actions.declare_file(ctx.label.name + ".module-cache.json")
     metadata_input = ctx.actions.declare_file(ctx.label.name + ".module-metadata-input.json")
     metadata = ctx.actions.declare_file(ctx.label.name + ".module-metadata.json")
@@ -86,10 +89,30 @@ def _library_impl(ctx):
     }, entries.values() + [metadata], [manifest])
     return [
         DefaultInfo(files = depset(entries.values())),
-        result.lean_info,
         LeanWasmModuleInfo(revision = compiler.revision, entries = entries, cache_manifest = manifest),
         OutputGroupInfo(module_data = depset(entries.values()), cache_manifest = depset([manifest])),
     ]
+
+def _toolchain_modules_impl(ctx):
+    compiler = ctx.attr.module_toolchain[LeanWasmModuleToolchainInfo]
+    prefix = compiler.toolchain.lean.owner.workspace_root + "/modules/"
+    entries = {}
+    for file in ctx.files.srcs:
+        if not file.path.startswith(prefix):
+            fail("expected module data from the compiler repository: " + file.path)
+        _add_entry(entries, file.path[len(prefix):], file)
+    return _compiled_modules(ctx, compiler, entries)
+
+lean_wasm_toolchain_modules = rule(
+    implementation = _toolchain_modules_impl,
+    doc = "Indexes Init, Std or Lean from the native32 compiler repository.",
+    attrs = {
+        "srcs": attr.label_list(mandatory = True, allow_files = _SUFFIXES),
+        "module_toolchain": attr.label(mandatory = True, providers = [LeanWasmModuleToolchainInfo]),
+        "_metadata_source": attr.label(default = Label("//tools/module_bundle:ModuleMetadata.lean"), allow_single_file = True),
+        "_pack": attr.label(default = Label("//tools/module_bundle:pack"), executable = True, cfg = "exec"),
+    },
+)
 
 lean_wasm_module_library = rule(
     implementation = _library_impl,

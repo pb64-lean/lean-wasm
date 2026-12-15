@@ -13,4 +13,11 @@ def main (args : List String) : IO Unit := do
       let source ← IO.ofExcept <| file.getObjValAs? String "source"
       let (data, _) ← Lean.readModuleData source
       if !data.isModule then legacy := legacy.push (path.dropEnd 6).toString
-  IO.FS.writeFile output (Lean.toJson legacy |>.compress)
+  -- LeanWasmModuleToolchainInfo attests a GMP-disabled compiler. The module
+  -- header alone does not distinguish 32-bit and 64-bit producers.
+  IO.FS.writeFile output (Lean.Json.mkObj [
+    ("revision", Lean.toJson Lean.githash),
+    ("wordBits", Lean.toJson System.Platform.numBits),
+    ("useGmp", Lean.toJson false),
+    ("legacyModules", Lean.toJson legacy)
+  ] |>.compress)

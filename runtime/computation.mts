@@ -2,7 +2,8 @@ import {connectLeanApplicationWorker} from "./application-worker.mjs";
 import type {ConnectLeanApplicationWorkerOptions, LeanApplicationWorkerConnection} from "./application-worker.mjs";
 import type {CapabilityContext} from "./capabilities.mjs";
 import {abortReason, CapabilityError} from "./errors.mjs";
-import type {ManifestSource} from "./loader.mjs";
+import {loadLeanWasmManifest} from "./loader.mjs";
+import type {LoadedLeanWasmManifest, ManifestSource} from "./loader.mjs";
 
 export interface ComputationExecutor {
   run(input: Uint8Array, context?: CapabilityContext): Promise<Uint8Array>;
@@ -47,7 +48,7 @@ export class IsolatedComputation implements ComputationExecutor {
   readonly #timeout: number;
   readonly #queue: Job[] = [];
   readonly #active = new Set<Job>();
-  #closed = false;
+  readonly #lifetime = new AbortController();
 
   constructor(create: () => ComputationWorker, options: ComputationOptions = {}) {
     this.#create = create;
@@ -59,9 +60,11 @@ export class IsolatedComputation implements ComputationExecutor {
 
   get running(): number { return this.#active.size; }
   get queued(): number { return this.#queue.length; }
+  /** Shared resources outlive individual jobs and are cancelled on executor disposal. */
+  get signal(): AbortSignal { return this.#lifetime.signal; }
 
   run(input: Uint8Array, context: CapabilityContext = {}): Promise<Uint8Array> {
-    if (this.#closed) return Promise.reject(new CapabilityError("computation", "unavailable", "computation executor is disposed"));
+    if (this.signal.aborted) return Promise.reject(new CapabilityError("computation", "unavailable", "computation executor is disposed"));
     if (!(input instanceof Uint8Array) || input.byteLength > this.#byteLimit) return Promise.reject(new CapabilityError("computation", "limit", "computation input exceeds its byte limit"));
     if (context.signal?.aborted) return Promise.reject(abortReason(context.signal));
     if (this.running >= this.#concurrency && this.queued >= this.#queueLimit) return Promise.reject(new CapabilityError("computation", "limit", "computation queue is full"));
@@ -89,14 +92,14 @@ export class IsolatedComputation implements ComputationExecutor {
   }
 
   dispose(): void {
-    if (this.#closed) return;
-    this.#closed = true;
+    if (this.signal.aborted) return;
     const reason = new DOMException("computation executor was disposed", "AbortError");
+    this.#lifetime.abort(reason);
     for (const job of [...this.#queue, ...this.#active]) job.abort(reason);
   }
 
   #pump(): void {
-    while (!this.#closed && this.running < this.#concurrency && this.#queue.length) {
+    while (!this.signal.aborted && this.running < this.#concurrency && this.#queue.length) {
       const job = this.#queue.shift()!;
       if (job.signal.aborted) continue;
       job.started = true;
@@ -145,11 +148,16 @@ export interface WasmComputationOptions extends ComputationOptions,
 /** The supplied module worker installs installLeanApplicationWorker once. */
 export function createWasmComputation(createWorker: () => Worker, manifest: ManifestSource,
     options: WasmComputationOptions = {}): IsolatedComputation {
-  return new IsolatedComputation(() => {
+  // A Response has a single reader. Share its parse and final URL independently of any one job.
+  let shared: Promise<LoadedLeanWasmManifest> | undefined;
+  const source = manifest instanceof Response
+    ? () => shared ??= loadLeanWasmManifest(manifest, {...options, signal: executor.signal})
+    : manifest;
+  const executor: IsolatedComputation = new IsolatedComputation(() => {
     const worker = createWorker();
     const controller = new AbortController();
     let connection: LeanApplicationWorkerConnection | undefined;
-    const ready = connectLeanApplicationWorker(worker, manifest, {...options, signal: controller.signal}).then(value => {
+    const ready = connectLeanApplicationWorker(worker, source, {...options, signal: controller.signal}).then(value => {
       connection = value;
       if (controller.signal.aborted) { value.terminate(); throw abortReason(controller.signal); }
       if (value.manifest.dispatchType !== "bytes") throw new CapabilityError("computation", "invalid-input", "computations require a byte dispatcher");
@@ -159,8 +167,9 @@ export function createWasmComputation(createWorker: () => Worker, manifest: Mani
       invoke: async input => (await ready).invokeBytes(input),
       terminate: () => {
         controller.abort(new DOMException("computation worker was terminated", "AbortError"));
-        if (connection) connection.terminate(); else worker.terminate();
+        connection?.terminate();
       },
     };
   }, options);
+  return executor;
 }

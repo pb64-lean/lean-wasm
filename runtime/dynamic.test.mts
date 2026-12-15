@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import test from "node:test";
-import { LEAN_WASM_SIDE_EXPORTS, validateLeanWasmSideManifest } from "./dynamic.mjs";
+import { LEAN_WASM_SIDE_EXPORTS, LeanWasmDynamicHost, validateLeanWasmSideManifest } from "./dynamic.mjs";
+import { LeanWasmRuntime } from "./loader.mjs";
 import type { LeanWasmManifest } from "./manifest.mjs";
+import { echoFixture, emscriptenEchoFixture } from "./test-fixture.mjs";
 
 const revision = "eb6cafb7290e8bd5f2937522d8d804f58f02bafc";
 const mainDigest = "1".repeat(64);
@@ -77,4 +80,73 @@ test("side manifests reject different mains, traversal, extra fields and adapter
     () => validateLeanWasmSideManifest({ ...side(), exports: LEAN_WASM_SIDE_EXPORTS.slice(1) }, main()),
     /exact dynamic adapter ABI/,
   );
+});
+
+async function dynamicFixture(link?: (scope: Record<string, unknown>, events: string[]) => void | Promise<void>) {
+  const events: string[] = [];
+  const bytes = echoFixture();
+  const module = {
+    ...await emscriptenEchoFixture(bytes),
+    _lean_wasm_finalize() { events.push("host"); },
+    FS: { mkdirTree() {}, writeFile() {}, unlink() { events.push("unlink"); } },
+    async loadDynamicLibrary(_path: string, _flags: unknown, scope: Record<string, unknown>) {
+      for (const name of LEAN_WASM_SIDE_EXPORTS) scope[name] = () => 0;
+      scope.lean_wasm_side_abi_version = () => 1;
+      scope.lean_wasm_side_dispose = () => { events.push("side"); };
+      await link?.(scope, events);
+      return true;
+    },
+  };
+  const host = new LeanWasmDynamicHost(main(), LeanWasmRuntime.fromEmscriptenModule(module), module);
+  const manifest = { ...side(), bytes: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex") };
+  const options = { baseUrl: "https://example.test/", fetch: async () => new Response(bytes) };
+  return { host, manifest, options, events };
+}
+
+test("dynamic hosts close loaded side modules synchronously before finalizing the runtime", async () => {
+  const { host, manifest, options, events } = await dynamicFixture();
+  const loaded = await host.loadSideModule(manifest, options);
+  assert.equal(await host.loadSideModule(manifest, options), loaded);
+  host.dispose();
+  assert.equal(loaded.closed, true);
+  assert.throws(() => loaded.invokeText("after disposal"), /closed/);
+  host.dispose();
+  assert.deepEqual(events, ["unlink", "side", "host"]);
+});
+
+test("failed side initialization drops the result and closes the unpublished adapter", async () => {
+  const { host, manifest, options, events } = await dynamicFixture((scope, log) => {
+    scope.lean_wasm_side_initialize = () => { log.push("init"); return 0; };
+    // The generated adapter reports status 2 if allocation of the result handle failed.
+    scope.lean_wasm_side_result_status = () => 2;
+    scope.lean_wasm_side_result_drop = () => { log.push("drop"); };
+  });
+  await assert.rejects(host.loadSideModule(manifest, options), { phase: "initialization", status: 2 });
+  assert.deepEqual(events, ["unlink", "init", "drop", "side"]);
+  host.dispose();
+  assert.deepEqual(events, ["unlink", "init", "drop", "side", "host"]);
+});
+
+test("host disposal waits for linking and closes the late adapter before finalization", async () => {
+  let start!: () => void;
+  let release!: () => void;
+  const started = new Promise<void>(resolve => { start = resolve; });
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const { host, manifest, options, events } = await dynamicFixture(async (scope, log) => {
+    scope.lean_wasm_side_initialize = () => { log.push("init"); return 0; };
+    log.push("link started");
+    start();
+    await gate;
+    log.push("link completed");
+  });
+  const loading = host.loadSideModule(manifest, options);
+  await started;
+  host.dispose();
+  assert.equal(host.closed, true);
+  assert.throws(() => host.invokeText("after disposal"), /closed/);
+  assert.deepEqual(events, ["link started"]);
+  release();
+  await assert.rejects(loading, /host is closed/);
+  host.dispose();
+  assert.deepEqual(events, ["link started", "link completed", "unlink", "side", "host"]);
 });

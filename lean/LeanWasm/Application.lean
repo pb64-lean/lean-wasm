@@ -42,12 +42,17 @@ def unit : Codec Unit where
     let .null ← LeanWasm.Json.Parser.parse source | throw "Expected null"
     pure ()
 
+private partial def toLeanJson : LeanWasm.Json.Value → Except String Lean.Json
+  | .null => pure .null
+  | .bool value => pure (.bool value)
+  | .number source => Lean.Json.parse source
+  | .string value => pure (.str value)
+  | .array values => return .arr (← values.mapM toLeanJson)
+  | .object members => return .mkObj (← members.toList.mapM fun (key, value) => return (key, ← toLeanJson value))
+
 def json (α : Type) [Lean.ToJson α] [Lean.FromJson α] : Codec α where
   encode value := Lean.toJson value |>.compress
-  decode source := do
-    -- The strict pass prevents Lean.Json's object map from hiding duplicate input members.
-    let _ ← LeanWasm.Json.Parser.parse source
-    Lean.fromJson? (α := α) (← Lean.Json.parse source)
+  decode source := LeanWasm.Json.Parser.parse source >>= toLeanJson >>= Lean.fromJson?
 
 /-- A checked identity codec for consumers that already own a JSON representation. -/
 def rawJson : Codec String where
@@ -158,8 +163,13 @@ def SubscriptionSource.once : SubscriptionSource → Bool
   | .dom _ _ options => options.once
   | _ => false
 
+/-- Application limits use JavaScript string.length. UTF-8 byte size is a cheap upper bound. -/
+private def withinTextLimit (value : String) (maximum : Nat) : Bool :=
+  value.utf8ByteSize ≤ maximum ||
+    (value.length ≤ maximum && value.foldl (fun n c => n + if c.toNat > 0xFFFF then 2 else 1) 0 ≤ maximum)
+
 private def validSourceText (value : String) (maximum : Nat) : Bool :=
-  !value.isEmpty && value.length ≤ maximum
+  !value.isEmpty && withinTextLimit value maximum
 
 def SubscriptionSource.validate : SubscriptionSource → Except String Unit
   | .dom selector eventType options => do
@@ -169,7 +179,8 @@ def SubscriptionSource.validate : SubscriptionSource → Except String Unit
       if options.reads.size > 64 then throw "Too many event property reads"
       let mut names : Array String := #[]
       for read in options.reads do
-        unless validSourceText read.name 256 && !names.contains read.name &&
+        -- Event reads and browser members use scalar counts in event-snapshot.mts.
+        unless !read.name.isEmpty && read.name.length ≤ 256 && !names.contains read.name &&
             !read.path.isEmpty && read.path.size ≤ 16 do throw "Invalid event property read"
         for member in read.path do
           unless LeanWasm.Browser.Wire.validMemberName member do
@@ -178,7 +189,7 @@ def SubscriptionSource.validate : SubscriptionSource → Except String Unit
   | .mediaQuery query => unless validSourceText query 4096 do throw "Media query has an invalid length"
   | .resize selector _ => unless validSourceText selector 4096 do throw "Resize selector has an invalid length"
   | .intersection selector root margin thresholds => do
-      unless validSourceText selector 4096 && root.all (validSourceText · 4096) && margin.length ≤ 4096 do
+      unless validSourceText selector 4096 && root.all (validSourceText · 4096) && withinTextLimit margin 4096 do
         throw "Intersection selector or margin has an invalid length"
       unless thresholds.size ≤ 1024 && thresholds.all (fun value => value.isFinite && 0 ≤ value && value ≤ 1) do
         throw "Intersection thresholds must be finite numbers between zero and one"
@@ -188,7 +199,7 @@ def SubscriptionSource.validate : SubscriptionSource → Except String Unit
       unless protocols.toList.eraseDups.length == protocols.size do throw "WebSocket protocols contain duplicates"
   | .extension name payload => do
       unless LeanWasm.Browser.validExtensionName name do throw "Invalid subscription extension name"
-      unless payload.length ≤ 1024 * 1024 do throw "Subscription extension payload exceeds its limit"
+      unless withinTextLimit payload (1024 * 1024) do throw "Subscription extension payload exceeds its limit"
 
 def SubscriptionSource.encode : SubscriptionSource → String
   | .dom selector eventType options =>
@@ -338,7 +349,7 @@ private def field (input : Members) (label name : String) : Except String LeanWa
 private def text (value : LeanWasm.Json.Value) (label : String) (maximum : Nat)
     (allowEmpty := true) : Except String String := do
   let .string result := value | throw s!"{label} must be a string"
-  if result.length > maximum || (!allowEmpty && result.isEmpty) then
+  if !withinTextLimit result maximum || (!allowEmpty && result.isEmpty) then
     throw s!"{label} has an invalid length"
   pure result
 
@@ -549,6 +560,24 @@ private def validateJson (encoded label : String) : Except String Unit := do
   | .ok _ => pure ()
   | .error message => throw s!"{label} is not valid JSON: {message}"
 
+/-- Check the final wire representation, including all enclosing and escaped containers. -/
+private def checkedResponse (description : Description Model Init Msg View Output)
+    (binary : Bool) (label source : String) (attachments : Array ByteArray := #[]) :
+    Except String LeanWasm.Packet.Payload := do
+  unless withinTextLimit source description.maxFrameChars do
+    throw s!"application {label} exceeds its output limit of {description.maxFrameChars} UTF-16 code units"
+  let payload : LeanWasm.Packet.Payload := {source, attachments}
+  if binary then
+    payload.checkSize description.maxFrameBytes
+  else if source.utf8ByteSize > description.maxFrameBytes then
+    throw s!"application {label} exceeds its byte limit"
+  let value ← LeanWasm.Json.Parser.parse source
+  if label == "control" || label == "query" then
+    -- A hand-built Json.Value.number carries raw text and must not add response fields.
+    discard (Wire.exact value label #["version", "kind", "session", "payload"])
+  if binary then LeanWasm.Packet.validateReferences value attachments
+  return payload
+
 private def optionalKeyJson : Option String → String
   | none => "null"
   | some key => LeanWasm.Wire.jsonString key
@@ -563,7 +592,7 @@ private def prepareResourceScopes (scopes : Array ResourceScope) (previous : Res
   if scopes == previous.scopes then return previous
   let mut byKey : Std.HashMap String ResourceScope := {}
   for source in scopes do
-    if source.key.isEmpty || source.key.length > 256 then throw "resource scope key has an invalid length"
+    unless validSourceText source.key 256 do throw "resource scope key has an invalid length"
     if byKey.contains source.key then throw s!"duplicate resource scope {source.key}"
     if let some old := previous.byKey[source.key]? then
       unless old.parent == source.parent do throw s!"resource scope {source.key} changed parent"
@@ -612,7 +641,7 @@ private def prepare (description : Description Model Init Msg View Output)
   let mut attachments : Array ByteArray := #[]
   let mut seenEffects : Array String := #[]
   for effect in transition.effects do
-    if effect.key.isEmpty || effect.key.length > 256 then throw "effect key has an invalid length"
+    unless validSourceText effect.key 256 do throw "effect key has an invalid length"
     if seenEffects.contains effect.key then throw s!"duplicate transition effect key {effect.key}"
     seenEffects := seenEffects.push effect.key
     if let some key := effect.resourceScope then
@@ -649,7 +678,7 @@ private def prepare (description : Description Model Init Msg View Output)
   let mut subscriptionKeys : Array String := #[]
   let mut lifetimes : Array SubscriptionLifetime := #[]
   for source in subscriptions do
-    if source.key.isEmpty || source.key.length > 256 then
+    unless validSourceText source.key 256 do
       throw "subscription key has an invalid length"
     source.source.validate
     if let some key := source.resourceScope then
@@ -674,6 +703,9 @@ private def prepare (description : Description Model Init Msg View Output)
   if bindings.size > description.maxRetainedBindings then
     throw s!"application exceeds {description.maxRetainedBindings} retained event bindings"
 
+  -- Keep the bytes already validated by HostRequest.encodePacket at their original indices.
+  let effectAttachments := attachments
+  -- Each custom codec must emit exactly one value, even if several would form a valid array.
   let (view, viewAttachments) ← (description.viewCodec.encodePayload (← description.view transition.model) binary).run attachments
   attachments := viewAttachments
   validateJson view "application view"
@@ -683,6 +715,8 @@ private def prepare (description : Description Model Init Msg View Output)
     attachments := outputAttachments
     validateJson encoded "application output"
     outputs := outputs.push encoded
+  unless effectAttachments.isPrefixOf attachments do
+    throw "application codec changed a validated effect attachment"
 
   let encoded :=
     "{\"version\":" ++ toString protocolVersion ++
@@ -696,13 +730,7 @@ private def prepare (description : Description Model Init Msg View Output)
         (cancellations.toList.map (fun id => "\"" ++ toString id ++ "\"")) ++ "]" ++
       ",\"subscriptions\":[" ++ String.intercalate "," encodedSubscriptions.toList ++ "]" ++
       ",\"outputs\":[" ++ String.intercalate "," outputs.toList ++ "]}"
-  if encoded.length > description.maxFrameChars then
-    throw s!"application frame exceeds {description.maxFrameChars} Unicode scalar values"
-  let packetSize := 12 + attachments.size * 4 + encoded.utf8ByteSize +
-    attachments.foldl (fun size bytes => size + bytes.size) 0
-  if binary && attachments.size > 4096 then throw "application frame exceeds its attachment limit"
-  if binary && (packetSize > description.maxFrameBytes || packetSize > 4294967295) then
-    throw "application frame exceeds its binary packet limit"
+  let response ← checkedResponse description binary "frame" encoded attachments
   pure {
     live := {
       previous with
@@ -716,7 +744,7 @@ private def prepare (description : Description Model Init Msg View Output)
       currentBindingIds
       subscriptions := lifetimes
     }
-    encoded := { source := encoded, attachments }
+    encoded := response
   }
 
 private def requireSession (live : Live Model Msg) (received : String) : Except String Unit :=
@@ -757,22 +785,19 @@ private def Runtime.process (runtime : Runtime Model Init Msg View Output)
       requireSession live session
       let result ← runtime.description.query live.model payload
       let source := Wire.queryResponse session (if binary then LeanWasm.Packet.escapeJson result else result)
-      if source.length > runtime.description.maxFrameChars then throw "application query exceeds its output limit"
-      pure {source}
+      checkedResponse runtime.description binary "query" source
   | .control session payload, .live live =>
     let prepared := do
       requireSession live session
       let (model, result) ← runtime.description.control live.model payload
       let source := Wire.controlResponse session (if binary then LeanWasm.Packet.escapeJson result else result)
-      if source.length > runtime.description.maxFrameChars then throw "application control exceeds its output limit"
-      if binary && 12 + source.utf8ByteSize > runtime.description.maxFrameBytes then
-        throw "application control exceeds its binary packet limit"
-      pure (model, source)
+      let response ← checkedResponse runtime.description binary "control" source
+      pure (model, response)
     match prepared with
     | .error message => pure (.error message)
-    | .ok (model, source) =>
+    | .ok (model, response) =>
       runtime.state.set (.live {live with model})
-      pure (.ok {source})
+      pure (.ok response)
   | .dispatch session payload, .live live =>
     match requireSession live session >>= fun _ => runtime.description.messageCodec.decodePayload payload.encode attachments with
     | .error message => pure (.error message)
@@ -820,10 +845,13 @@ private def Runtime.process (runtime : Runtime Model Init Msg View Output)
       else if bindingIds.any live.currentBindingIds.contains then
         pure (.error "cannot release an active event binding")
       else
-        runtime.state.set (.live {
-          live with bindings := live.bindings.filter (fun binding => !bindingIds.contains binding.bindingId)
-        })
-        pure (.ok {source := Wire.released live.session})
+        match checkedResponse runtime.description binary "release" (Wire.released live.session) with
+        | .error message => pure (.error message)
+        | .ok response =>
+          runtime.state.set (.live {
+            live with bindings := live.bindings.filter (fun binding => !bindingIds.contains binding.bindingId)
+          })
+          pure (.ok response)
   | .complete session completion, .live live =>
     match requireSession live session with
     | .error message => pure (.error message)
@@ -854,14 +882,18 @@ private def Runtime.process (runtime : Runtime Model Init Msg View Output)
       -- IDs remain monotone across sessions, preventing delayed events or completions from a
       -- disposed session from colliding even if a caller reuses its opaque session string.
       runtime.state.set (.empty live.nextRequestId live.nextBindingId)
-      pure (.ok {source := disposedFrame live})
+      -- The client cancels all local effects on disposal. If the accumulated IDs no longer
+      -- fit, the empty acknowledgement is smaller than this session's initial frame.
+      let acknowledge := fun (state : Live Model Msg) =>
+        checkedResponse runtime.description binary "dispose" (disposedFrame state)
+      pure (acknowledge live <|> acknowledge {live with pending := #[]})
   | .dispatch _ _, .empty _ _ | .query _ _, .empty _ _ | .control _ _, .empty _ _ | .event _ _ _ _, .empty _ _ | .release _ _, .empty _ _ |
       .complete _ _, .empty _ _ | .dispose _, .empty _ _ =>
     pure (.error "application is not initialized")
 
 /-- Process one command. Callers must serialize access to the resident `IO.Ref` state. -/
 def Runtime.dispatch (runtime : Runtime Model Init Msg View Output) (input : String) : IO String := do
-  if input.length > runtime.description.maxInputChars then
+  if !withinTextLimit input runtime.description.maxInputChars then
     pure (Wire.error "limit" s!"application command exceeds {runtime.description.maxInputChars} characters")
   else
     match Wire.Command.decode input runtime.description.maxSubscriptions with
@@ -876,7 +908,7 @@ def Runtime.dispatchBytes (runtime : Runtime Model Init Msg View Output) (input 
   let response ← match LeanWasm.Packet.decode input runtime.description.maxInputBytes with
     | .error message => pure {source := Wire.error "protocol" message}
     | .ok packet =>
-      if packet.source.length > runtime.description.maxInputChars then
+      if !withinTextLimit packet.source runtime.description.maxInputChars then
         pure {source := Wire.error "limit" "application command exceeds its metadata limit"}
       else
         match Wire.Command.decode packet.source runtime.description.maxSubscriptions (some packet.attachments) with

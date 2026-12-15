@@ -33,6 +33,34 @@ test("binary packets reject malformed framing, lengths, references and metadata"
   }
 });
 
+function nest(depth: number, value: unknown): unknown {
+  for (let index = 0; index < depth; index++) value = [value];
+  return value;
+}
+
+test("packet encoding and decoding count the same 128 containers, including attachment and escape wrappers", () => {
+  for (const [depth, leaf] of [[128, 0], [127, {}], [127, Uint8Array.of(42)], [126, {$binary: 0}]] as const) {
+    const atLimit = nest(depth, leaf);
+    assert.deepEqual(decodeJsonPacket(encodeJsonPacket(atLimit)), atLimit);
+    assert.throws(() => encodeJsonPacket([atLimit]), /nest/);
+    const packet = decodePacket(encodeJsonPacket(atLimit));
+    assert.throws(() => decodeJsonPacket(encodePacket({...packet, metadata: `[${packet.metadata}]`})), /nest/);
+  }
+  const date = new Date(0);
+  assert.deepEqual(decodeJsonPacket(encodeJsonPacket(nest(128, date))), nest(128, date.toISOString()));
+  const recursive = (): unknown => ({toJSON: recursive});
+  assert.throws(() => encodeJsonPacket(recursive()), /nest/);
+});
+
+test("packet encoding validates callable toJSON replacements and rejects lone surrogates", () => {
+  const callable = (value: unknown) => Object.assign(() => {}, {toJSON: () => value});
+  const nested = nest(128, 0);
+  assert.deepEqual(decodeJsonPacket(encodeJsonPacket(callable(nested))), nested);
+  assert.throws(() => encodeJsonPacket(callable([nested])), /nest/);
+  assert.deepEqual(decodeJsonPacket(encodeJsonPacket(callable({$binary: 1}))), {$binary: 1});
+  assert.throws(() => encodeJsonPacket("\ud800"), /surrogate/);
+  assert.throws(() => encodeJsonPacket({"\udfff": 1}), /surrogate/);
+});
 
 test("packet values distinguish bytes from every reserved ordinary object shape", () => {
   const value = {nested: [{$binary: 0}, {$object: {$binary: 0}}, {$object: {$object: null}}], bytes: new Uint8Array([0, 255])};

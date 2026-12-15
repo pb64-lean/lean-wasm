@@ -82,6 +82,8 @@ private def compile (request : Request) : IO (Array Diagnostic) := do
   validateSource request
   let input := Parser.mkInputContext request.source request.fileName
   let (header, parserState, messages) ← Parser.parseHeader input
+  -- headerToImports assumes a complete header, even during parser recovery.
+  if messages.hasErrors then return ← diagnostics messages
   let imports := Elab.headerToImports header
   let options := maxRecDepth.set (maxHeartbeats.set {} request.maxHeartbeats) request.maxRecDepth
   let previous := (← state.get).documents.find? fun doc =>
@@ -112,6 +114,7 @@ private def execute (request : Request) : IO (Array Diagnostic) := do
     throw <| IO.userError "session must contain between 1 and 4096 UTF-8 bytes"
   let input := Parser.mkInputContext request.source request.fileName
   let (header, parserState, messages) ← Parser.parseHeader input
+  if messages.hasErrors then return ← diagnostics messages
   let options := maxRecDepth.set (maxHeartbeats.set {} request.maxHeartbeats) request.maxRecDepth
   let prior := (← state.get).sessions.find? (·.name == request.session)
   let commandState ← match prior with
@@ -125,20 +128,9 @@ private def execute (request : Request) : IO (Array Diagnostic) := do
         scopes := session.commands.scopes.map fun scope =>
           { scope with opts := maxRecDepth.set (maxHeartbeats.set scope.opts request.maxHeartbeats) request.maxRecDepth }
       }
-  let context : Elab.Frontend.Context := { inputCtx := input }
-  let initial : Elab.Frontend.State := {
-    commandState
-    parserState
-    cmdPos := parserState.pos
-  }
-  let collect : Elab.Frontend.FrontendM MessageLog := do
-    let mut collected := commandState.messages
-    let mut done := false
-    while !done do
-      done ← Elab.Frontend.processCommand
-      collected := collected ++ (← Elab.Frontend.getCommandState).messages
-    return collected
-  let (messages, finished) ← StateRefT'.run (ReaderT.run collect context) initial
+  -- Command snapshots collect parser and elaborator diagnostics. Header messages are separate.
+  let finished ← Elab.IO.processCommands input parserState commandState
+  let messages := commandState.messages ++ finished.commandState.messages
   let result ← diagnostics messages
   unless messages.hasErrors do
     state.modify fun s => { s with sessions :=

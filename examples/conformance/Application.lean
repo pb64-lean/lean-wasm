@@ -6,17 +6,37 @@ namespace LeanWasm.Conformance.Application
 
 private partial def spin (value : UInt64) : UInt64 := spin (value + 1)
 
-private def description : LeanWasm.Application.Description Nat Bool String Nat Unit where
+private def invalidFetch (message : String) : Except String LeanWasm.Browser.HostCall := do
+  let fetch : LeanWasm.Browser.FetchRequest := {
+    url := "https://example.test"
+    request := { line := { method := .get, version := .v11 }, body := .buffered ByteArray.empty }
+  }
+  match message with
+  | "long-origin" => return .fetch {fetch with originPolicy := .allowed #["".pushn 'a' 1048577]}
+  | "empty-url" => return .fetch {fetch with url := ""}
+  | "many-headers" =>
+    let mut headers := Std.Http.Headers.empty
+    for i in [:257] do headers := headers.insert! s!"x-{i}" "a"
+    return .fetch {fetch with request.line.headers := headers}
+  | "large-read" => return .fetchRead ⟨1, 1⟩ 8388609
+  | _ => throw "unknown message"
+
+private def description : LeanWasm.Application.Description
+    (Nat × Array LeanWasm.Application.ResourceScope) Bool String Nat Unit where
   initCodec := .json Bool
   messageCodec := .json String
   viewCodec := .json Nat
   outputCodec := .unit
-  init reject := if reject then .error "requested initialization failure" else .ok (.pure 0)
+  init reject := if reject then .error "requested initialization failure" else .ok (.pure (0, #[]))
   update model message := match message with
-    | "increment" => .ok (.pure (model + 1))
-    | "hang" => .ok (.pure (spin 0).toNat)
-    | _ => .error "unknown message"
-  view := .ok
+    | "increment" => .ok (.pure (model.1 + 1, #[]))
+    | "hang" => .ok (.pure ((spin 0).toNat, #[]))
+    | "long-key" => .ok (.pure (42, #[{key := "".pushn '🙂' 129}]))
+    | _ => return {model := (42, #[]), effects := #[{
+        key := "fetch", call := ← invalidFetch message, resume := fun _ => .error "unexpected Fetch"
+      }]}
+  view model := .ok model.1
+  resourceScopes := Prod.snd
 
 initialize dispatcher : IO.Ref (Option LeanWasm.Application.Dispatcher) ← IO.mkRef none
 

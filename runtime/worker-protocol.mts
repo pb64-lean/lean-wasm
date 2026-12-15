@@ -59,8 +59,15 @@ export function validateWorkerMethod(value: unknown): string {
   return value;
 }
 
+// Read the intrinsic typed array tag across realms, ignoring any own Symbol.toStringTag.
+const typedArrayPrototype = Object.getPrototypeOf(Uint8Array.prototype);
+
+export function isUint8Array(value: unknown): value is Uint8Array {
+  return ArrayBuffer.isView(value) && Reflect.get(typedArrayPrototype, Symbol.toStringTag, value) === "Uint8Array";
+}
+
 function bytes(value: unknown, limit: number): Uint8Array {
-  if (!(value instanceof Uint8Array)) throw new WorkerProtocolError("invalid-body", "worker message body must be a Uint8Array");
+  if (!isUint8Array(value)) throw new WorkerProtocolError("invalid-body", "worker message body must be a Uint8Array");
   if (value.byteLength > limit) throw new WorkerProtocolError("message-limit", `worker message exceeds ${limit} bytes`);
   return value;
 }

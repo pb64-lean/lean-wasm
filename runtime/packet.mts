@@ -1,4 +1,7 @@
-import { hasUnpairedUtf16Surrogate, parseStrictJson } from "./strict-json.mjs";
+import { hasUnpairedUtf16Surrogate, MAX_JSON_DEPTH, parseStrictJson } from "./strict-json.mjs";
+import { isUint8Array } from "./worker-protocol.mjs";
+
+export const DEFAULT_PACKET_BYTE_LIMIT = 64 * 1024 * 1024;
 
 export interface BinaryPacket {
   readonly metadata: string;
@@ -15,7 +18,7 @@ const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", {fatal: true, ignoreBOM: true});
 
 function limits(options: PacketLimits): {maxBytes: number; maxAttachments: number} {
-  const maxBytes = options.maxBytes ?? 64 * 1024 * 1024;
+  const maxBytes = options.maxBytes ?? DEFAULT_PACKET_BYTE_LIMIT;
   const maxAttachments = options.maxAttachments ?? 4096;
   for (const value of [maxBytes, maxAttachments]) {
     if (!Number.isSafeInteger(value) || value < 0 || value > 0xffffffff) throw new RangeError("invalid binary packet limit");
@@ -30,7 +33,7 @@ export function encodePacket(packet: BinaryPacket, options: PacketLimits = {}): 
   const metadata = encoder.encode(packet.metadata);
   let size = 12 + 4 * packet.attachments.length + metadata.byteLength;
   for (const bytes of packet.attachments) {
-    if (!(bytes instanceof Uint8Array)) throw new TypeError("packet attachments must be Uint8Array values");
+    if (!isUint8Array(bytes)) throw new TypeError("packet attachments must be Uint8Array values");
     size += bytes.byteLength;
   }
   if (size > maxBytes) throw new RangeError("binary packet exceeds its byte limit");
@@ -49,7 +52,7 @@ export function encodePacket(packet: BinaryPacket, options: PacketLimits = {}): 
 
 export function decodePacket(input: Uint8Array, options: PacketLimits = {}): BinaryPacket {
   const {maxBytes, maxAttachments} = limits(options);
-  if (!(input instanceof Uint8Array) || input.byteLength < 12 || input.byteLength > maxBytes ||
+  if (!isUint8Array(input) || input.byteLength < 12 || input.byteLength > maxBytes ||
       magic.some((byte, index) => input[index] !== byte)) throw new TypeError("invalid binary packet header or size");
   const view = new DataView(input.buffer, input.byteOffset, input.byteLength);
   const metadataLength = view.getUint32(4, true);
@@ -63,7 +66,7 @@ export function decodePacket(input: Uint8Array, options: PacketLimits = {}): Bin
   for (let index = 0; index < count; index++) {
     const size = view.getUint32(12 + index * 4, true);
     if (size > input.byteLength - offset) throw new TypeError("truncated binary packet attachment");
-    attachments.push(input.subarray(offset, offset + size));
+    attachments.push(new Uint8Array(input.buffer, input.byteOffset + offset, size));
     offset += size;
   }
   if (offset !== input.byteLength) throw new TypeError("binary packet contains trailing bytes");
@@ -74,25 +77,33 @@ export function encodeJsonPacket(value: unknown, options: PacketLimits = {}): Ui
   const attachments: Uint8Array[] = [];
   const ancestors = new Set<object>();
   const visit = (item: unknown, key: string, depth: number): unknown => {
-    if (depth > 256) throw new RangeError("packet metadata exceeds its nesting limit");
-    if (item instanceof Uint8Array) {
-      const index = attachments.length;
-      attachments.push(item);
-      return {$binary: index};
-    }
-    if (item === null || typeof item !== "object") return item;
+    if (item === null || (typeof item !== "object" && typeof item !== "function")) return item;
     if (ancestors.has(item)) throw new TypeError("packet metadata contains a cycle");
     ancestors.add(item);
     try {
-      if ("toJSON" in item && typeof item.toJSON === "function") return visit(item.toJSON(key), key, depth + 1);
+      const binary = isUint8Array(item);
+      if (!binary && "toJSON" in item && typeof item.toJSON === "function") {
+        // Replacements add no wire containers, but a chain of fresh replacements must still terminate.
+        if (ancestors.size - depth > MAX_JSON_DEPTH) throw new RangeError("packet toJSON exceeds its nesting limit");
+        return visit(item.toJSON(key), key, depth);
+      }
+      if (typeof item === "function") return undefined;
+      if (depth >= MAX_JSON_DEPTH) throw new RangeError("packet metadata exceeds its nesting limit");
+      if (binary) {
+        const index = attachments.length;
+        attachments.push(item);
+        return {$binary: index};
+      }
       if (Array.isArray(item)) return item.map((entry, index) => visit(entry, String(index), depth + 1));
       const result = Object.fromEntries(Object.entries(item).map(([name, entry]) => [name, visit(entry, name, depth + 1)]));
-      const keys = Object.keys(result).filter(name => result[name] !== undefined && typeof result[name] !== "function" && typeof result[name] !== "symbol");
+      const keys = Object.keys(result).filter(name => result[name] !== undefined && typeof result[name] !== "symbol");
       return keys.length === 1 && (keys[0] === "$binary" || keys[0] === "$object") ? {$object: result} : result;
     } finally { ancestors.delete(item); }
   };
   const metadata = JSON.stringify(visit(value, "", 0));
   if (metadata === undefined) throw new TypeError("packet metadata must be JSON serializable");
+  // Validate the final wrappers and any lone surrogates escaped by JSON.stringify.
+  parseStrictJson(metadata);
   return encodePacket({metadata, attachments}, options);
 }
 

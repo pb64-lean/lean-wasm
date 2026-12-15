@@ -32,17 +32,25 @@ async function fixture(directory: string) {
       contents.set(path, bytes);
     }
   }
-  return {files, contents};
+  const spec = join(directory, "input.json");
+  const metadata = join(directory, "metadata.json");
+  const producer = join(directory, "producer.json");
+  async function index(legacyModules: string[] = []) {
+    await writeFile(metadata, JSON.stringify({revision, wordBits: 32, useGmp: false, legacyModules}));
+    await writeFile(spec, JSON.stringify({revision, files, metadata}));
+    await execute(process.execPath, [command, "--cache-index", spec, producer]);
+    await writeFile(spec, JSON.stringify({revision, files, moduleManifests: [producer]}));
+  }
+  return {files, contents, spec, producer, metadata, index};
 }
 
 test("module pack CLI preserves all five artifacts through browser mounting", async t => {
   const directory = await mkdtemp(join(tmpdir(), "lean-wasm-module-pack-"));
   t.after(() => rm(directory, {recursive: true, force: true}));
-  const {files, contents} = await fixture(directory);
-  const spec = join(directory, "input.json");
+  const {contents, spec, index} = await fixture(directory);
   const output = join(directory, "modules.gz");
   const manifestPath = join(directory, "modules.json");
-  await writeFile(spec, JSON.stringify({revision, files}));
+  await index();
   await execute(process.execPath, [command, spec, output, manifestPath]);
   const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
   assert.equal(manifest.schemaVersion, 2);
@@ -62,12 +70,12 @@ test("module pack CLI preserves all five artifacts through browser mounting", as
 test("module pack CLI rejects incomplete modules and mismatched sidecar revisions", async t => {
   const directory = await mkdtemp(join(tmpdir(), "lean-wasm-module-pack-"));
   t.after(() => rm(directory, {recursive: true, force: true}));
-  const {files} = await fixture(directory);
-  const spec = join(directory, "input.json");
+  const {files, spec, index, producer} = await fixture(directory);
+  await index();
   const args = [command, spec, join(directory, "modules.gz"), join(directory, "modules.json")];
   for (const suffix of suffixes) {
     const path = `Example${suffix}`;
-    await writeFile(spec, JSON.stringify({revision, files: files.filter(file => file.path !== path)}));
+    await writeFile(spec, JSON.stringify({revision, files: files.filter(file => file.path !== path), moduleManifests: [producer]}));
     await assert.rejects(execute(process.execPath, args), error =>
       String((error as {stderr: string}).stderr).includes(`missing module artifact: ${path}`), path);
   }
@@ -75,19 +83,44 @@ test("module pack CLI rejects incomplete modules and mismatched sidecar revision
   const bytes = await readFile(sidecar.source);
   bytes.write("b".repeat(40), 40);
   await writeFile(sidecar.source, bytes);
-  await writeFile(spec, JSON.stringify({revision, files}));
+  await writeFile(spec, JSON.stringify({revision, files, moduleManifests: [producer]}));
   await assert.rejects(execute(process.execPath, args), /serialized module revision mismatch: Example.ir.sig/);
+});
+
+test("module packs require compatible producer metadata and hashes for every artifact", async t => {
+  const directory = await mkdtemp(join(tmpdir(), "lean-wasm-provenance-"));
+  t.after(() => rm(directory, {recursive: true, force: true}));
+  const {files, spec, index, producer, metadata} = await fixture(directory);
+  const pack = () => execute(process.execPath, [command, spec, join(directory, "modules.gz"), join(directory, "modules.json")]);
+  const buildIndex = () => execute(process.execPath, [command, "--cache-index", spec, producer]);
+  await writeFile(spec, JSON.stringify({revision, files}));
+  await assert.rejects(pack(), /producer manifest/);
+  await assert.rejects(buildIndex(), /compiler metadata/);
+  await writeFile(metadata, JSON.stringify({revision, wordBits: 64, useGmp: false, legacyModules: []}));
+  await writeFile(spec, JSON.stringify({revision, files, metadata}));
+  await assert.rejects(buildIndex(), /provenance/);
+
+  await index();
+  const manifest = JSON.parse(await readFile(producer, "utf8"));
+  await writeFile(producer, JSON.stringify(manifest).replace("{", '{"wordBits":64,'));
+  await assert.rejects(pack(), /duplicate object key/);
+  for (const incompatible of [{wordBits: 64}, {useGmp: true}, {revision: "0".repeat(40)}]) {
+    await writeFile(producer, JSON.stringify({...manifest, ...incompatible}));
+    await assert.rejects(pack(), /provenance/);
+  }
+  await writeFile(producer, JSON.stringify({...manifest, files: manifest.files.slice(1)}));
+  await assert.rejects(pack(), /missing from producer manifests/);
+  manifest.files[0].sha256 = "0".repeat(64);
+  await writeFile(producer, JSON.stringify(manifest));
+  await assert.rejects(pack(), /content does not match/);
 });
 
 test("cached packages verify provenance and all content before restoring importable artifacts", async t => {
   const directory = await mkdtemp(join(tmpdir(), "lean-wasm-module-cache-"));
   t.after(() => rm(directory, {recursive: true, force: true}));
-  const {files, contents} = await fixture(directory);
-  const spec = join(directory, "input.json");
-  const producer = join(directory, "producer.json");
+  const {files, contents, spec, producer, index} = await fixture(directory);
   const restored = join(directory, "restored.json");
-  await writeFile(spec, JSON.stringify({revision, files}));
-  await execute(process.execPath, [command, "--cache-index", spec, producer]);
+  await index();
   const manifest = JSON.parse(await readFile(producer, "utf8"));
   const outputs = files.map(file => ({...file, destination: join(directory, "restored", file.path)}));
   await writeFile(spec, JSON.stringify({revision, files: outputs, manifest: producer}));
@@ -111,16 +144,12 @@ test("cached packages verify provenance and all content before restoring importa
 test("legacy artifacts require compiled legacy metadata rather than absent modern sidecars", async t => {
   const directory = await mkdtemp(join(tmpdir(), "lean-wasm-legacy-pack-"));
   t.after(() => rm(directory, {recursive: true, force: true}));
-  const {files} = await fixture(directory);
+  const {files, spec, index} = await fixture(directory);
   for (const file of files) if (file.path.startsWith("Example.") && !file.path.endsWith(".olean")) await writeFile(file.source, new Uint8Array());
-  const spec = join(directory, "input.json");
   const output = join(directory, "modules.gz");
   const manifestPath = join(directory, "modules.json");
-  await writeFile(spec, JSON.stringify({revision, files}));
-  await assert.rejects(execute(process.execPath, [command, spec, output, manifestPath]), /disagree with compiled legacy\/module metadata/);
-  const metadata = join(directory, "metadata.json");
-  await writeFile(metadata, JSON.stringify(["Example"]));
-  await writeFile(spec, JSON.stringify({revision, files, metadata}));
+  await assert.rejects(index(), /disagree with compiled legacy\/module metadata/);
+  await index(["Example"]);
   await execute(process.execPath, [command, spec, output, manifestPath]);
   const pack = await decodeDevelopmentModulePack(JSON.parse(await readFile(manifestPath, "utf8")), Uint8Array.from(await readFile(output)));
   const paths: string[] = [];

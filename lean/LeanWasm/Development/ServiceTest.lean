@@ -55,6 +55,18 @@ def main : IO Unit := do
   unless !failedCell.accepted do throw <| IO.userError "invalid session cell was accepted"
   let rolledBack ← handle { operation := "execute", session := "left", source := "#check tentative" }
   unless !rolledBack.accepted do throw <| IO.userError "failed cell changed the session environment"
+  let malformed ← handle { operation := "execute", session := "left", source := "def partialCell := 8\n)" }
+  unless malformed.ok && !malformed.accepted &&
+      malformed.diagnostics.any (fun d => d.severity == "error" && d.line == 2 && d.column == 0) do
+    throw <| IO.userError s!"missing parser diagnostic: {(Lean.toJson malformed).compress}"
+  let leaked ← handle { operation := "execute", session := "left", source := "#check partialCell" }
+  unless leaked.ok && !leaked.accepted do throw <| IO.userError "malformed cell committed a declaration"
+  for operation in ["compile", "execute"] do
+    let badHeader ← handle { operation, session := "badHeader", source := "import" }
+    unless badHeader.ok && !badHeader.accepted && badHeader.diagnostics.any (·.severity == "error") do
+      throw <| IO.userError s!"{operation} lost a header diagnostic"
+  let retry ← handle { operation := "execute", session := "badHeader", source := "import Init\n#check Nat" }
+  unless retry.ok && retry.accepted do throw <| IO.userError "failed first cell opened a session"
   let survives ← handle { operation := "execute", session := "left", source := "#eval shared" }
   unless survives.accepted && survives.diagnostics.any (·.message.trimAscii.toString == "41") do
     throw <| IO.userError "failed cell discarded the earlier session environment"

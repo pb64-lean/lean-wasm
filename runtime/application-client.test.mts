@@ -1,5 +1,6 @@
 import {decodePacket, encodeJsonPacket, restorePacketValue} from "./packet.mjs";
 import assert from "node:assert/strict";
+import { getEventListeners } from "node:events";
 import test from "node:test";
 import type { BrowserCapabilities, TimerCapability } from "./capabilities.mjs";
 import {
@@ -429,6 +430,121 @@ test("effect completion re-enters Lean through the same queue exactly once", asy
   await provider.dispose();
 });
 
+test("a full completion backlog closes the session and cancels remaining effects", async () => {
+  const timers: Array<{finish: () => void; signal: AbortSignal}> = [];
+  const provider = new BrowserEffectProvider({timer: {
+    sleep(_milliseconds, context = {}) {
+      return new Promise<void>(finish => timers.push({finish, signal: context.signal!}));
+    },
+  }}, {allowedCapabilities: ["timer"]});
+  const commands: string[] = [];
+  const errors: unknown[] = [];
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const ids = ["1", "2", "3", "4"];
+  const client = new LeanApplicationClient(async source => {
+    const command = JSON.parse(source);
+    commands.push(command.kind);
+    if (command.kind === "initialize") {
+      const initial = JSON.parse(frame(command.session, command.scope, 1, {effect: true}));
+      initial.effects = ids.map(requestId => ({...initial.effects[0], requestId}));
+      return JSON.stringify(initial);
+    }
+    if (command.kind === "dispatch") {
+      await gate;
+      return frame(command.session, command.scope, 2);
+    }
+    if (command.kind === "dispose") {
+      return JSON.stringify({version: 2, kind: "disposed", session: command.session, cancellations: ids});
+    }
+    throw new Error(`unexpected ${command.kind}`);
+  }, provider, {maxQueuedCommands: 1, maxWaitingCompletions: 1, onError: error => errors.push(error)});
+  await client.initialize(null);
+  assert.equal(timers.length, 4);
+  const current = assert.rejects(client.dispatch(null), {code: "disposed"});
+  for (const timer of timers.slice(0, 3)) timer.finish();
+  await eventually(() => errors.length === 1);
+  assert.ok(errors[0] instanceof ApplicationQueueError && errors[0].code === "overflow");
+  assert.equal(client.activeEffects, 0);
+  assert.equal(timers[3].signal.aborted, true);
+  await assert.rejects(client.dispatch(null), {code: "disposed"});
+  release();
+  await current;
+  await eventually(() => client.disposed && commands.includes("dispose"));
+  assert.deepEqual(commands, ["initialize", "dispatch", "dispose"]);
+  assert.equal(errors.length, 1);
+  assert.equal(provider.pending, 0);
+  await provider.dispose();
+});
+
+test("completion overflow closes all Fetch transactions while dispatch is still blocked", async () => {
+  const handles = new OpaqueHandleTable();
+  const closed: string[] = [];
+  let finishOpens!: () => void;
+  const opening = new Promise<void>(resolve => { finishOpens = resolve; });
+  const provider = new BrowserEffectProvider({fetch: {
+    async request() { throw new Error("unexpected buffered request"); },
+    async open(request) {
+      await opening;
+      return {
+        async write() { throw new Error("unexpected write"); },
+        async finish() { throw new Error("unexpected finish"); },
+        async read() { throw new Error("unexpected read"); },
+        async dispose() { closed.push(request.url); },
+      };
+    },
+  }}, {allowedCapabilities: ["fetch"], handles});
+  const commands: string[] = [];
+  const errors: unknown[] = [];
+  const urls = ["https://example.test/1", "https://example.test/2", "https://example.test/3"];
+  let release!: () => void;
+  const blocked = new Promise<void>(resolve => { release = resolve; });
+  const client = new LeanApplicationClient(async source => {
+    const command = JSON.parse(source);
+    commands.push(command.kind);
+    if (command.kind === "initialize") {
+      const initial = JSON.parse(frame(command.session, command.scope, 1));
+      initial.resourceScopes = [{key: "child", parent: null}];
+      initial.effects = urls.map((url, index) => ({
+        version: 2, requestId: String(index + 1), scope: command.scope, resourceScope: index ? "child" : null,
+        operation: {kind: "fetchOpen", request: {
+          url, method: "POST", version: "HTTP/1.1", headers: [], body: {kind: "stream", expectedBytes: null},
+          authentication: {kind: "anonymous"}, credentials: "omit", redirect: "error", originPolicy: {kind: "any"},
+          limits: {requestBytes: "8388608", responseBytes: "8388608", headerBytes: "65536"},
+        }},
+      }));
+      return JSON.stringify(initial);
+    }
+    if (command.kind === "dispatch") {
+      await blocked;
+      return frame(command.session, command.scope, 2);
+    }
+    if (command.kind === "dispose") {
+      return JSON.stringify({version: 2, kind: "disposed", session: command.session, cancellations: ["1", "2", "3"]});
+    }
+    throw new Error(`unexpected ${command.kind}`);
+  }, provider, {maxQueuedCommands: 1, maxWaitingCompletions: 1, onError: error => errors.push(error)});
+  await client.initialize(null);
+  assert.equal(provider.pending, 3);
+  const dispatch = assert.rejects(client.dispatch(null), {code: "disposed"});
+  finishOpens();
+  await eventually(() => errors.length > 0);
+  assert.ok(errors[0] instanceof ApplicationQueueError && errors[0].code === "overflow");
+  await Promise.all([dispatch, assert.rejects(client.dispose(), {code: "overflow"})]);
+  assert.equal(client.disposed, true);
+  assert.equal(client.activeEffects, 0);
+  assert.equal(provider.pending, 0);
+  assert.equal(handles.size, 0);
+  assert.deepEqual(closed.sort(), urls);
+  assert.deepEqual(commands, ["initialize", "dispatch"]);
+  release();
+  await eventually(() => commands.includes("dispose"));
+  assert.deepEqual(commands, ["initialize", "dispatch", "dispose"]);
+  assert.equal(errors.length, 1);
+  await provider.dispose();
+  await handles.dispose();
+});
+
 test("a queued effect completion is discarded when an earlier frame cancels it", async () => {
   let finishTimer: (() => void) | undefined;
   const provider = new BrowserEffectProvider({
@@ -648,6 +764,33 @@ test("subscription setup failure delivers a typed message without skipping frame
   await provider.dispose();
 });
 
+test("a denied subscription sends only the capability error code and message to Lean", async () => {
+  const provider = new BrowserEffectProvider({}, {allowedCapabilities: []});
+  const failures: unknown[] = [];
+  const errors: unknown[] = [];
+  const client = new LeanApplicationClient(async source => {
+    const command = JSON.parse(source);
+    if (command.kind === "initialize") {
+      const initial = JSON.parse(frame(command.session, command.scope, 1, {subscription: true}));
+      initial.subscriptions[0].source = {kind: "extension", name: "blocked", payload: ""};
+      return JSON.stringify(initial);
+    }
+    if (command.kind === "subscriptionError") {
+      failures.push(command.error);
+      return frame(command.session, command.scope, 2);
+    }
+    if (command.kind === "release") return JSON.stringify({version: 2, kind: "released", session: command.session});
+    if (command.kind === "dispose") return JSON.stringify({version: 2, kind: "disposed", session: command.session, cancellations: []});
+    throw new Error(`unexpected ${command.kind}`);
+  }, provider, {onError: error => errors.push(error)});
+  await client.initialize(null);
+  await eventually(() => failures.length + errors.length > 0);
+  assert.deepEqual(errors, []);
+  assert.deepEqual(failures, [{code: "unavailable", message: "capability extension:blocked was not declared"}]);
+  await client.dispose();
+  await provider.dispose();
+});
+
 test("push subscriptions persist across frames, replace by source identity, and suppress disposed callbacks", async () => {
   let revision = 0, payload = "first", visible = true, starts = 0, cleaned = 0;
   const contexts: import("./subscriptions.mjs").HostSubscriptionContext[] = [];
@@ -743,6 +886,136 @@ test("concurrent worker and client shutdown share cleanup after provider disposa
   assert.equal(client.disposed, true);
   await client.dispose();
 });
+
+test("disposal waits for in-flight initialization and closes Lean without presenting the frame", async () => {
+  const commands: string[] = [];
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const provider = new BrowserEffectProvider({timer: {async sleep() { commands.push("effect"); }}}, {allowedCapabilities: ["timer"]});
+  const client = new LeanApplicationClient(async source => {
+    const command = JSON.parse(source);
+    commands.push(command.kind);
+    if (command.kind === "initialize") {
+      await gate;
+      return frame(command.session, command.scope, 1, {effect: true});
+    }
+    if (command.kind === "dispose") return JSON.stringify({version: 2, kind: "disposed", session: command.session, cancellations: ["1"]});
+    throw new Error(`unexpected ${command.kind}`);
+  }, provider, {onFrame: () => commands.push("frame")});
+  const initialized = assert.rejects(client.initialize(null), {name: "ApplicationQueueError", code: "disposed"});
+  const disposed = client.dispose();
+  assert.deepEqual(commands, ["initialize"]);
+  release();
+  await Promise.all([initialized, disposed]);
+  assert.deepEqual(commands, ["initialize", "dispose"]);
+  assert.equal(client.initialized, false);
+  assert.equal(client.disposed, true);
+  await provider.dispose();
+});
+
+test("disposal closes a committed session when local initialization decoding fails", async () => {
+  const provider = new BrowserEffectProvider({}, {allowedCapabilities: []});
+  let live = false;
+  const client = new LeanApplicationClient(async source => {
+    const command = JSON.parse(source);
+    if (command.kind === "initialize") {
+      live = true;
+      const initial = JSON.parse(frame(command.session, command.scope, 1));
+      return JSON.stringify({...initial, outputs: [1, 2]});
+    }
+    assert.equal(command.kind, "dispose");
+    assert.equal(live, true);
+    live = false;
+    return JSON.stringify({version: 2, kind: "disposed", session: command.session, cancellations: []});
+  }, provider, {maxOutputs: 1});
+  await assert.rejects(client.initialize(null), /outputs exceeds 1/);
+  assert.equal(client.initialized, false);
+  assert.equal(live, true);
+  await client.dispose();
+  assert.equal(live, false);
+  assert.equal(client.disposed, true);
+  await provider.dispose();
+});
+
+test("disposal waits for a pre-commit initialization error and leaves no session to close", async () => {
+  const provider = new BrowserEffectProvider({}, {allowedCapabilities: []});
+  const commands: string[] = [];
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const client = new LeanApplicationClient(async source => {
+    commands.push(JSON.parse(source).kind);
+    await gate;
+    return JSON.stringify({version: 2, kind: "error", code: "application", message: "invalid initial model"});
+  }, provider);
+  const initialized = assert.rejects(client.initialize(null), {code: "remote", message: "application: invalid initial model"});
+  const disposed = client.dispose();
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(client.disposed, false);
+  release();
+  await Promise.all([initialized, disposed]);
+  assert.deepEqual(commands, ["initialize"]);
+  assert.equal(client.disposed, true);
+  await provider.dispose();
+});
+
+test("an ambiguous initialization failure tolerates an already empty remote session", async () => {
+  const provider = new BrowserEffectProvider({}, {allowedCapabilities: []});
+  const commands: string[] = [];
+  const client = new LeanApplicationClient(async source => {
+    const command = JSON.parse(source);
+    commands.push(command.kind);
+    if (command.kind === "initialize") throw new Error("lost initialization response");
+    return JSON.stringify({version: 2, kind: "error", code: "application", message: "application is not initialized"});
+  }, provider);
+  await assert.rejects(client.initialize(null), /lost initialization response/);
+  await client.dispose();
+  assert.deepEqual(commands, ["initialize", "dispose"]);
+  await provider.dispose();
+});
+
+for (const callback of ["onFrame", "onOutput", "addEventListener"] as const) {
+  test(`disposing from ${callback} stops frame delivery and leaves no listeners or effects`, async () => {
+    let starts = 0;
+    const provider = new BrowserEffectProvider({timer: {async sleep() { starts++; }}}, {allowedCapabilities: ["timer"]});
+    const element = new FakeElement();
+    const outputs: unknown[] = [];
+    const commands: string[] = [];
+    const client = new LeanApplicationClient(async source => {
+      const command = JSON.parse(source);
+      commands.push(command.kind);
+      if (command.kind === "initialize") {
+        const initial = JSON.parse(frame(command.session, command.scope, 1, {subscription: true, effect: true}));
+        return JSON.stringify({...initial, outputs: [1, 2]});
+      }
+      assert.equal(command.kind, "dispose");
+      if (callback === "onFrame") throw new Error("remote disposal failed");
+      return JSON.stringify({version: 2, kind: "disposed", session: command.session, cancellations: ["1"]});
+    }, provider, {
+      root: new FakeRoot(element) as unknown as ParentNode,
+      onFrame() {
+        if (callback === "onFrame") return client.dispose();
+      },
+      onOutput(value) {
+        outputs.push(value);
+        if (callback === "onOutput") return client.dispose();
+      },
+    });
+    if (callback === "addEventListener") {
+      const add = element.addEventListener.bind(element);
+      element.addEventListener = (...args) => { add(...args); void client.dispose(); };
+    }
+    await assert.rejects(client.initialize(null), {code: "disposed"});
+    if (callback === "onFrame") await assert.rejects(client.dispose(), /remote disposal failed/);
+    else await client.dispose();
+    assert.equal(client.disposed, true);
+    assert.deepEqual(commands, ["initialize", "dispose"]);
+    assert.deepEqual(outputs, callback === "onOutput" ? [1] : []);
+    assert.equal(getEventListeners(element, "click").length, 0);
+    assert.equal(starts, 0);
+    assert.equal(client.activeEffects, 0);
+    await provider.dispose();
+  });
+}
 
 test("disposal cancels queued commands and prevents a pending frame from painting or starting effects", async () => {
   let finish!: () => void;

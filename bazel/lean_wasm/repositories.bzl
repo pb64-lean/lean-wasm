@@ -217,7 +217,7 @@ def _native_module_repository_impl(ctx):
         fail("could not inspect the native32 module compiler")
     ctx.file("BUILD.bazel", """
 load(%r, "lean_toolchain")
-load(%r, "lean_wasm_module_toolchain")
+load(%r, "lean_wasm_module_toolchain", "lean_wasm_toolchain_modules")
 package(default_visibility = ["//visibility:public"])
 lean_toolchain(
     name = "native32",
@@ -238,8 +238,9 @@ lean_wasm_module_toolchain(
     lean_toolchain = ":native32",
     lean_revision = %r,
 )
-filegroup(
+lean_wasm_toolchain_modules(
     name = "init",
+    module_toolchain = ":toolchain",
     srcs = glob([
         "modules/Init.olean",
         "modules/Init.olean.server",
@@ -253,8 +254,9 @@ filegroup(
         "modules/Init/**/*.ir",
     ]),
 )
-filegroup(
+lean_wasm_toolchain_modules(
     name = "std",
+    module_toolchain = ":toolchain",
     srcs = glob([
         "modules/Std.olean",
         "modules/Std.olean.server",
@@ -268,8 +270,9 @@ filegroup(
         "modules/Std/**/*.ir",
     ]),
 )
-filegroup(
+lean_wasm_toolchain_modules(
     name = "lean",
+    module_toolchain = ":toolchain",
     srcs = glob([
         "modules/Lean.olean",
         "modules/Lean.olean.server",
@@ -285,7 +288,7 @@ filegroup(
 )
 """ % (
         str(Label("@rules_lean//lean:toolchain.bzl")),
-        str(Label("//bazel/lean_wasm:defs.bzl")),
+        str(Label("//bazel/lean_wasm/private:module_library.bzl")),
         output,
         version.stdout.strip(),
         revision.stdout.strip(),

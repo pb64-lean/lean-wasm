@@ -235,7 +235,7 @@
     },
     "@@lean-wasm+//bazel/lean_wasm:extensions.bzl%lean_wasm": {
       "general": {
-        "bzlTransitiveDigest": "DR6hFeE6JZnOOYNokW9XYGLFxpLTuOCiPfrN1YV4wFk=",
+        "bzlTransitiveDigest": "Ft3b/oqrJY+aMPU7JYOXsf5JwVhoTYVa2Fks3/xFjOI=",
         "usagesDigest": "XrG5HDmQhoNl0XQbt578g8ONCIP/iqrc06MDNXa74qA=",
         "recordedFileInputs": {},
         "recordedDirentsInputs": {},

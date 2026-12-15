@@ -13,13 +13,18 @@ private def readUInt32 (bytes : ByteArray) (offset : Nat) : Nat :=
   bytes[offset]!.toNat + bytes[offset + 1]!.toNat * 256 +
     bytes[offset + 2]!.toNat * 65536 + bytes[offset + 3]!.toNat * 16777216
 
-def encode (payload : Payload) (maximumBytes : Nat := 64 * 1024 * 1024)
-    (maximumAttachments : Nat := 4096) : Except String ByteArray := do
-  if payload.attachments.size > maximumAttachments then throw "packet has too many attachments"
-  let metadata := payload.source.toUTF8
-  let size := 12 + payload.attachments.size * 4 + metadata.size +
+/-- Check the exact wire size before committing state or allocating the packet. -/
+def Payload.checkSize (payload : Payload) (maximumBytes : Nat) (maximumAttachments : Nat := 4096) :
+    Except String Unit := do
+  if payload.attachments.size > maximumAttachments then throw "binary packet exceeds its attachment limit"
+  let size := 12 + payload.attachments.size * 4 + payload.source.utf8ByteSize +
     payload.attachments.foldl (fun total bytes => total + bytes.size) 0
   if size > maximumBytes || size > 4294967295 then throw "binary packet exceeds its byte limit"
+
+def encode (payload : Payload) (maximumBytes : Nat := 64 * 1024 * 1024)
+    (maximumAttachments : Nat := 4096) : Except String ByteArray := do
+  payload.checkSize maximumBytes maximumAttachments
+  let metadata := payload.source.toUTF8
   let mut output := ByteArray.mk #[76, 87, 80, 1]
   output := pushUInt32 (pushUInt32 output metadata.size) payload.attachments.size
   for bytes in payload.attachments do output := pushUInt32 output bytes.size
@@ -82,5 +87,19 @@ def bytes (value : LeanWasm.Json.Value) (attachments : Array ByteArray)
   let some bytes := attachments[index]? | throw "binary attachment reference is out of range"
   if bytes.size > maximumBytes then throw "binary attachment exceeds its byte limit"
   return bytes
+
+/-- Check packet markers from custom codecs, skipping the literal keys of escaped objects. -/
+partial def validateReferences (value : LeanWasm.Json.Value) (attachments : Array ByteArray) :
+    Except String Unit := do
+  match value with
+  | .array values => for item in values do validateReferences item attachments
+  | .object members =>
+    match members.toList with
+    | [("$binary", _)] => discard (bytes value attachments 4294967295)
+    | [("$object", .object escaped)] =>
+      for (_, item) in escaped do validateReferences item attachments
+    | [("$object", _)] => throw "Invalid escaped packet object"
+    | _ => for (_, item) in members do validateReferences item attachments
+  | _ => pure ()
 
 end LeanWasm.Packet

@@ -839,6 +839,7 @@ fi
             lean_commit = tc.lean_commit,
             runtime_abi = tc.runtime_abi,
             requires_cross_origin_isolation = tc.profile != "single_threaded",
+            dynamic_libraries = [library[LeanWasmSideLibraryInfo].wasm for library in ctx.attr.dynamic_libraries],
         ),
     ]
 

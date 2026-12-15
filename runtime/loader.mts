@@ -232,14 +232,17 @@ function checkSpan(heap: Uint8Array, pointer: number, length: number, label: str
 
 async function instantiateResponse(response: Response, imports: WebAssembly.Imports): Promise<WebAssembly.Instance> {
   if (!response.ok) throw new WasmAbiError("instantiation", `WebAssembly fetch failed with HTTP ${response.status}`);
-  if (typeof WebAssembly.instantiateStreaming === "function") {
+  let module: WebAssembly.Module | undefined;
+  if (typeof WebAssembly.compileStreaming === "function") {
     try {
-      return (await WebAssembly.instantiateStreaming(response.clone(), imports)).instance;
+      module = await WebAssembly.compileStreaming(response.clone());
     } catch {
       // Static hosts frequently serve .wasm without application/wasm.
     }
   }
-  return (await WebAssembly.instantiate(await response.arrayBuffer(), imports)).instance;
+  module ??= await WebAssembly.compile(await response.arrayBuffer());
+  // Instantiation can run a start function with irreversible host side effects.
+  return WebAssembly.instantiate(module, imports);
 }
 
 async function instantiateRawSource(source: WasmSource, options: RawInstantiateOptions): Promise<WebAssembly.Instance> {

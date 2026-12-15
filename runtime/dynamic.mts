@@ -375,9 +375,15 @@ export class LeanWasmSideModule {
     if (version !== RUNTIME_ABI_VERSION) {
       throw new WasmAbiError("instantiation", `side-module runtime ABI mismatch: expected ${RUNTIME_ABI_VERSION}, received ${version}`);
     }
-    const initialized = this.#consume(u32(this.#adapter.initialize(), "lean_wasm_side_initialize"), "initialization");
-    if (initialized.status !== 0) {
-      throw new WasmCallError("initialization", initialized.status, decode(initialized.body, "side-module initialization error"));
+    try {
+      const initialized = this.#consume(u32(this.#adapter.initialize(), "lean_wasm_side_initialize"), "initialization");
+      if (initialized.status !== 0) {
+        throw new WasmCallError("initialization", initialized.status, decode(initialized.body, "side-module initialization error"));
+      }
+    } catch (error) {
+      // Native initialization may have run even if the result could not be allocated or read.
+      try { this.closeWithHost(); } catch {}
+      throw error;
     }
   }
 
@@ -442,7 +448,8 @@ export class LeanWasmDynamicHost {
   readonly manifest: LeanWasmManifest;
   readonly #runtime: LeanWasmRuntime;
   readonly #module: DynamicEmscriptenModule;
-  readonly #modules = new Map<string, Promise<LeanWasmSideModule>>();
+  readonly #modules = new Map<string, Promise<LeanWasmSideModule> | LeanWasmSideModule>();
+  #linking = 0;
   #closed = false;
 
   constructor(manifest: LeanWasmManifest, runtime: LeanWasmRuntime, module: EmscriptenLeanWasmModule) {
@@ -462,6 +469,7 @@ export class LeanWasmDynamicHost {
   async loadSideModule(source: SideManifestSource, options: SideModuleLoadOptions = {}): Promise<LeanWasmSideModule> {
     this.#open();
     const loaded = await loadSideManifest(source, this.manifest, options);
+    this.#open();
     const previous = this.#modules.get(loaded.manifest.id);
     if (previous !== undefined) {
       const module = await previous;
@@ -479,11 +487,16 @@ export class LeanWasmDynamicHost {
   dispose(): void {
     if (this.#closed) return;
     this.#closed = true;
-    for (const promise of this.#modules.values()) {
-      void promise.then(module => module.closeWithHost(), () => undefined);
+    const failures: unknown[] = [];
+    for (const module of this.#modules.values()) {
+      if (module instanceof LeanWasmSideModule) {
+        try { module.closeWithHost(); } catch (error) { failures.push(error); }
+      }
     }
     this.#modules.clear();
-    this.#runtime.dispose();
+    // Fetching can finish independently, but the linker still needs the runtime and its filesystem.
+    if (this.#linking === 0) this.#runtime.dispose();
+    if (failures.length) throw new AggregateError(failures, "side-module cleanup failed");
   }
 
   async #loadVerified(loaded: LoadedSideManifest, options: SideModuleLoadOptions): Promise<LeanWasmSideModule> {
@@ -508,22 +521,33 @@ export class LeanWasmDynamicHost {
     this.#open();
     const directory = "/tmp/lean-wasm-side-modules";
     const path = `${directory}/${actual}.side.wasm`;
-    this.#module.FS.mkdirTree(directory);
-    this.#module.FS.writeFile(path, bytes);
     const scope: Record<string, unknown> = {};
+    this.#linking++;
     try {
-      await this.#module.loadDynamicLibrary(path, { loadAsync: true, global: false, nodelete: true }, scope);
-    } catch (error) {
-      throw new WasmAbiError("instantiation", `could not dynamically link side module ${loaded.manifest.id}: ${String(error)}`, error);
+      this.#module.FS.mkdirTree(directory);
+      this.#module.FS.writeFile(path, bytes);
+      try {
+        await this.#module.loadDynamicLibrary(path, { loadAsync: true, global: false, nodelete: true }, scope);
+      } catch (error) {
+        throw new WasmAbiError("instantiation", `could not dynamically link side module ${loaded.manifest.id}: ${String(error)}`, error);
+      } finally {
+        try { this.#module.FS.unlink(path); } catch {}
+      }
+      this.#open(() => exportedFunction(scope, "lean_wasm_side_dispose")());
+      const module = new LeanWasmSideModule(loaded.manifest, this.#module, scope, options);
+      this.#open(() => module.closeWithHost());
+      this.#modules.set(loaded.manifest.id, module);
+      return module;
     } finally {
-      try { this.#module.FS.unlink(path); } catch {}
+      this.#linking--;
+      if (this.#closed && this.#linking === 0) this.#runtime.dispose();
     }
-    this.#open();
-    return new LeanWasmSideModule(loaded.manifest, this.#module, scope, options);
   }
 
-  #open(): void {
-    if (this.#closed || this.#runtime.closed) throw new WasmAbiError("call", "the Lean WebAssembly development host is closed");
+  #open(onClosed?: () => void): void {
+    if (!this.#closed && !this.#runtime.closed) return;
+    onClosed?.();
+    throw new WasmAbiError("call", "the Lean WebAssembly development host is closed");
   }
 }
 

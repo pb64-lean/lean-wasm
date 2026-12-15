@@ -158,8 +158,9 @@ LEAN_EXPORT uint32_t lean_wasm_side_initialize(void) {
         return lean_wasm_side_error(2, "Lean side-module initialization failed; see stderr for the Lean exception");
     }
     lean_dec_ref(result);
-    lean_wasm_side_state = 1;
-    return lean_wasm_side_result_new(0, NULL, 0);
+    uint32_t handle = lean_wasm_side_result_new(0, NULL, 0);
+    lean_wasm_side_state = handle == 0 ? 3 : 1;
+    return handle;
 }
 
 LEAN_EXPORT uint32_t lean_wasm_side_alloc(uint32_t size) {
@@ -199,7 +200,7 @@ LEAN_EXPORT void lean_wasm_side_result_drop(uint32_t handle) {
     free(result);
 }
 LEAN_EXPORT void lean_wasm_side_dispose(void) {
-    if (lean_wasm_side_state == 1) lean_wasm_side_state = 2;
+    lean_wasm_side_state = 2;
 }
 } /* extern C */
 """ % (initializer, dispatch, runtime_abi, initializer, request_create, dispatch_call, response_size, response_data)
@@ -357,6 +358,8 @@ def _side_module_impl(ctx):
         fail("main bundle and side library must use the same Lean revision and runtime ABI")
     if not main.requires_cross_origin_isolation:
         fail("lean_wasm_side_module main must be a threaded development/compiler bundle")
+    if library.wasm not in main.dynamic_libraries:
+        fail("%s must be declared in %s.dynamic_libraries" % (ctx.attr.library.label, ctx.attr.main.label))
     module_id = _module_id(ctx)
     manifest = ctx.actions.declare_file(ctx.label.name + ".side.manifest.json")
     specification = ctx.actions.declare_file(ctx.label.name + ".side-manifest.input.json")

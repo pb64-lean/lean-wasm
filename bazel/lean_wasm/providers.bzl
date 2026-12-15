@@ -38,6 +38,7 @@ LeanWasmBundleInfo = provider(
         "lean_commit": "Exact Lean commit used by the runtime.",
         "runtime_abi": "Numeric Lean/Wasm host ABI version.",
         "requires_cross_origin_isolation": "Whether deployment requires cross-origin isolation.",
+        "dynamic_libraries": "Side Wasm files whose required symbols were retained at link time.",
     },
 )
 

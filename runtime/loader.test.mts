@@ -131,6 +131,29 @@ test("standalone Wasm instantiation remains an explicit low-level path", async (
   runtime.dispose();
 });
 
+test("Wasm response loading falls back on a bad MIME type and never retries a throwing start", async () => {
+  const runtime = await LeanWasmRuntime.instantiateRaw(new Response(echoFixture(), {
+    headers: { "content-type": "application/octet-stream" },
+  }));
+  assert.equal(runtime.invokeText("fallback"), "fallback");
+  runtime.dispose();
+
+  // (module (import "env" "start" (func)) (start 0))
+  const wasm = Uint8Array.of(
+    0, 97, 115, 109, 1, 0, 0, 0,
+    1, 4, 1, 96, 0, 0,
+    2, 13, 1, 3, 101, 110, 118, 5, 115, 116, 97, 114, 116, 0, 0,
+    8, 1, 0,
+  );
+  let starts = 0;
+  const failure = new Error("start failed");
+  const response = new Response(wasm, { headers: { "content-type": "application/wasm" } });
+  await assert.rejects(LeanWasmRuntime.instantiateRaw(response, {
+    imports: { env: { start() { starts++; throw failure; } } },
+  }), (error: unknown) => error instanceof WasmAbiError && error.cause === failure);
+  assert.equal(starts, 1);
+});
+
 test("manifest loading imports generated glue and directs its factory to the declared Wasm", async () => {
   const imported: string[] = [];
   let factoryOptions: EmscriptenModuleOptions | undefined;

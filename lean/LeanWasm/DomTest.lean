@@ -10,13 +10,13 @@ private def ensure (condition : Bool) (message : String) : IO Unit :=
 
 def main : IO Unit := do
   for operation in #[.read "scrollTop", .write "customState" "{\"$binary\":3}",
-      .invoke "scrollTo" "[{\"top\":120}]", .getSelection,
+      .invoke "scrollTo" "[{\"top\":120}]", .write "x" "-1.7976931348623157e308", .getSelection,
       .setSelection {anchor := {path := #[0], offset := 4}, focus := {path := #[0], offset := 1}}] do
     let .ok text := LeanWasm.Browser.Wire.HostRequest.encode (request operation) | throw (IO.userError "DOM request did not encode")
     let .ok packet := LeanWasm.Browser.Wire.HostRequest.encodePacket (request operation) | throw (IO.userError "DOM packet did not encode")
     ensure (packet.source == text && packet.attachments.isEmpty) "DOM transport changed its JSON values"
   for operation in #[.read "constructor", .write "__proto__" "null", .invoke "eval" "[]",
-      .write "value" "{\"a\":1,\"a\":2}", .invoke "scrollTo" "{}",
+      .write "value" "{\"a\":1,\"a\":2}", .write "x" "1e999", .invoke "scrollTo" "[-1.8e308]", .invoke "scrollTo" "{}",
       .setSelection {anchor := {offset := 9007199254740992}, focus := {offset := 0}}] do
     ensure (!(LeanWasm.Browser.Wire.HostRequest.encode (request operation)).isOk &&
       !(LeanWasm.Browser.Wire.HostRequest.encodePacket (request operation)).isOk)

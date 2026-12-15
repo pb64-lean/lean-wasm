@@ -100,7 +100,7 @@ test("binary host extensions retain codecs, overload text, and enforce byte limi
   const payload = encodeJsonPacket(input);
   const completion = await provider.handle(request(scope, "1", {kind: "extension", name: "example.binary", payloadType: "bytes", payload}));
   assert.equal(completion.kind, "success");
-  if (completion.kind !== "success" || completion.value.kind !== "bytes") throw new Error("missing binary extension result");
+  assert.equal(completion.value.kind, "bytes");
   assert.deepEqual(decodeJsonPacket(completion.value.value), {bytes: input.bytes.slice().reverse(), ordinary: input.ordinary});
   assert.deepEqual(decodeJsonPacket(payload), input);
   const text = await provider.handle(request(scope, "2", {kind: "extension", name: "example.binary", payload: "legacy λ"}));
@@ -263,13 +263,9 @@ test("the effect provider executes a binary fetch and returns a typed completion
   }));
   assert.deepEqual(receivedBody, Uint8Array.of(72, 105));
   assert.equal(completion.kind, "success");
-  if (completion.kind === "success") {
-    assert.equal(completion.value.kind, "fetchResponse");
-    if (completion.value.kind === "fetchResponse") {
-      assert.equal(completion.value.value.status, 201);
-      assert.deepEqual(completion.value.value.body, Uint8Array.of(0, 1, 254, 255));
-    }
-  }
+  assert.equal(completion.value.kind, "fetchResponse");
+  assert.equal(completion.value.value.status, 201);
+  assert.deepEqual(completion.value.value.body, Uint8Array.of(0, 1, 254, 255));
   const json = await provider.handleJson(JSON.stringify(request(scope, "2", { kind: "fetch", request: fetchRequest({
     url: "https://example.test/again", method: "POST",
   }) })));
@@ -315,7 +311,7 @@ test("Fetch transactions expose backpressured chunks and release scope-owned han
     originPolicy: { kind: "allowed", origins: ["https://example.test"] },
   }) }));
   assert.equal(opened.kind, "success");
-  if (opened.kind !== "success" || opened.value.kind !== "handle") throw new Error("missing Fetch transaction handle");
+  assert.equal(opened.value.kind, "handle");
   const transaction = opened.value.value;
 
   assert.equal((await provider.handle(request(scope, "51", {
@@ -333,14 +329,12 @@ test("Fetch transactions expose backpressured chunks and release scope-owned han
   });
   const first = await provider.handle(request(scope, "53", { kind: "fetchRead", transaction, maximumBytes: "2" }));
   assert.equal(first.kind, "success");
-  if (first.kind === "success" && first.value.kind === "bytes") {
-    assert.deepEqual(first.value.value, Uint8Array.of(5, 6));
-  }
+  assert.equal(first.value.kind, "bytes");
+  assert.deepEqual(first.value.value, Uint8Array.of(5, 6));
   const second = await provider.handle(request(scope, "54", { kind: "fetchRead", transaction, maximumBytes: "2" }));
   assert.equal(second.kind, "success");
-  if (second.kind === "success" && second.value.kind === "bytes") {
-    assert.deepEqual(second.value.value, Uint8Array.of(7));
-  }
+  assert.equal(second.value.kind, "bytes");
+  assert.deepEqual(second.value.value, Uint8Array.of(7));
   assert.deepEqual(await provider.handle(request(scope, "55", { kind: "fetchRead", transaction, maximumBytes: "2" })), {
     version: 2, requestId: "55", kind: "success", value: { kind: "unit" },
   });
@@ -349,6 +343,48 @@ test("Fetch transactions expose backpressured chunks and release scope-owned han
   const stale = await provider.handle(request(provider.openScope(), "56", { kind: "fetchRead", transaction, maximumBytes: "2" }));
   assert.equal(stale.kind, "failure");
   if (stale.kind === "failure") assert.equal(stale.error.code, "invalidHandle");
+  await provider.dispose();
+});
+
+test("only the owning scope and its descendants can use a live Fetch transaction", async () => {
+  const calls: string[] = [];
+  const provider = new BrowserEffectProvider({ fetch: {
+    async request() { throw new Error("unexpected buffered request"); },
+    async open() {
+      return {
+        async write() { calls.push("write"); },
+        async finish() {
+          calls.push("finish");
+          return { url: "https://example.test/", status: 200, statusText: "OK", responseType: "basic", headers: [] };
+        },
+        async read() { calls.push("read"); return Uint8Array.of(42); },
+        async dispose() { calls.push("close"); },
+      };
+    },
+  } }, { allowedCapabilities: ["fetch"] });
+  const owner = provider.openScope();
+  const sibling = provider.openScope();
+  const child = provider.openScope(owner);
+  const opened = await provider.handle(request(owner, "1", { kind: "fetchOpen", request: fetchRequest({
+    method: "POST", body: { kind: "stream", expectedBytes: "1" },
+  }) }));
+  assert.equal(opened.kind, "success");
+  assert.equal(opened.value.kind, "handle");
+  const transaction = opened.value.value;
+  const operations: HostOperationWire[] = [
+    { kind: "fetchWrite", transaction, chunk: Uint8Array.of(1) },
+    { kind: "fetchFinish", transaction },
+    { kind: "fetchRead", transaction, maximumBytes: "1" },
+    { kind: "fetchClose", transaction },
+  ];
+  for (const operation of operations) {
+    const denied = await provider.handle(request(sibling, "2", operation));
+    assert.equal(denied.kind, "failure", operation.kind);
+    assert.equal(denied.error.code, "invalidHandle", operation.kind);
+    const accepted = await provider.handle(request(child, "2", operation));
+    assert.equal(accepted.kind, "success", operation.kind);
+  }
+  assert.deepEqual(calls, ["write", "finish", "read", "close"]);
   await provider.dispose();
 });
 
@@ -374,7 +410,8 @@ test("Fetch transaction deadlines remain active after open and abort stalled rea
   const opened = await provider.handle(request(scope, "60", { kind: "fetchOpen", request: fetchRequest({
     policy: fetchPolicy({ timeoutMs: "10" }),
   }) }));
-  if (opened.kind !== "success" || opened.value.kind !== "handle") throw new Error("missing Fetch transaction handle");
+  assert.equal(opened.kind, "success");
+  assert.equal(opened.value.kind, "handle");
   const transaction = opened.value.value;
   const completion = await provider.handle(request(scope, "61", { kind: "fetchRead", transaction, maximumBytes: "1" }));
   assert.equal(completion.kind, "failure");
@@ -425,9 +462,8 @@ test("Fetch policy retries transport failures, preserves keys, and never retries
   assert.equal(completion.kind, "success");
   assert.equal(attempts, 2);
   assert.deepEqual(keys, ["order-42", "order-42"]);
-  if (completion.kind === "success" && completion.value.kind === "fetchResponse") {
-    assert.equal(completion.value.value.status, 503);
-  }
+  assert.equal(completion.value.kind, "fetchResponse");
+  assert.equal(completion.value.value.status, 503);
   await provider.dispose();
 });
 
@@ -468,9 +504,8 @@ test("Fetch policy retries a response body transport failure", async () => {
   }) }));
   assert.equal(attempts, 2);
   assert.equal(completion.kind, "success");
-  if (completion.kind === "success" && completion.value.kind === "fetchResponse") {
-    assert.deepEqual(completion.value.value.body, new Uint8Array([7, 8, 9]));
-  }
+  assert.equal(completion.value.kind, "fetchResponse");
+  assert.deepEqual(completion.value.value.body, new Uint8Array([7, 8, 9]));
   await provider.dispose();
 });
 
@@ -874,9 +909,8 @@ test("host modules configure browser authentication without replacing Fetch", as
     authentication: { kind: "required", permission: "read" },
   }) }));
   assert.equal(completion.kind, "success");
-  if (completion.kind === "success" && completion.value.kind === "fetchResponse") {
-    assert.equal(new TextDecoder().decode(completion.value.value.body), "Bearer read");
-  } else assert.fail("expected Fetch response");
+  assert.equal(completion.value.kind, "fetchResponse");
+  assert.equal(new TextDecoder().decode(completion.value.value.body), "Bearer read");
   await provider.dispose();
   assert.throws(() => combineBrowserHostModules([
     { browserOptions: { maxFetchBytes: 1 } }, { browserOptions: { maxFetchBytes: 2 } },
@@ -904,7 +938,7 @@ test("host byte results and asynchronous inputs have independent ownership", asy
   shared[0] = 99;
   assert.deepEqual(completions.map(completion => {
     assert.equal(completion.kind, "success");
-    if (completion.kind !== "success" || completion.value.kind !== "bytes") throw Error("missing bytes");
+    assert.equal(completion.value.kind, "bytes");
     return [...completion.value.value];
   }), [[1], [2]]);
   const input = new Uint8Array([7]);

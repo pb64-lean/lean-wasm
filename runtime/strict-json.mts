@@ -1,3 +1,5 @@
+export const MAX_JSON_DEPTH = 128;
+
 export class StrictJsonError extends SyntaxError {
   readonly code: "duplicate-key" | "nesting-limit" | "unicode";
 
@@ -60,11 +62,11 @@ export function parseStrictJson(source: string): unknown {
     }
   };
   const value = (depth: number): void => {
-    if (depth > 128) {
-      throw new StrictJsonError("nesting-limit", "exceeds 128 nested JSON containers");
-    }
     skipWhitespace();
     const first = source[index];
+    if (depth >= MAX_JSON_DEPTH && (first === "{" || first === "[")) {
+      throw new StrictJsonError("nesting-limit", `exceeds ${MAX_JSON_DEPTH} nested JSON containers`);
+    }
     if (first === "{") {
       index += 1;
       skipWhitespace();

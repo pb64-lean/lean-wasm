@@ -16,7 +16,7 @@ test("raw ByteArray calls and resident host effects preserve binary data in main
         page.on("console", message => { if (message.type() === "error") errors.push(message.text()); });
         await page.goto(server.origin + "/examples/conformance/async-timer.html");
         const results = await page.evaluate(async () => {
-          const {loadLeanWasm, LeanApplicationClient, BrowserEffectProvider, connectLeanApplicationWorker, decodePacket, decodeJsonPacket, encodeJsonPacket} = await import("../../runtime/index.mjs");
+          const {loadLeanWasm, loadLeanWasmManifest, LeanApplicationClient, BrowserEffectProvider, connectLeanApplicationWorker, decodePacket, decodeJsonPacket, encodeJsonPacket} = await import("../../runtime/index.mjs");
           const expected = Uint8Array.from({length: 1024 * 1024}, (_, index) => index % 256);
           const echo = await loadLeanWasm(new URL("./byte_echo_wasm.manifest.json", location.href));
           const echoed = echo.runtime.invokeBytes(expected);
@@ -24,6 +24,7 @@ test("raw ByteArray calls and resident host effects preserve binary data in main
           let textRejected = false;
           try { echo.runtime.invokeText("text"); } catch { textRejected = true; }
           echo.runtime.dispose();
+          const binary = await loadLeanWasmManifest(new URL("./binary_application_wasm.manifest.json", location.href));
           const modes = [];
           for (const mode of ["main", "worker"] as const) {
             let written: Uint8Array | undefined;
@@ -42,12 +43,12 @@ test("raw ByteArray calls and resident host effects preserve binary data in main
                 writeFile: async (path, bytes) => { if (path !== "/bytes.bin") throw Error("incorrect path"); written = bytes.slice(); },
                 removeFile: async () => { throw Error("unexpected removal"); },
               },
-            }, {allowedCapabilities: ["random", "virtual-filesystem"]});
+            }, {allowedCapabilities: binary.manifest.capabilities});
             const options = {onFrame: (frame: {view: number}) => {frames.push(frame.view); if (frames.length === 3) finished(); }};
             let close: () => Promise<void>;
             let client: import("../../runtime/application-client.mjs").LeanApplicationClient<number>;
             if (mode === "main") {
-              const loaded = await loadLeanWasm(new URL("./binary_application_wasm.manifest.json", location.href));
+              const loaded = await loadLeanWasm(binary.manifest, {baseUrl: binary.baseUrl});
               client = new LeanApplicationClient<number>({invokeBytes: bytes => {observe(bytes); const result = loaded.runtime.invokeBytes(bytes); observe(result); return result;}}, provider, options);
               close = async () => {await client.dispose(); loaded.runtime.dispose();};
             } else {
@@ -61,7 +62,7 @@ test("raw ByteArray calls and resident host effects preserve binary data in main
               worker.addEventListener("message", event => {
                 if (event.data?.kind === "response" && event.data.ok && event.data.body?.length) observe(event.data.body);
               });
-              const loaded = await connectLeanApplicationWorker(worker, new URL("./binary_application_wasm.manifest.json", location.href));
+              const loaded = await connectLeanApplicationWorker(worker, binary.manifest, {baseUrl: binary.baseUrl});
               client = loaded.createClient<number>(provider, options);
               close = () => loaded.dispose();
             }

@@ -138,6 +138,7 @@ interface PendingEffect {
 }
 
 interface RetainedFetchTransaction {
+  readonly owner: ResourceScope;
   readonly transaction: FetchTransaction;
   readonly controller: AbortController;
   dispose(reason?: unknown): Promise<void>;
@@ -434,30 +435,26 @@ export class BrowserEffectProvider implements ScopedResource {
         return { kind: "handle", value: this.#handles.retain(context.scope, "fetch", retained, value => value.dispose()) };
       }
       case "fetchWrite": {
-        this.#requireAllowed("fetch");
-        const retained = this.#handles.get<RetainedFetchTransaction>(operation.transaction, "fetch");
+        const retained = this.#fetchTransaction(context.scope, operation.transaction);
         const chunk = Uint8Array.from(operation.chunk);
         await this.#fetchTransactionCall(retained, context, transactionContext =>
           retained.transaction.write(chunk, transactionContext));
         return { kind: "unit" };
       }
       case "fetchFinish": {
-        this.#requireAllowed("fetch");
-        const retained = this.#handles.get<RetainedFetchTransaction>(operation.transaction, "fetch");
+        const retained = this.#fetchTransaction(context.scope, operation.transaction);
         const response = await this.#fetchTransactionCall(retained, context, transactionContext =>
           retained.transaction.finish(transactionContext));
         return { kind: "fetchResponseHead", value: this.#fetchHead(response) };
       }
       case "fetchRead": {
-        this.#requireAllowed("fetch");
-        const retained = this.#handles.get<RetainedFetchTransaction>(operation.transaction, "fetch");
+        const retained = this.#fetchTransaction(context.scope, operation.transaction);
         const bytes = await this.#fetchTransactionCall(retained, context, transactionContext =>
           retained.transaction.read(Number(BigInt(operation.maximumBytes)), transactionContext));
         return bytes === null ? { kind: "unit" } : { kind: "bytes", value: this.#encodeBytes(bytes, "fetch response chunk") };
       }
       case "fetchClose": {
-        this.#requireAllowed("fetch");
-        this.#handles.get<RetainedFetchTransaction>(operation.transaction, "fetch");
+        this.#fetchTransaction(context.scope, operation.transaction);
         await this.#handles.release(operation.transaction);
         return { kind: "unit" };
       }
@@ -608,6 +605,15 @@ export class BrowserEffectProvider implements ScopedResource {
     } as const;
   }
 
+  #fetchTransaction(scope: ResourceScope, handle: OpaqueHandle): RetainedFetchTransaction {
+    this.#requireAllowed("fetch");
+    const retained = this.#handles.get<RetainedFetchTransaction>(handle, "fetch");
+    if (!scope.isWithin(retained.owner)) {
+      throw new HandleError("invalid-handle", "Fetch transaction belongs to another resource scope");
+    }
+    return retained;
+  }
+
   async #fetchTransactionCall<Value>(
     retained: RetainedFetchTransaction,
     context: CapabilityContext & { readonly scope: ResourceScope },
@@ -686,7 +692,7 @@ export class BrowserEffectProvider implements ScopedResource {
       } finally {
         controller.signal.removeEventListener("abort", aborted);
       }
-      return { transaction, controller, dispose };
+      return { owner: context.scope, transaction, controller, dispose };
     } catch (error) {
       await dispose(error);
       throw error;

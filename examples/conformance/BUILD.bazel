@@ -223,6 +223,7 @@ lean_wasm_binary(
     dispatch_function = "lean_wasm_binary_application_dispatch",
     dispatch_mode = "io",
     dispatch_type = "bytes",
+    capabilities = ["random", "virtual-filesystem"],
     uses_lean_api = False,
 )
 
