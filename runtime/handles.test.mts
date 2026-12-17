@@ -25,6 +25,19 @@ test("opaque handles reject stale generations after a slot is reused", async () 
   assert.equal(handles.size, 0);
 });
 
+test("aborting an undelivered worker handle invalidates it immediately and preserves cleanup failures", async () => {
+  const scope = new ResourceScope();
+  const handles = new OpaqueHandleTable();
+  const controller = new AbortController();
+  const failure = new Error("worker cleanup failed");
+  const worker = handles.retain(scope, "worker", {}, async () => { throw failure; });
+  handles.releaseOnAbort(worker, controller.signal);
+  controller.abort();
+  assert.equal(handles.size, 0);
+  await assert.rejects(scope.dispose(), (error: unknown) =>
+    error instanceof AggregateError && error.errors.length === 1 && error.errors[0] === failure);
+});
+
 test("a scoped handle table releases every retained value and then rejects access", async () => {
   const scope = new ResourceScope();
   const handles = OpaqueHandleTable.scoped(scope);

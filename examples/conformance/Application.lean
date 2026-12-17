@@ -6,11 +6,12 @@ namespace LeanWasm.Conformance.Application
 
 private partial def spin (value : UInt64) : UInt64 := spin (value + 1)
 
+private def fetch : LeanWasm.Browser.FetchRequest := {
+  url := "https://example.test"
+  request := { line := { method := .get, version := .v11 }, body := .buffered ByteArray.empty }
+}
+
 private def invalidFetch (message : String) : Except String LeanWasm.Browser.HostCall := do
-  let fetch : LeanWasm.Browser.FetchRequest := {
-    url := "https://example.test"
-    request := { line := { method := .get, version := .v11 }, body := .buffered ByteArray.empty }
-  }
   match message with
   | "long-origin" => return .fetch {fetch with originPolicy := .allowed #["".pushn 'a' 1048577]}
   | "empty-url" => return .fetch {fetch with url := ""}
@@ -30,6 +31,23 @@ private def description : LeanWasm.Application.Description
   init reject := if reject then .error "requested initialization failure" else .ok (.pure (0, #[]))
   update model message := match message with
     | "increment" => .ok (.pure (model.1 + 1, #[]))
+    | "oversized-result" | "oversized-failure" => .ok {model, effects := #[{
+        key := "large", call := .extension "large" (.text "")
+        resume := fun completion => match message, completion with
+          | "oversized-result", .failure _ {code := .limit, ..} => .ok "increment"
+          | "oversized-failure", .failure _ {code := .network, message := reason} =>
+            if !reason.isEmpty && reason.length ≤ 1048576 then .ok "increment"
+            else .error "Expected a shortened network error"
+          | _, _ => .error "Unexpected large effect completion"
+      }]}
+    | "oversized-headers" | "oversized-header-value" | "sparse-headers" => .ok {model, effects := #[{
+        key := "fetch", call := .fetch {fetch with url := s!"{fetch.url}/{message}"}
+        resume := fun completion => match completion with
+          | .failure _ err =>
+            let expected := if message == "sparse-headers" then .hostException else .limit
+            if err.code == expected then .ok "increment" else .error "Unexpected Fetch error"
+          | _ => .error "Expected a rejected Fetch response"
+      }]}
     | "hang" => .ok (.pure ((spin 0).toNat, #[]))
     | "long-key" => .ok (.pure (42, #[{key := "".pushn '🙂' 129}]))
     | _ => return {model := (42, #[]), effects := #[{

@@ -132,7 +132,8 @@ export function packetBytes(value: unknown, attachments: readonly Uint8Array[], 
       Object.keys(value).length !== 1 || !("$binary" in value)) throw new TypeError("expected binary attachment reference");
   const index = value.$binary;
   if (typeof index !== "number" || !Number.isSafeInteger(index) || index < 0 || index >= attachments.length) throw new TypeError("invalid binary attachment reference");
-  const bytes = attachments[index]!;
+  const bytes = attachments[index];
+  if (!isUint8Array(bytes)) throw new TypeError("packet attachments must be Uint8Array values");
   if (bytes.byteLength > maximum) throw new RangeError("binary attachment exceeds its byte limit");
   return bytes;
 }

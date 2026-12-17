@@ -64,6 +64,21 @@ test("host wire codecs preserve UInt64 identifiers and canonical base64url bytes
   }
 });
 
+test("Fetch validation rejects missing header and origin entries", () => {
+  const input = request();
+  for (const changes of [{headers: new Array(1)}, {originPolicy: {kind: "allowed", origins: new Array(1)}}]) {
+    assert.throws(() => decodeHostRequest({...input, operation: {
+      ...input.operation, request: {...input.operation.request, ...changes},
+    }}), HostProtocolError);
+  }
+  for (const kind of ["fetchResponse", "fetchResponseHead"]) {
+    assert.throws(() => decodeHostCompletion({version: 2, requestId: "1", kind: "success", value: {kind, value: {
+      url: "", status: 200, statusText: "OK", responseType: "basic", headers: new Array(1),
+      ...(kind === "fetchResponse" ? {body: new Uint8Array()} : {}),
+    }}}), /headers\[0\]/);
+  }
+});
+
 test("Fetch policies round-trip and reject unsafe retry configurations", () => {
   const withPolicy = {
     ...request(),
@@ -290,4 +305,17 @@ test("success and typed failure completions round-trip strictly", () => {
       value: { ...success.value.value, headers: [{ name: "x-test", value: " leading" }] },
     },
   }), /canonical HTTP field value/);
+});
+
+test("visible Fetch heads and bodies require HTTP status 100 through 599", () => {
+  for (const kind of ["fetchResponseHead", "fetchResponse"]) {
+    const decode = (status: number, responseType = "basic") => decodeHostCompletion({
+      version: 2, kind: "success", requestId: "1",
+      value: {kind, value: {url: "", status, statusText: "", responseType, headers: [],
+        ...(kind === "fetchResponse" ? {body: ""} : {})}},
+    });
+    for (const status of [42, 99, 600, 999]) assert.throws(() => decode(status), /status/);
+    for (const status of [100, 599]) assert.equal(decode(status).kind, "success");
+    assert.equal(decode(0, "opaque").kind, "success");
+  }
 });

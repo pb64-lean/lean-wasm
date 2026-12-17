@@ -6,6 +6,7 @@ import { isHostExtensionName } from "./manifest.mjs";
 import {browserMember, eventValue as browserValue} from "./event-snapshot.mjs";
 import {domSelection} from "./dom-access.mjs";
 import type {DomAccess} from "./dom-access.mjs";
+import { isUint8Array } from "./worker-protocol.mjs";
 
 export const HOST_PROTOCOL_VERSION = 2 as const;
 export const DEFAULT_HOST_JSON_LIMIT = 16 * 1024 * 1024;
@@ -248,7 +249,7 @@ function header(value: unknown, label: string, maximum: number): HostHeaderWire 
 }
 
 export function encodeBase64Url(bytes: Uint8Array): string {
-  if (!(bytes instanceof Uint8Array)) throw new TypeError("bytes must be a Uint8Array");
+  if (!isUint8Array(bytes)) throw new TypeError("bytes must be a Uint8Array");
   let output = "";
   for (let index = 0; index < bytes.byteLength; index += 3) {
     const first = bytes[index]!;
@@ -285,7 +286,12 @@ export function decodeBase64Url(value: unknown, label = "base64url value", maxim
 
 function decodeHeaderArray(value: unknown, label: string, options: RequiredLimits): readonly HostHeaderWire[] {
   if (!Array.isArray(value) || value.length > options.maxHeaders) throw new HostProtocolError(`${label} must contain at most ${options.maxHeaders} entries`);
-  return Object.freeze(value.map((item, index) => header(item, `${label}[${index}]`, options.maxTextScalars)));
+  const headers: HostHeaderWire[] = [];
+  for (let i = 0; i < value.length; i++) {
+    if (!Object.hasOwn(value, i)) throw new HostProtocolError(`${label}[${i}] is required`);
+    headers.push(header(value[i], `${label}[${i}]`, options.maxTextScalars));
+  }
+  return Object.freeze(headers);
 }
 
 function fetchPolicy(value: unknown, method: string, headers: readonly HostHeaderWire[]): HostFetchPolicyWire {
@@ -300,14 +306,14 @@ function fetchPolicy(value: unknown, method: string, headers: readonly HostHeade
   const cancellation = choice(input.cancellation, `${label}.cancellation`, fetchCancellations);
   const retry = choice(input.retry, `${label}.retry`, fetchRetryModes);
   const readMethod = method === "GET" || method === "HEAD" || method === "OPTIONS";
-  const keys = headers.filter(header => header.name.toLowerCase() === "idempotency-key").map(header => header.value);
+  const keys = headers.filter(header => header.name.toLowerCase() === "idempotency-key");
   if (retry === "never" && attempts !== 1) {
     throw new HostProtocolError(`${label} without retry requires exactly one attempt`);
   }
   if (retry === "read" && !readMethod) {
     throw new HostProtocolError(`${label}.retry read requires GET, HEAD, or OPTIONS`);
   }
-  if (retry === "keyed" && (readMethod || keys.length !== 1 || !/^[A-Za-z0-9_.-]{1,128}$/.test(keys[0]!))) {
+  if (retry === "keyed" && (readMethod || keys.length !== 1 || !/^[A-Za-z0-9_.-]{1,128}$/.test(keys[0]!.value))) {
     throw new HostProtocolError(`${label}.retry keyed requires a non-read method and exactly one valid Idempotency-Key`);
   }
   return Object.freeze({ timeoutMs: timeoutMs.toString(), cancellation, retry, attempts });
@@ -351,8 +357,11 @@ function fetchOriginPolicy(value: unknown, options: RequiredLimits): HostFetchOr
     if (!Array.isArray(input.origins) || input.origins.length === 0 || input.origins.length > 64) {
       throw new HostProtocolError(`${label}.origins must contain between 1 and 64 origins`);
     }
-    const origins = input.origins.map((origin, index) =>
-      text(origin, `${label}.origins[${index}]`, options.maxTextScalars, false));
+    const origins: string[] = [];
+    for (let i = 0; i < input.origins.length; i++) {
+      if (!Object.hasOwn(input.origins, i)) throw new HostProtocolError(`${label}.origins[${i}] is required`);
+      origins.push(text(input.origins[i], `${label}.origins[${i}]`, options.maxTextScalars, false));
+    }
     if (new Set(origins).size !== origins.length) throw new HostProtocolError(`${label}.origins contains a duplicate`);
     return Object.freeze({ kind, origins: Object.freeze(origins) });
   }
@@ -630,12 +639,12 @@ function fetchResponseHead(value: unknown, options: RequiredLimits, body: boolea
     ? ["url", "status", "statusText", "responseType", "headers", "body"]
     : ["url", "status", "statusText", "responseType", "headers"]);
   const status = input.status;
-  if (!Number.isInteger(status) || (status as number) < 0 || (status as number) > 999) {
-    throw new HostProtocolError(`${label}.status must be zero or a three-digit HTTP status`);
+  if (typeof status !== "number" || !Number.isInteger(status) || (status !== 0 && (status < 100 || status > 599))) {
+    throw new HostProtocolError(`${label}.status must be zero or an HTTP status between 100 and 599`);
   }
   const responseType = choice(input.responseType, `${label}.responseType`, fetchResponseTypes);
   const filtered = responseType === "error" || responseType === "opaque" || responseType === "opaqueredirect";
-  if (((status as number) === 0) !== filtered) {
+  if ((status === 0) !== filtered) {
     throw new HostProtocolError(`${label}.status and responseType do not describe the same Fetch response visibility`);
   }
   const statusText = text(input.statusText, `${label}.statusText`, 1024);
@@ -648,7 +657,7 @@ function fetchResponseHead(value: unknown, options: RequiredLimits, body: boolea
   }
   return Object.freeze({
     url: text(input.url, `${label}.url`, options.maxTextScalars),
-    status: status as number,
+    status,
     statusText,
     responseType,
     headers,
@@ -770,7 +779,7 @@ function binaryValue(value: unknown, label: string, options: RequiredLimits): Ui
     try { return packetBytes(value, options.attachments, options.maxBinaryBytes); }
     catch (error) { throw new HostProtocolError(`${label} is not a valid packet byte field`, error); }
   }
-  if (value instanceof Uint8Array) {
+  if (isUint8Array(value)) {
     if (value.byteLength > options.maxBinaryBytes) throw new HostProtocolError(`${label} exceeds its byte limit`);
     return value;
   }
@@ -779,7 +788,7 @@ function binaryValue(value: unknown, label: string, options: RequiredLimits): Ui
 
 /** Text-dispatcher compatibility encoding. New applications use binary packets. */
 export function stringifyText(value: unknown): string {
-  const encoded = JSON.stringify(value, (_key, item: unknown) => item instanceof Uint8Array ? encodeBase64Url(item) : item);
+  const encoded = JSON.stringify(value, (_key, item: unknown) => isUint8Array(item) ? encodeBase64Url(item) : item);
   if (encoded === undefined) throw new TypeError("value is not JSON serializable");
   return encoded;
 }

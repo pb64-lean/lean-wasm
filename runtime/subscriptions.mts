@@ -70,13 +70,16 @@ export function startBrowserSubscription(
   fail: (error: HostFailureWire) => void,
 ): ResourceScope {
   const scope = owner.fork();
+  const stop = (): void => {
+    void scope.dispose().catch(error => fail({ code: "hostException", message: String(error) }));
+  };
   const send = (payload: unknown): void => { if (scope.active) emit(payload); };
   const failed = (error: HostFailureWire): void => { if (scope.active) fail(error); };
   const root = environment.root ?? globalThis.document;
   const candidate = root as (ParentNode & { nodeType?: number; ownerDocument?: Document | null }) | undefined;
   const document = candidate?.nodeType === 9 ? root as Document : candidate?.ownerDocument ?? globalThis.document;
   const realm = (document?.defaultView ?? globalThis) as typeof globalThis;
-  const start = async (): Promise<void> => {
+  const start = async (): Promise<void | Cleanup> => {
     scope.throwIfDisposed();
     switch (source.kind) {
       case "mediaQuery": {
@@ -160,18 +163,28 @@ export function startBrowserSubscription(
       case "extension": {
         const extension = extensions.get(source.name);
         if (!extension) throw new CapabilityError(source.name, "unavailable", `subscription extension ${source.name} is unavailable`);
-        const cleanup = await extension(source.payload, { scope, signal: scope.signal, handles, emit: send, fail: failed });
-        if (cleanup !== undefined) {
-          if (typeof cleanup !== "function") throw new TypeError("subscription extension must return a cleanup function or nothing");
-          if (scope.active) scope.defer(cleanup);
-          else await cleanup();
+        // Only the subscription waits for setup. The extension can await its own
+        // child scope's disposal, and either side still stops callbacks immediately.
+        const child = scope.fork();
+        scope.signal.addEventListener("abort", () => { void child.dispose(scope.signal.reason); }, {once: true});
+        child.signal.addEventListener("abort", () => { if (scope.active) stop(); }, {once: true});
+        const cleanup = await extension(source.payload, { scope: child, signal: child.signal, handles, emit: send, fail: failed });
+        if (cleanup !== undefined && typeof cleanup !== "function") {
+          throw new TypeError("subscription extension must return a cleanup function or nothing");
         }
+        return cleanup;
       }
     }
   };
-  void Promise.resolve().then(start).catch(error => {
+  const setup = Promise.resolve().then(start).catch(error => {
     failed({ code: error instanceof CapabilityError ? (error.code === "unavailable" ? "unavailable" : "hostException") : "hostException", message: error instanceof Error ? error.message : String(error) });
-    void scope.dispose().catch(error => fail({ code: "hostException", message: String(error) }));
+    stop();
+  });
+  // Register before start forks the child. LIFO disposal joins the child first,
+  // so the returned cleanup can safely await context.scope.dispose() itself.
+  scope.defer(async () => {
+    const cleanup = await setup;
+    await cleanup?.();
   });
   return scope;
 }

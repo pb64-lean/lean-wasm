@@ -1,6 +1,8 @@
 import { WorkerBrokerHost } from "./worker-broker.mjs";
 
 export interface WorkerTransport {
+  /** Underlying endpoint, when exposed by the transport. */
+  readonly endpoint?: object;
   post(message: unknown, transfer?: readonly Transferable[]): void;
   onMessage(listener: (message: unknown) => void): () => void;
   onError?(listener: (error: unknown) => void): () => void;
@@ -17,6 +19,7 @@ export function browserWorkerTransport(worker: Worker): WorkerTransport {
   }
   const currentOwner = owner;
   return {
+    endpoint: worker,
     post(message, transfer = []) { worker.postMessage(message, [...transfer]); },
     onMessage(listener) {
       const receive = (event: MessageEvent<unknown>) => listener(event.data);
@@ -50,6 +53,7 @@ export interface WorkerGlobalEndpoint {
 
 export function workerGlobalTransport(worker: WorkerGlobalEndpoint): WorkerTransport {
   return {
+    endpoint: worker,
     post(message, transfer = []) { worker.postMessage(message, [...transfer]); },
     onMessage(listener) {
       const receive = (event: MessageEvent<unknown>) => listener(event.data);

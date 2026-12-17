@@ -1,54 +1,445 @@
 --- a/src/Std/Http/Server/Connection.lean
 +++ b/src/Std/Http/Server/Connection.lean
-@@ -62,6 +62,12 @@
-   Extensions to attach to each request (e.g., remote address).
+@@ -63,6 +63,12 @@
    -/
    extensions : Extensions := .empty
-+
+
 +/-- Select an exclusive handler for a parsed HTTP head. The selected handler owns
 +protocol negotiation and all subsequent bytes, including the parser remainder.
 +When it returns, the connection closes; HTTP processing never resumes. -/
 +abbrev UpgradeHandler (α : Type) :=
 +  Request.Head → Option (ByteArray → α → ContextAsync Unit)
- 
++
  namespace Connection
- 
-@@ -481,7 +487,7 @@
+
+ /--
+@@ -570,7 +576,7 @@
      (connection : Connection α)
      (config : Config)
      (connectionContext : CancellationContext)
 -    (handler : σ) : Async Unit := do
 +    (handler : σ) (upgrade : UpgradeHandler α) : Async Unit := do
- 
+
    let _ : Body (Handler.ResponseBody σ) := Handler.responseBodyInstance
- 
-@@ -514,6 +520,17 @@
-         Handler.onFailure handler e
-         break
- 
-+    -- Transfer ownership before dispatching the body or Expect: 100-continue.
-+    let takeover := step.events.findSome? fun event => match event with
-+      | .endHeaders head => upgrade head
-+      | _ => none
-+    if let some takeover := takeover then
-+      let input := state.machine.reader.input
-+      let remaining := input.array.extract input.pos input.array.size
-+      try takeover remaining socket |>.runIn connectionContext
-+      catch error => Handler.onFailure handler error
-+      break
+
+@@ -618,6 +624,17 @@
+         BaseIO.chainTask task (discard ∘ writing.result.send)
+         state := { state with writing := some writing }
+
++      -- Transfer ownership before dispatching the body or Expect: 100-continue.
++      let takeover := step.events.findSome? fun event => match event with
++        | .endHeaders head => upgrade head
++        | _ => none
++      if let some takeover := takeover then
++        let input := state.machine.reader.input
++        let remaining := input.array.extract input.pos input.array.size
++        try takeover remaining socket |>.runIn connectionContext
++        catch error => Handler.onFailure handler error
++        break
 +
-     -- Phase 2: process all events emitted by this step.
-     state ← processH1Events handler config connectionContext step.events state
- 
-@@ -563,8 +580,9 @@
+       -- Phase 2: process all events emitted by this step.
+       state ← processH1Events handler config connectionContext step.events state
+       -- A queued error can still follow an interim 100. Keep polling the
+@@ -679,10 +696,11 @@
  def serveConnection
      {σ : Type} [Transport t] [Handler σ]
      (client : t) (handler : σ)
 -    (config : Config) (extensions : Extensions := .empty) : ContextAsync Unit := do
 +    (config : Config) (extensions : Extensions := .empty)
 +    (upgrade : UpgradeHandler t := fun _ => none) : ContextAsync Unit := do
-   (Connection.mk client { config := config.toH1Config } extensions)
--  |>.handle config (← ContextAsync.getContext) handler
-+  |>.handle config (← ContextAsync.getContext) handler upgrade
- 
- end Std.Http.Server
+   try
+     (Connection.mk client { config := config.toH1Config } extensions)
+-    |>.handle config (← ContextAsync.getContext) handler
++    |>.handle config (← ContextAsync.getContext) handler upgrade
+   finally
+     Transport.close client
+
+--- a/src/runtime/uv/tcp.cpp
++++ b/src/runtime/uv/tcp.cpp
+@@ -28,6 +28,25 @@
+ // =======================================
+ // TCP socket object manipulation functions.
+
++// Detach the handle under the loop lock. Pending write, connect and shutdown
++// requests own their socket and release it in their cancellation callbacks.
++// Only libuv's close callback may free the handle itself.
++static void close_tcp(lean_uv_tcp_socket_object* tcp_socket) {
++    if (auto* handle = tcp_socket->m_uv_tcp) {
++        tcp_socket->m_uv_tcp = nullptr;
++        uv_close((uv_handle_t*)handle, [](uv_handle_t* handle) { free(handle); });
++    }
++}
++
++// Keep the lock until the caller has submitted its operation, so close cannot
++// race with a new request or a second alias reopen a detached socket.
++static bool lock_open_tcp(lean_uv_tcp_socket_object* tcp_socket) {
++    event_loop_lock(&global_ev);
++    if (tcp_socket->m_uv_tcp != nullptr) return true;
++    event_loop_unlock(&global_ev);
++    return false;
++}
++
+ void lean_uv_tcp_socket_finalizer(void* ptr) {
+     lean_uv_tcp_socket_object* tcp_socket = (lean_uv_tcp_socket_object*)ptr;
+
+@@ -36,19 +55,10 @@
+     lean_always_assert(tcp_socket->m_promise_read == nullptr);
+     lean_always_assert(tcp_socket->m_byte_array == nullptr);
+
+-    /// It's changing here because the object is being freed in the finalizer, and we need the data
+-    /// inside of it.
+-    tcp_socket->m_uv_tcp->data = ptr;
+-
+     event_loop_lock(&global_ev);
+-
+-    uv_close((uv_handle_t*)tcp_socket->m_uv_tcp, [](uv_handle_t* handle) {
+-        lean_uv_tcp_socket_object* tcp_socket = (lean_uv_tcp_socket_object*)handle->data;
+-        free(tcp_socket->m_uv_tcp);
+-        free(tcp_socket);
+-    });
+-
++    close_tcp(tcp_socket);
+     event_loop_unlock(&global_ev);
++    free(tcp_socket);
+ }
+
+ void initialize_libuv_tcp_socket() {
+@@ -162,7 +172,7 @@
+
+     event_loop_lock(&global_ev);
+
+-    int result = uv_tcp_connect(uv_connect, tcp_socket->m_uv_tcp, (sockaddr*)&addr_struct, [](uv_connect_t* req, int status) {
++    int result = tcp_socket->m_uv_tcp == nullptr ? UV_EBADF : uv_tcp_connect(uv_connect, tcp_socket->m_uv_tcp, (sockaddr*)&addr_struct, [](uv_connect_t* req, int status) {
+         tcp_connect_data* tup = (tcp_connect_data*) req->data;
+         lean_promise_resolve_with_code(status, tup->promise);
+
+@@ -254,7 +264,7 @@
+
+     event_loop_lock(&global_ev);
+
+-    int result = uv_write(write_uv, (uv_stream_t*)tcp_socket->m_uv_tcp, bufs, array_len, [](uv_write_t* req, int status) {
++    int result = tcp_socket->m_uv_tcp == nullptr ? UV_EBADF : uv_write(write_uv, (uv_stream_t*)tcp_socket->m_uv_tcp, bufs, array_len, [](uv_write_t* req, int status) {
+         tcp_send_data* tup = (tcp_send_data*) req->data;
+
+         lean_promise_resolve_with_code(status, tup->promise);
+@@ -291,7 +301,9 @@
+     lean_uv_tcp_socket_object* tcp_socket = lean_to_uv_tcp_socket(socket);
+
+     // Locking early prevents potential parallelism issues setting the byte_array.
+-    event_loop_lock(&global_ev);
++    if (!lock_open_tcp(tcp_socket)) {
++        return lean_io_result_mk_error(lean_decode_uv_error(UV_EBADF, nullptr));
++    }
+
+     if (tcp_socket->m_promise_read != nullptr) {
+         event_loop_unlock(&global_ev);
+@@ -365,7 +377,9 @@
+ extern "C" LEAN_EXPORT lean_obj_res lean_uv_tcp_wait_readable(b_obj_arg socket) {
+     lean_uv_tcp_socket_object* tcp_socket = lean_to_uv_tcp_socket(socket);
+
+-    event_loop_lock(&global_ev);
++    if (!lock_open_tcp(tcp_socket)) {
++        return lean_io_result_mk_error(lean_decode_uv_error(UV_EBADF, nullptr));
++    }
+
+     if (tcp_socket->m_promise_read != nullptr) {
+         event_loop_unlock(&global_ev);
+@@ -464,7 +478,9 @@
+     sockaddr_storage addr_ptr;
+     lean_socket_address_to_sockaddr_storage(addr, &addr_ptr);
+
+-    event_loop_lock(&global_ev);
++    if (!lock_open_tcp(tcp_socket)) {
++        return lean_io_result_mk_error(lean_decode_uv_error(UV_EBADF, nullptr));
++    }
+     int result = uv_tcp_bind(tcp_socket->m_uv_tcp, (sockaddr*)&addr_ptr, 0);
+     event_loop_unlock(&global_ev);
+
+@@ -479,7 +495,9 @@
+ extern "C" LEAN_EXPORT lean_obj_res lean_uv_tcp_listen(b_obj_arg socket, int32_t backlog) {
+     lean_uv_tcp_socket_object* tcp_socket = lean_to_uv_tcp_socket(socket);
+
+-    event_loop_lock(&global_ev);
++    if (!lock_open_tcp(tcp_socket)) {
++        return lean_io_result_mk_error(lean_decode_uv_error(UV_EBADF, nullptr));
++    }
+
+     int result = uv_listen((uv_stream_t*)tcp_socket->m_uv_tcp, backlog, [](uv_stream_t* stream, int status) {
+         lean_uv_tcp_socket_object* tcp_socket = lean_to_uv_tcp_socket((lean_object*)stream->data);
+@@ -533,9 +551,12 @@
+     lean_uv_tcp_socket_object* tcp_socket = lean_to_uv_tcp_socket(socket);
+
+     // Locking early prevents potential parallelism issues setting m_promise_accept.
+-    event_loop_lock(&global_ev);
++    if (!lock_open_tcp(tcp_socket)) {
++        return lean_io_result_mk_error(lean_decode_uv_error(UV_EBADF, nullptr));
++    }
+
+     if (tcp_socket->m_promise_accept != nullptr) {
++        event_loop_unlock(&global_ev);
+         return lean_io_result_mk_error(lean_decode_uv_error(UV_EALREADY, mk_string("parallel accept is not allowed! consider binding multiple sockets to the same address and accepting on them instead")));
+     }
+
+@@ -574,7 +595,9 @@
+     lean_uv_tcp_socket_object* tcp_socket = lean_to_uv_tcp_socket(socket);
+
+     // Locking early prevents potential parallelism issues setting m_promise_accept.
+-    event_loop_lock(&global_ev);
++    if (!lock_open_tcp(tcp_socket)) {
++        return lean_io_result_mk_error(lean_decode_uv_error(UV_EBADF, nullptr));
++    }
+
+     if (tcp_socket->m_promise_accept != nullptr) {
+         event_loop_unlock(&global_ev);
+@@ -630,12 +653,40 @@
+     return lean_io_result_mk_ok(lean_box(0));
+ }
+
++/* Std.Internal.UV.TCP.Socket.close (socket : @& Socket) : IO Unit */
++extern "C" LEAN_EXPORT lean_obj_res lean_uv_tcp_close(b_obj_arg socket) {
++    lean_uv_tcp_socket_object* tcp_socket = lean_to_uv_tcp_socket(socket);
++    event_loop_lock(&global_ev);
++
++    // Unlike writes, reads and accepts have no request callback on uv_close.
++    // Retain their promises across cancellation so even a caller holding the
++    // raw promise observes completion instead of waiting for its finalizer.
++    auto* read = tcp_socket->m_promise_read;
++    auto* accept = tcp_socket->m_promise_accept;
++    if (read) lean_inc(read);
++    if (accept) lean_inc(accept);
++    lean_dec(lean_uv_tcp_cancel_recv(socket));
++    lean_dec(lean_uv_tcp_cancel_accept(socket));
++    close_tcp(tcp_socket);
++
++    event_loop_unlock(&global_ev);
++    for (auto* promise : {read, accept}) {
++        if (promise) {
++            lean_promise_resolve_with_code(UV_ECANCELED, promise);
++            lean_dec(promise);
++        }
++    }
++    return lean_io_result_mk_ok(lean_box(0));
++}
++
+ /* Std.Internal.UV.TCP.Socket.shutdown (socket : @& Socket) : IO (IO.Promise (Except IO.Error Unit)) */
+ extern "C" LEAN_EXPORT lean_obj_res lean_uv_tcp_shutdown(b_obj_arg socket) {
+     lean_uv_tcp_socket_object* tcp_socket = lean_to_uv_tcp_socket(socket);
+
+     // Locking early prevents potential parallelism issues setting the m_promise_shutdown.
+-    event_loop_lock(&global_ev);
++    if (!lock_open_tcp(tcp_socket)) {
++        return lean_io_result_mk_error(lean_decode_uv_error(UV_EBADF, nullptr));
++    }
+
+     // `uv_shutdown` clears the writable flag right away, so a second request fails with `ENOTCONN`
+     // no matter whether the first one is still pending; reject it here to report a meaningful error.
+@@ -704,7 +755,9 @@
+     sockaddr_storage addr_storage;
+     int addr_len = sizeof(addr_storage);
+
+-    event_loop_lock(&global_ev);
++    if (!lock_open_tcp(tcp_socket)) {
++        return lean_io_result_mk_error(lean_decode_uv_error(UV_EBADF, nullptr));
++    }
+     int result = uv_tcp_getpeername(tcp_socket->m_uv_tcp, (struct sockaddr*)&addr_storage, &addr_len);
+     event_loop_unlock(&global_ev);
+
+@@ -724,7 +777,9 @@
+     struct sockaddr_storage addr_storage;
+     int addr_len = sizeof(addr_storage);
+
+-    event_loop_lock(&global_ev);
++    if (!lock_open_tcp(tcp_socket)) {
++        return lean_io_result_mk_error(lean_decode_uv_error(UV_EBADF, nullptr));
++    }
+     int result = uv_tcp_getsockname(tcp_socket->m_uv_tcp, (struct sockaddr*)&addr_storage, &addr_len);
+     event_loop_unlock(&global_ev);
+
+@@ -740,7 +795,9 @@
+ extern "C" LEAN_EXPORT lean_obj_res lean_uv_tcp_nodelay(b_obj_arg socket) {
+     lean_uv_tcp_socket_object* tcp_socket = lean_to_uv_tcp_socket(socket);
+
+-    event_loop_lock(&global_ev);
++    if (!lock_open_tcp(tcp_socket)) {
++        return lean_io_result_mk_error(lean_decode_uv_error(UV_EBADF, nullptr));
++    }
+     int result = uv_tcp_nodelay(tcp_socket->m_uv_tcp, 1);
+     event_loop_unlock(&global_ev);
+
+@@ -755,7 +812,9 @@
+ extern "C" LEAN_EXPORT lean_obj_res lean_uv_tcp_keepalive(b_obj_arg socket, int32_t enable, uint32_t delay) {
+     lean_uv_tcp_socket_object* tcp_socket = lean_to_uv_tcp_socket(socket);
+
+-    event_loop_lock(&global_ev);
++    if (!lock_open_tcp(tcp_socket)) {
++        return lean_io_result_mk_error(lean_decode_uv_error(UV_EBADF, nullptr));
++    }
+     int result = uv_tcp_keepalive(tcp_socket->m_uv_tcp, enable, delay);
+     event_loop_unlock(&global_ev);
+
+@@ -816,6 +875,12 @@
+     lean_always_assert(
+         false && ("Please build a version of Lean4 with libuv to invoke this.")
+     );
++}
++
++extern "C" LEAN_EXPORT lean_obj_res lean_uv_tcp_close(b_obj_arg socket) {
++    lean_always_assert(
++        false && ("Please build a version of Lean4 with libuv to invoke this.")
++    );
+ }
+
+ extern "C" LEAN_EXPORT lean_obj_res lean_uv_tcp_shutdown(b_obj_arg socket) {
+--- a/src/runtime/uv/tcp.h
++++ b/src/runtime/uv/tcp.h
+@@ -52,6 +52,7 @@
+ extern "C" LEAN_EXPORT lean_obj_res lean_uv_tcp_accept(b_obj_arg socket);
+ extern "C" LEAN_EXPORT lean_obj_res lean_uv_tcp_cancel_accept(b_obj_arg socket);
+ extern "C" LEAN_EXPORT lean_obj_res lean_uv_tcp_try_accept(b_obj_arg socket);
++extern "C" LEAN_EXPORT lean_obj_res lean_uv_tcp_close(b_obj_arg socket);
+ extern "C" LEAN_EXPORT lean_obj_res lean_uv_tcp_shutdown(b_obj_arg socket);
+
+ // =======================================
+--- a/src/Std/Internal/UV/TCP.lean
++++ b/src/Std/Internal/UV/TCP.lean
+@@ -108,6 +108,13 @@
+ opaque cancelAccept (socket : @& Socket) : IO Unit
+
+ /--
++Closes the socket and cancels outstanding operations, including pending writes.
++Repeated calls have no effect. The socket cannot be reused after closing.
++-/
++@[extern "lean_uv_tcp_close"]
++opaque close (socket : @& Socket) : IO Unit
++
++/--
+ Shuts down an incoming connection on a listening TCP socket.
+
+ Throws if a shutdown was already requested for this socket, whether or not it has finished.
+--- a/src/Std/Http/Transport.lean
++++ b/src/Std/Http/Transport.lean
+@@ -45,7 +45,7 @@
+   /--
+   Close the transport connection.
+   The default implementation is a no-op; override this for transports that require explicit teardown.
+-  For `Socket.Client`, the runtime closes the file descriptor when the object is finalized.
++  For `Socket.Client`, close both directions and cancel outstanding reads and writes.
+   -/
+   close : α → IO Unit := fun _ => pure ()
+
+@@ -53,6 +53,7 @@
+   recv client expect := client.recv? expect
+   sendAll client data := client.sendAll data
+   recvSelector client expect := client.recvSelector expect
++  close client := client.native.close
+
+ namespace Internal
+
+--- /dev/null
++++ b/tests/elab/async_http_upgrade_cleanup.lean
+@@ -0,0 +1,51 @@
++import Std.Http.Server.Connection
++
++open Std Async Http Http.Internal
++
++#eval Async.block do
++  let (client, server) ← Mock.new
++  let handler := Http.Server.Handler.ofFns
++    (fun _ => throw (IO.userError "unexpected request"))
++    (fun err => throw (IO.userError s!"onFailure: {err}"))
++  let upgrade : Http.Server.UpgradeHandler Mock.Server := fun _ => some fun _ _ =>
++    throw (IO.userError "upgrade failed")
++  try
++    client.send "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n".toUTF8
++    let error ← try
++      Http.Server.serveConnection server handler {} (upgrade := upgrade) |>.run
++      pure ""
++    catch e => pure (toString e)
++    unless error == "onFailure: upgrade failed" do
++      throw (IO.userError s!"unexpected callback result: {error}")
++    unless (← client.getSendChan.isClosed) && (← client.getRecvChan.isClosed) do
++      throw (IO.userError "upgrade leaked the transport")
++  finally client.close
++
++private def tcpUpgrade : Async Unit := do
++  let listener ← TCP.Socket.Server.mk
++  listener.bind <| Net.SocketAddressV4.mk (.ofParts 127 0 0 1) 0
++  listener.listen 1
++  let peer ← TCP.Socket.Client.mk
++  peer.connect (← listener.getSockName)
++  let socket ← listener.accept
++  let pending ← IO.mkRef (none : Option (AsyncTask (Option ByteArray)))
++  let upgrade : Http.Server.UpgradeHandler TCP.Socket.Client := fun _ => some fun _ client => do
++    -- Start the native receive before throwing, without awaiting any data.
++    pending.set (some (← (client.recv? 1).toBaseIO))
++    throw (IO.userError "upgrade failed")
++  let handler := Http.Server.Handler.ofFns
++    (fun _ => throw (IO.userError "unexpected request"))
++    (fun err => throw err)
++  peer.send "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n".toUTF8
++  let error ← try
++    Http.Server.serveConnection socket handler {} (upgrade := upgrade) |>.run
++    pure ""
++  catch e => pure (toString e)
++  unless error == "upgrade failed" do throw (IO.userError s!"unexpected error: {error}")
++  let some read ← pending.get | throw (IO.userError "upgrade did not start a read")
++  -- EOF alone would not prove the native read released its socket reference.
++  if (← peer.recv? 1).isSome then throw (IO.userError "expected EOF")
++  if (← Async.ofTask read).isOk then throw (IO.userError "expected cancelled read")
++
++#eval Async.block do
++  Async.race tcpUpgrade (do sleep 3000; throw (IO.userError "TCP upgrade leaked a socket"))
+--- /dev/null
++++ b/tests/elab/async_http_tcp_teardown.lean
+@@ -0,0 +1,51 @@
++import Std.Http.Server.Connection
++
++open Std Async Http
++
++-- Observe the actual libuv write, not just the lifetime of the HTTP task.
++private structure TrackedSocket where
++  client : TCP.Socket.Client
++  write : IO.Ref (Option (IO.Promise (Except IO.Error Unit)))
++
++private instance : Transport TrackedSocket where
++  recv s := s.client.recv?
++  recvSelector s := s.client.recvSelector
++  sendAll s data := do
++    let pending ← s.client.native.send data
++    s.write.set (some pending)
++    Async.ofPromise (pure pending)
++  close s := do
++    let some pending ← s.write.get | throw (IO.userError "no response was submitted")
++    if ← pending.isResolved then throw (IO.userError "expected a stalled TCP write")
++    Transport.close s.client
++
++private def stalledUpload : Async Unit := do
++  let listener ← TCP.Socket.Server.mk
++  listener.bind <| Net.SocketAddressV4.mk (.ofParts 127 0 0 1) 0
++  listener.listen 1
++  let peer ← TCP.Socket.Client.mk
++  peer.connect (← listener.getSockName)
++  let socket ← listener.accept
++  let write ← IO.mkRef none
++  let failure ← IO.mkRef ""
++  -- Larger than the loopback send and receive buffers.
++  let mut payload := "x".toUTF8
++  for _ in [:24] do payload := payload ++ payload
++  let handler := Http.Server.Handler.ofFns
++    (fun _ => do Response.ok.bytes payload)
++    (fun e => failure.set (toString e))
++  try
++    -- Stall both directions. Keep the peer open and never drain its socket.
++    peer.send "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\na".toUTF8
++    Http.Server.serveConnection (TrackedSocket.mk socket write) handler
++      { lingeringTimeout := 250, generateDate := false } |>.run
++    unless (← failure.get) == "request body timeout" do
++      throw (IO.userError s!"unexpected failure: {← failure.get}")
++    let some pending ← write.get | throw (IO.userError "missing TCP write")
++    let some (.error _) ← Async.ofTask pending.result?
++      | throw (IO.userError "the stalled TCP write was not cancelled")
++    Transport.close socket
++  finally Transport.close peer
++
++#eval Async.block do
++  Async.race stalledUpload (do sleep 5000; throw (IO.userError "TCP teardown leaked a pending write"))

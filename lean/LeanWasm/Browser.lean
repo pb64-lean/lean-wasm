@@ -911,8 +911,8 @@ private def fetchResponseHeadValue (value : LeanWasm.Json.Value) (label : String
       throw s!"{label} exposes metadata from a filtered Fetch response"
     pure FetchStatus.filtered
   else
-    if statusCode < 100 || statusCode > 999 then
-      throw s!"{label}.status must be zero or a three-digit HTTP status"
+    if statusCode < 100 || statusCode > 599 then
+      throw s!"{label}.status must be an HTTP status between 100 and 599"
     if h : Std.Http.IsValidReasonPhrase statusText then
       match Std.Http.Status.ofCode (some ⟨statusText, h⟩) statusCode.toUInt16 with
       | some result => pure (FetchStatus.http result)

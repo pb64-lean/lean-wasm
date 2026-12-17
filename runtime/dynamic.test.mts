@@ -1,9 +1,13 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import test from "node:test";
+import { LeanApplicationClient } from "./application-client.mjs";
+import { createDomCapability } from "./dom.mjs";
 import { LEAN_WASM_SIDE_EXPORTS, LeanWasmDynamicHost, validateLeanWasmSideManifest } from "./dynamic.mjs";
+import { BrowserEffectProvider } from "./effect-provider.mjs";
 import { LeanWasmRuntime } from "./loader.mjs";
 import type { LeanWasmManifest } from "./manifest.mjs";
+import { decodePacket, encodeJsonPacket } from "./packet.mjs";
 import { echoFixture, emscriptenEchoFixture } from "./test-fixture.mjs";
 
 const revision = "eb6cafb7290e8bd5f2937522d8d804f58f02bafc";
@@ -100,8 +104,65 @@ async function dynamicFixture(link?: (scope: Record<string, unknown>, events: st
   const host = new LeanWasmDynamicHost(main(), LeanWasmRuntime.fromEmscriptenModule(module), module);
   const manifest = { ...side(), bytes: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex") };
   const options = { baseUrl: "https://example.test/", fetch: async () => new Response(bytes) };
-  return { host, manifest, options, events };
+  return { host, manifest, options, events, heap: module.HEAPU8 };
 }
+
+test("side-module input limits allow compact completion and split binding releases", async () => {
+  const commands: string[] = [], errors: unknown[] = [];
+  const ids = Array.from({length: 16}, (_, i) => String(i + 1));
+  const releases: string[][] = [];
+  const frame = (revision: string) => ({
+    version: 2, kind: "frame", session: "s", revision, generation: revision, view: null,
+    effects: [], subscriptions: [], resourceScopes: [], cancellations: [], outputs: [],
+  });
+  function dispatch(input: Uint8Array) {
+    const {kind, session, scope, requestId, bindingIds} = JSON.parse(decodePacket(input).metadata);
+    commands.push(kind);
+    if (kind === "initialize") return {...frame("1"),
+      effects: [{version: 2, requestId: "1", scope, resourceScope: null, operation: {kind: "domQuery", selector: "#node"}}],
+      subscriptions: ids.map(bindingId => ({key: bindingId, bindingId, generation: "1", resourceScope: null,
+        source: {kind: "dom", selector: "#node", eventType: "click",
+          options: {capture: false, passive: false, once: false, preventDefault: false, stopPropagation: false}}})),
+    };
+    if (kind === "release") {
+      releases.push(bindingIds);
+      return {version: 2, kind: "released", session};
+    }
+    if (kind === "dispatch") return frame("3");
+    if (kind === "dispose") return {version: 2, kind: "disposed", session, cancellations: []};
+    assert.equal(kind, "completeLimit");
+    assert.equal(requestId, "1");
+    return frame("2");
+  }
+  const { host, manifest, options, heap } = await dynamicFixture(scope => {
+    scope.lean_wasm_side_alloc = () => 1;
+    scope.lean_wasm_side_invoke = (pointer: number, length: number) => {
+      const reply = encodeJsonPacket(dispatch(heap.subarray(pointer, pointer + length)));
+      heap.set(reply);
+      return reply.length;
+    };
+    scope.lean_wasm_side_result_len = (length: number) => length;
+  });
+  const loaded = await host.loadSideModule({...manifest, dispatchType: "bytes"}, {...options, maxInputBytes: 128});
+  const root = {querySelector: () => new EventTarget()} as unknown as Document;
+  const dom = createDomCapability(root);
+  const provider = new BrowserEffectProvider({dom}, {allowedCapabilities: ["dom"]});
+  const client = new LeanApplicationClient(loaded, provider, {session: "s", root, onError: error => errors.push(error)});
+  try {
+    await client.initialize(null);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.deepEqual(errors, []);
+    assert.deepEqual(commands, ["initialize", "completeLimit", "release", "release"]);
+    assert.deepEqual(releases, [ids.slice(0, 8), ids.slice(8)]);
+    assert.equal(client.activeEffects, 0);
+    assert.equal(dom.handles.size, 0);
+    assert.equal((await client.dispatch(null)).revision, "3");
+  } finally {
+    await client.dispose();
+    await provider.dispose();
+    host.dispose();
+  }
+});
 
 test("dynamic hosts close loaded side modules synchronously before finalizing the runtime", async () => {
   const { host, manifest, options, events } = await dynamicFixture();

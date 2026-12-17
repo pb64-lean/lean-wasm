@@ -126,23 +126,73 @@
  end Std.Http.Protocol.H1
 --- a/src/Std/Http/Server/Connection.lean
 +++ b/src/Std/Http/Server/Connection.lean
-@@ -73,6 +73,7 @@
+@@ -73,11 +73,18 @@
    | bytes (x : Option ByteArray)
    | responseBody (x : Option Chunk)
    | bodyInterest (x : Bool)
 +  | delivered (result : Except IO.Error Unit)
++  | written (result : Except IO.Error Unit)
    | response (x : (Except IO.Error (Response β)))
    | timeout
    | shutdown
-@@ -88,6 +89,7 @@
-   response : Option (Std.Channel (Except IO.Error (Response β)))
+   | close
+
++/-- A single outstanding write. Polling another event must not restart its timeout. -/
++private structure PendingWrite where
++  result : Std.Channel (Except IO.Error Unit)
++  deadline : Nat
++
+ /--
+ The set of I/O sources to wait on during a single poll iteration.
+ Each `Option` field is `none` when that source is not currently active.
+@@ -85,10 +92,12 @@
+ private structure PollSources (α β : Type) where
+   socket : Option α
+   expect : Option Nat
+-  response : Option (Std.Channel (Except IO.Error (Response β)))
++  response : Option (Std.CloseableChannel (Except IO.Error (Response β)))
    responseBody : Option β
    requestBody : Option Body.Stream
+-  timeout : Millisecond.Offset
 +  delivery : Option (Std.Channel (Except IO.Error Unit))
-   timeout : Millisecond.Offset
++  writing : Option PendingWrite
++  bodyDeadline : Option Nat
    keepAliveTimeout : Option Millisecond.Offset
    headerTimeout : Option Timestamp
-@@ -133,6 +135,9 @@
+   connectionContext : CancellationContext
+@@ -118,14 +127,23 @@
+   if let some socket := sources.socket then
+     selectables := selectables.push (.case (Transport.recvSelector socket expectedBytes) (Recv.bytes · |> pure))
+
+-
+-    if sources.keepAliveTimeout.isNone then
+-      if let some timeout := sources.headerTimeout then
+-        selectables := selectables.push (.case (← Selector.sleep (timeout - (← Timestamp.now)).toMilliseconds) (fun _ => pure .timeout))
+-      else
+-        selectables := selectables.push (.case (← Selector.sleep sources.timeout) (fun _ => pure .timeout))
+-    else
+-      selectables := selectables.push (.case (← Selector.sleep sources.timeout) (fun _ => pure .close))
++    if let some idle := sources.keepAliveTimeout then
++      selectables := selectables.push (.case (← Selector.sleep idle) (fun _ => pure .close))
++    else if let some timeout := sources.headerTimeout then
++      selectables := selectables.push (.case (← Selector.sleep (timeout - (← Timestamp.now)).toMilliseconds) (fun _ => pure .timeout))
++
++  -- An upload can stall while reads are paused for backpressure. Race the
++  -- earlier deadline, preferring the request error when both expire together.
++  let mut timeout := sources.bodyDeadline.map (·, Recv.timeout (β := β))
++  if let some writing := sources.writing then
++    selectables := selectables.push (.case writing.result.recvSelector (Recv.written · |> pure))
++    if sources.bodyDeadline.all (writing.deadline < ·) then
++      timeout := some (writing.deadline, .written (.error (IO.userError "response write timeout")))
++  if let some (deadline, event) := timeout then
++    let remaining := deadline - (← IO.monoMsNow)
++    -- A ready response can win every non-blocking poll, even against a zero-delay timer.
++    if remaining == 0 then return event
++    selectables := selectables.push (.case (← Selector.sleep (.ofNat remaining)) (fun _ => pure event))
+
+   if let some responseBody := sources.responseBody then
+     selectables := selectables.push (.case (Body.recvSelector responseBody) (Recv.responseBody · |> pure))
+@@ -133,8 +151,13 @@
    if let some requestBody := sources.requestBody then
      selectables := selectables.push (.case (requestBody.interestSelector) (Recv.bodyInterest · |> pure))
 
@@ -150,17 +200,28 @@
 +    selectables := selectables.push (.case delivery.recvSelector (Recv.delivered · |> pure))
 +
    if let some response := sources.response then
-     selectables := selectables.push (.case response.recvSelector (Recv.response · |> pure))
+-    selectables := selectables.push (.case response.recvSelector (Recv.response · |> pure))
++    selectables := selectables.push (.case response.recvSelector fun
++      | some result => pure (.response result)
++      | none => pure .close)
 
-@@ -213,6 +218,7 @@
+   try Selectable.one selectables
+   catch e =>
+@@ -213,16 +236,53 @@
  private structure ConnectionState (β : Type) where
    machine : H1.Machine .receiving
    requestStream : Body.Stream
 +  delivery : Option (Std.Channel (Except IO.Error Unit)) := none
++  writing : Option PendingWrite := none
    keepAliveTimeout : Option Millisecond.Offset
-   currentTimeout : Millisecond.Offset
+-  currentTimeout : Millisecond.Offset
++  bodyDeadline : Option Nat := none
    headerTimeout : Option Timestamp
-@@ -223,6 +229,14 @@
+-  response : Std.Channel (Except IO.Error (Response β))
++  response : Std.CloseableChannel (Except IO.Error (Response β))
+   respStream : Option β
+   requiresData : Bool
+   expectData : Option Nat
    handlerDispatched : Bool
    pendingHead : Option Request.Head
 
@@ -172,18 +233,59 @@
 +  if let some res := state.respStream then
 +    if ¬(← Body.isClosed res) then Body.close res
 +
++/-- Stop accepting handler results before draining any unclaimed response.
++This also handles a handler which caught the request error and kept running. -/
++private def finish [Body β] (state : ConnectionState β) : Async Unit := do
++  state.response.close
++  try
++    abortStreams state "connection closed before request body completed"
++  finally
++    if let some (.ok res) ← state.response.tryRecv then
++      if !(← Body.isClosed res.body) then Body.close res.body
++
++/-- Look ahead on a snapshot using the same chunk and trailer parser as the
++consumer. The live reader advances only on demand. -/
++private partial def needsBodyInput (machine : H1.Machine .receiving) : Bool :=
++  match machine.reader.state with
++  | .readBody (.fixed n) => machine.reader.remainingBytes < n
++  | .readBody _ =>
++    let (next, chunk) := machine.pullBody
++    if chunk.isSome then needsBodyInput next
++    else (next.reader.state matches .readBody _)
++  | _ => false
++
++/-- Only new headers or incoming bytes can change whether the upload fits
++in the buffer. Avoid scanning the same chunks on every consumer poll. -/
++private def uploadDeadline (config : Config) (machine : H1.Machine .receiving) : BaseIO (Option Nat) := do
++  if machine.reader.noMoreInput || !needsBodyInput machine then return none
++  return some ((← IO.monoMsNow) + config.lingeringTimeout.toInt.toNat)
++
  /--
  Processes all H1 events from a single machine step, updating the connection state.
  Handles keep-alive resets, body-size tracking, `Expect: 100-continue`, and parse errors.
-@@ -278,6 +292,7 @@
+@@ -248,7 +308,6 @@
+
+       -- Sets the pending head and removes the KeepAlive or Header timeout.
+       st := { st with
+-        currentTimeout := config.lingeringTimeout
+         keepAliveTimeout := none
+         headerTimeout := none
+         pendingHead := some head
+@@ -278,10 +337,11 @@
 
        st := { st with
          requestStream := newStream
+-        response := ← Std.Channel.new
 +        delivery := none
-         response := ← Std.Channel.new
++        response := ← Std.CloseableChannel.new
          respStream := none
          keepAliveTimeout := some config.keepAliveTimeout.val
-@@ -289,14 +304,12 @@
+-        currentTimeout := config.keepAliveTimeout.val
++        bodyDeadline := none
+         headerTimeout := none
+         handlerDispatched := false
+       }
+@@ -289,18 +349,18 @@
      | .failed err =>
        Handler.onFailure handler (toString err)
 
@@ -200,7 +302,46 @@
          Body.close st.requestStream
 
      | .close => pure ()
-@@ -383,25 +396,36 @@
+
++  if st.pendingHead.isSome then
++    st := { st with bodyDeadline := ← uploadDeadline config st.machine }
+   return st
+
+ /--
+@@ -315,10 +375,17 @@
+     : Async (ConnectionState (Handler.ResponseBody σ)) := do
+   if let some line := state.pendingHead then
+
+-    let task ← Handler.onRequest handler { line, body := state.requestStream, extensions } connectionContext
+-      |>.asTask
+-
+-    BaseIO.chainTask task (discard ∘ state.response.send)
++    let _ : Body (Handler.ResponseBody σ) := Handler.responseBodyInstance
++    let response := state.response
++    Async.background do
++      let result ← try
++        pure (.ok (← Handler.onRequest handler { line, body := state.requestStream, extensions } connectionContext))
++      catch e => pure (.error e)
++      -- The unbounded channel refuses a result only after teardown. In that
++      -- case ownership never passes to the connection, so close it here.
++      unless ← response.trySend result do
++        if let .ok res := result then
++          if !(← Body.isClosed res.body) then Body.close res.body
+     return { state with pendingHead := none, handlerDispatched := true }
+   else
+     return state
+@@ -369,7 +436,9 @@
+         headerTimeout := some <| (← Timestamp.now) + config.headerTimeout
+       }
+
+-    return ({ st with machine := st.machine.feed bs }, false)
++    let machine := st.machine.feed bs
++    if !bs.isEmpty then st := { st with bodyDeadline := ← uploadDeadline config machine }
++    return ({ st with machine }, false)
+
+   | .bytes none =>
+     return ({ state with machine := state.machine.noMoreInput }, false)
+@@ -383,28 +452,46 @@
      return ({ state with machine := state.machine.userClosedBody, respStream := none }, false)
 
    | .bodyInterest interested =>
@@ -239,6 +380,11 @@
 +    if state.machine.isReaderComplete || state.machine.isReaderClosed then
 +      Body.close state.requestStream
 +    return ({ state with delivery := none }, false)
++
++  | .written (.ok ()) => return ({ state with writing := none }, false)
++  | .written (.error err) =>
++    Handler.onFailure handler err
++    return (state, true)
 
    | .close => return (state, true)
 
@@ -248,10 +394,63 @@
 +      if state.headerTimeout.isSome then "request header timeout" else "request body timeout"
 +    abortStreams state message
 +    Handler.onFailure handler message
++    if state.writing.isSome then return (state, true)
      return ({ state with machine := state.machine.closeWithError .requestTimeout, handlerDispatched := false }, false)
 
    | .shutdown =>
-@@ -440,29 +464,26 @@
++    if state.writing.isSome then return (state, true)
+     return ({ state with machine := state.machine.closeWithError .serviceUnavailable, handlerDispatched := false }, false)
+
+   | .response (.error err) =>
+@@ -412,25 +499,29 @@
+     return ({ state with machine := state.machine.closeWithError .internalServerError, handlerDispatched := false }, false)
+
+   | .response (.ok res) =>
+-    if state.machine.failed then
+-      if ¬(← Body.isClosed res.body) then Body.close res.body
+-      return ({ state with handlerDispatched := false }, false)
+-    else
+-      let (newMachine, newRespStream) ← applyResponse config state.machine res
+-
+-      -- Eagerly consume one chunk if immediately available (avoids a Selectable.one round-trip).
+-      let (drainedMachine, drainedRespStream, shouldClose) ←
+-        match newRespStream with
+-        | none => pure (newMachine, none, false)
+-        | some body =>
+-          try
+-            let (machine, body) ← tryDrainBody newMachine body
+-            pure (machine, body, false)
+-          catch e =>
+-            Handler.onFailure handler e
+-            pure (newMachine, some body, true)
++    try
++      if state.machine.failed then
++        if ¬(← Body.isClosed res.body) then Body.close res.body
++        return ({ state with handlerDispatched := false }, false)
++      else
++        let (newMachine, newRespStream) ← applyResponse config state.machine res
+
+-      return ({ state with machine := drainedMachine, handlerDispatched := false, respStream := drainedRespStream }, shouldClose)
++        -- Eagerly consume one chunk if immediately available (avoids a Selectable.one round-trip).
++        let (drainedMachine, drainedRespStream, shouldClose) ←
++          match newRespStream with
++          | none => pure (newMachine, none, false)
++          | some body =>
++            try
++              let (machine, body) ← tryDrainBody newMachine body
++              pure (machine, body, false)
++            catch e =>
++              Handler.onFailure handler e
++              pure (newMachine, some body, true)
++
++        return ({ state with machine := drainedMachine, handlerDispatched := false, respStream := drainedRespStream }, shouldClose)
++    catch e =>
++      if !(← Body.isClosed res.body) then Body.close res.body
++      throw e
+
+ /--
+ Computes the active `PollSources` for the current connection state.
+@@ -440,30 +531,30 @@
      {α β : Type} [Transport α]
      (socket : α) (connectionContext : CancellationContext) (state : ConnectionState β)
      : Async (PollSources α β) := do
@@ -263,10 +462,8 @@
 -    if state.machine.canPullBody ∧ requestBodyOpen then state.requestStream.hasInterest
 -    else pure false
 -
-+  -- Read only on parser demand. In particular, a completed request
-+  -- must not arm a socket timeout while a streaming response is paused.
-+  -- A stalled pull requests one read even if selecting interest withdrew
-+  -- the receiver. Recheck interest after each intervening response event.
++  -- Read only on parser demand. If an intervening event cancelled a
++  -- stalled receive, wait for renewed interest before reading again.
 +  let canPull := state.machine.canPullBody && state.delivery.isNone
 +  let pollSocket ←
 +    if canPull && state.machine.pullBodyStalled && !state.requiresData then state.requestStream.hasInterest
@@ -285,48 +482,149 @@
    return {
      socket := if pollSocket then some socket else none
      expect := state.expectData
-     response := if state.handlerDispatched then some state.response else none
-     responseBody := state.respStream
+-    response := if state.handlerDispatched then some state.response else none
+-    responseBody := state.respStream
++    -- Limit the writer to one batch and keep polling the reader and shutdown.
++    writing := state.writing
++    response := if state.writing.isNone && state.handlerDispatched then some state.response else none
++    -- The response may be the request stream itself. Let it pull one
++    -- chunk during a flush so fragmented framing can advance the parser.
++    responseBody := if state.writing.isNone || (state.machine.canPullBody &&
++      state.machine.writer.userData.isEmpty) then state.respStream else none
      requestBody := requestBody
+-    timeout := state.currentTimeout
 +    delivery := state.delivery
-     timeout := state.currentTimeout
++    bodyDeadline := if state.machine.reader.noMoreInput then none else state.bodyDeadline
      keepAliveTimeout := state.keepAliveTimeout
      headerTimeout := state.headerTimeout
-@@ -506,6 +527,9 @@
-     let (newMachine, step) := state.machine.step
-     state := { state with machine := newMachine }
+     connectionContext := connectionContext
+@@ -490,9 +581,8 @@
+     machine := connection.machine
+     requestStream := initStream
+     keepAliveTimeout := some config.keepAliveTimeout.val
+-    currentTimeout := config.keepAliveTimeout.val
+     headerTimeout := none
+-    response := ← Std.Channel.new
++    response := ← Std.CloseableChannel.new
+     respStream := none
+     requiresData := false
+     expectData := none
+@@ -500,41 +590,69 @@
+     pendingHead := none
+   }
 
-+    if let some err := newMachine.error then
-+      abortStreams state (toString err)
-+
-     if step.output.size > 0 then
-       try Transport.sendAll socket step.output.data
-       catch e =>
-@@ -519,20 +543,17 @@
-     state ← dispatchPendingRequest handler connection.extensions connectionContext state
-
-     -- Phase 4: wait for the next IO event when any source needs attention.
-+    if state.machine.halted ∨ state.machine.failed then continue
-     if state.requiresData ∨ state.handlerDispatched ∨ state.respStream.isSome ∨ state.machine.canPullBody then
+-  while ¬state.machine.halted do
+-
+-    -- Phase 1: advance the state machine and flush any output.
+-    let (newMachine, step) := state.machine.step
+-    state := { state with machine := newMachine }
+-
+-    if step.output.size > 0 then
+-      try Transport.sendAll socket step.output.data
+-      catch e =>
+-        Handler.onFailure handler e
+-        break
+-
+-    -- Phase 2: process all events emitted by this step.
+-    state ← processH1Events handler config connectionContext step.events state
+-
+-    -- Phase 3: dispatch any newly parsed request to the handler.
+-    state ← dispatchPendingRequest handler connection.extensions connectionContext state
+-
+-    -- Phase 4: wait for the next IO event when any source needs attention.
+-    if state.requiresData ∨ state.handlerDispatched ∨ state.respStream.isSome ∨ state.machine.canPullBody then
 -      state := { state with requiresData := false }
-       let sources ← buildPollSources socket connectionContext state
-+      state := { state with requiresData := false }
-       let event ← pollNextEvent config handler sources
-       let (newState, shouldClose) ← handleRecvEvent handler config event state
-       state := newState
-       if shouldClose then break
-
+-      let sources ← buildPollSources socket connectionContext state
+-      let event ← pollNextEvent config handler sources
+-      let (newState, shouldClose) ← handleRecvEvent handler config event state
+-      state := newState
+-      if shouldClose then break
+-
 -  -- Clean up: close all open streams and the socket.
 -  if ¬(← Body.isClosed state.requestStream) then
 -    Body.close state.requestStream
--
++  while !state.machine.halted || state.writing.isSome do
+
 -  if let some res := state.respStream then
 -    if ¬(← Body.isClosed res) then Body.close res
-+  -- Only .closeBody signals normal EOF, even if writing the error response failed.
-+  abortStreams state "connection closed before request body completed"
++    try
++      -- While the previous write is pending, only advance the reader.
++      let writePending := state.writing.isSome
++      let (newMachine, step) :=
++        if writePending then
++          let (machine, events) := state.machine.processRead.takeEvents
++          (machine, { events, output := .empty : H1.StepResult .receiving })
++        else state.machine.step
++      state := { state with machine := newMachine }
++
++      if let some err := newMachine.error then
++        abortStreams state (toString err)
++
++      if step.output.size > 0 then
++        -- Allow an ongoing duplex upload its current receive window, then
++        -- one write window. Further input cannot extend the write deadline.
++        let now ← IO.monoMsNow
++        let start := if newMachine.writer.messageHead.status.isError then now else state.bodyDeadline.getD now
++        let writing : PendingWrite := {
++          result := ← Std.Channel.new
++          deadline := start + config.lingeringTimeout.toInt.toNat
++        }
++        let task ← (Transport.sendAll socket step.output.data).asTask
++        BaseIO.chainTask task (discard ∘ writing.result.send)
++        state := { state with writing := some writing }
++
++      -- Phase 2: process all events emitted by this step.
++      state ← processH1Events handler config connectionContext step.events state
++      -- A queued error can still follow an interim 100. Keep polling the
++      -- in-flight write under its original deadline until the writer can flush.
++      if writePending && newMachine.error.isSome && newMachine.writer.isClosed then break
++
++      -- Phase 3: dispatch any newly parsed request to the handler.
++      state ← dispatchPendingRequest handler connection.extensions connectionContext state
++
++      -- Phase 4: wait for the next IO event when any source needs attention.
++      -- Handling Expect can enqueue 100 Continue after step drained the
++      -- output buffer. Flush it before waiting for a client to send the body.
++      if state.machine.failed || (state.writing.isNone && !state.machine.writer.outputData.isEmpty) then continue
++      if state.machine.halted then
++        let some writing := state.writing | break
++        -- Give a terminal error one bounded flush even when the context
++        -- that triggered it is already cancelled.
++        if state.machine.writer.messageHead.status.isError then
++          let result ← Selectable.one #[
++            .case writing.result.recvSelector pure,
++            .case (← Selector.sleep (.ofNat (writing.deadline - (← IO.monoMsNow)))) (fun _ => pure (.ok ()))]
++          if let .error err := result then Handler.onFailure handler err
++          break
++      if state.writing.isSome ∨ state.requiresData ∨ state.handlerDispatched ∨ state.respStream.isSome ∨ state.machine.canPullBody then
++        let sources ← buildPollSources socket connectionContext state
++        state := { state with requiresData := false }
++        let event ← pollNextEvent config handler sources
++        let (newState, shouldClose) ← handleRecvEvent handler config event state
++        state := newState
++        if shouldClose then break
++    catch e =>
++      finish state
++      throw e
 
-   Transport.close socket
+-  Transport.close socket
++  finish state
 
+ end Connection
+
+@@ -562,7 +680,10 @@
+     {σ : Type} [Transport t] [Handler σ]
+     (client : t) (handler : σ)
+     (config : Config) (extensions : Extensions := .empty) : ContextAsync Unit := do
+-  (Connection.mk client { config := config.toH1Config } extensions)
+-  |>.handle config (← ContextAsync.getContext) handler
++  try
++    (Connection.mk client { config := config.toH1Config } extensions)
++    |>.handle config (← ContextAsync.getContext) handler
++  finally
++    Transport.close client
+
+ end Std.Http.Server
 --- /dev/null
 +++ b/tests/elab/async_http_h1_duplex.lean
 @@ -0,0 +1,54 @@
@@ -386,7 +684,7 @@
 +  verifyLimit
 --- /dev/null
 +++ b/tests/elab/async_http_duplex_backpressure.lean
-@@ -0,0 +1,206 @@
+@@ -0,0 +1,267 @@
 +import Std.Http.Server.Connection
 +
 +open Std Async Http Http.Internal
@@ -593,6 +891,67 @@
 +  finally client.close
 +
 +#eval runTimed testPostInterestCancellation
++
++private def testPrefilledBackpressure : Async Unit := do
++  let (client, server) ← Mock.new
++  let reads ← IO.mkRef 0
++  let release : Std.Channel Unit ← Std.Channel.new
++  let handler := Http.Server.Handler.ofFn fun request => do
++    let output ← Body.mkStream
++    Async.background do
++      try
++        output.send (Chunk.ofByteArray "ready".toUTF8)
++        await (← release.recv)
++        let mut done := false
++        while !done do
++          match ← request.body.recv with
++          | none => done := true
++          | some chunk => output.send chunk
++      finally output.close
++    return Response.ok |>.body output
++  let serving ← (Http.Server.serveConnection { socket := server, reads : CountedTransport }
++    handler { generateDate := false, maximumRecvSize := 128 }).run.asTask
++  try
++    -- Supply one buffer with the headers. Until the handler consumes it
++    -- the connection must apply backpressure to every subsequent send.
++    let chunk := (String.ofList (List.replicate 128 'x')).toUTF8
++    client.send ("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n".toUTF8 ++ chunk)
++    let _ ← readThrough client "ready"
++    for _ in [0:31] do client.send chunk
++    sleep 30
++    let whilePaused ← reads.get
++    await (← release.send ())
++    let mut result := ""
++    let mut done := false
++    while !done do
++      match ← client.recv? with
++      | none => done := true
++      | some chunk => result := result ++ String.fromUTF8! chunk
++    await serving
++    check (whilePaused == 1) ("Socket reads continued while the application paused its request body: " ++ toString whilePaused)
++    check (result.toList.count 'x' == 4096) "Backpressure lost request data"
++  finally client.close
++
++#eval runTimed testPrefilledBackpressure
++
++private def expectContinue : Async Unit := do
++  let (client, server) ← Mock.new
++  let handler := Http.Server.Handler.ofFn fun request => do
++    let some chunk ← request.body.recv | throw (IO.userError "missing body")
++    unless chunk.data == "x".toUTF8 do throw (IO.userError "incorrect body")
++    Response.ok |>.text "accepted"
++  let serving ← (Http.Server.serveConnection server handler { generateDate := false }).run.asTask
++  try
++    client.send "POST / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nExpect: 100-continue\r\nContent-Length: 1\r\n\r\n".toUTF8
++    let interim ← readThrough client "\r\n\r\n"
++    check (interim == "HTTP/1.1 100 Continue\r\n\r\n") s!"invalid interim response {interim.quote}"
++    client.send "x".toUTF8
++    await serving
++    let wire := String.fromUTF8! ((← client.recv?).getD .empty)
++    check (wire.startsWith "HTTP/1.1 200" && wire.endsWith "accepted") s!"invalid final response {wire.quote}"
++  finally client.close
++
++#eval runTimed expectContinue
 --- /dev/null
 +++ b/tests/elab/async_http_rejected_body.lean
 @@ -0,0 +1,59 @@
@@ -683,3 +1042,260 @@
 +    throw (IO.userError "fragmented upload did not finish correctly")
 +
 +#eval testFragments
+--- /dev/null
++++ b/tests/elab/async_http_duplex_cleanup.lean
+@@ -0,0 +1,207 @@
++import Std.Http.Server.Connection
++
++open Std Async Http Http.Internal
++
++private def check (ok : Bool) (message : String) : Async Unit :=
++  unless ok do throw (IO.userError message)
++
++private def post (framing : String) :=
++  "POST / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n" ++ framing ++ "\r\n\r\n"
++
++-- Hold the handler past connection teardown, then return a body with a
++-- blocked producer. It must be closed even though nobody can poll it now.
++private def lateResponse (input status expected : String) : Async Unit := do
++  let (client, server) ← Mock.new
++  let output ← Body.mkStream
++  let release : Std.Channel Unit ← Std.Channel.new
++  let failure ← IO.mkRef ""
++  let handler := Http.Server.Handler.ofFn fun request => do
++    try discard <| request.body.recv
++    catch error => failure.set (toString error)
++    await (← release.recv)
++    return Response.ok |>.body output
++  let send ← (output.send (Chunk.ofByteArray "late".toUTF8)).toBaseIO
++  try
++    client.send input.toUTF8
++    Http.Server.serveConnection server handler { lingeringTimeout := 100, generateDate := false } |>.run
++    let wire := String.fromUTF8! ((← client.recv?).getD .empty)
++    check (wire.startsWith ("HTTP/1.1 " ++ status)) s!"unexpected response {wire.quote}"
++    await (← release.send ())
++    let failed ← try
++      Async.ofAsyncTask send
++      pure false
++    catch _ => pure true
++    check (failed && (← output.isClosed)) "late producer was not aborted"
++    check ((← failure.get) == expected) s!"unexpected request error: {← failure.get}"
++  finally
++    output.close
++    client.close
++
++-- Each heartbeat arrives well before a relative 100 ms read timer expires.
++-- The upload must still time out while heartbeats are being written.
++private def heartbeats : Async Unit := do
++  let (client, server) ← Mock.new
++  let output ← Body.mkStream
++  let failure ← IO.mkRef ""
++  let handler := Http.Server.Handler.ofFns (fun request => do
++    Async.background do
++      try discard <| request.body.recv
++      catch _ => pure ()
++    Async.background do
++      try
++        for _ in [:50] do
++          output.send (Chunk.ofByteArray "beat".toUTF8)
++          sleep 15
++      catch _ => pure ()
++    return Response.ok |>.body output) (fun err => failure.set (toString err))
++  try
++    client.send (post "Content-Length: 1").toUTF8
++    let start ← IO.monoMsNow
++    Http.Server.serveConnection server handler { lingeringTimeout := 100, generateDate := false } |>.run
++    let elapsed := (← IO.monoMsNow) - start
++    let wire := String.fromUTF8! ((← client.recv?).getD .empty)
++    check ((wire.splitOn "beat").length ≥ 3 && !wire.contains "408") s!"unexpected wire data {wire.quote}"
++    check ((← failure.get) == "request body timeout" && (← output.isClosed)) "expected an upload timeout"
++    check (elapsed ≥ 80 && elapsed < 400) s!"upload timed out after {elapsed} ms"
++  finally
++    output.close
++    client.close
++
++private def bounded (test : Async Unit) : IO Unit :=
++  (Async.race test (do sleep 3000; throw (IO.userError "duplex cleanup timed out"))).block
++
++#eval bounded (lateResponse (post "Content-Length: 1") "408" "request body timeout")
++#eval bounded (lateResponse (post "Transfer-Encoding: chunked" ++ "ZZ\r\n") "400" "Bad message")
++#eval bounded heartbeats
++
++private structure SlowWriter where
++  server : Mock.Server
++  started : Std.Channel String
++
++private instance : Transport SlowWriter where
++  recv w := Transport.recv w.server
++  recvSelector w := Transport.recvSelector w.server
++  close w := Transport.close w.server
++  sendAll w data := do
++    await (← w.started.send (String.fromUTF8! (data.foldl (init := .empty) (· ++ ·))))
++    sleep 1000
++    Transport.sendAll w.server data
++
++private inductive Interrupt where
++  | timeout | shutdown | malformed
++  deriving BEq
++
++-- A stalled upload, shutdown or parse error must interrupt the first write.
++private def slowWrite (stop : Interrupt) : Async Unit := do
++  let (client, server) ← Mock.new
++  let writer : SlowWriter := { server, started := ← Std.Channel.new }
++  let output ← Body.mkStream
++  let failure ← IO.mkRef ""
++  let ctx ← CancellationContext.new
++  let handler := Http.Server.Handler.ofFns (fun request => do
++    Async.background do
++      try discard <| request.body.recv
++      catch _ => pure ()
++    Async.background do output.send (Chunk.ofByteArray "first".toUTF8)
++    return Response.ok |>.body output) (fun err => failure.set (toString err))
++  try
++    let framing := if stop == .malformed then "Transfer-Encoding: chunked" else "Content-Length: 1"
++    client.send (post framing).toUTF8
++    let start ← IO.monoMsNow
++    let serving ← (Http.Server.serveConnection writer handler
++      { lingeringTimeout := 100, generateDate := false }).runIn ctx |>.asTask
++    discard <| await (← writer.started.recv)
++    if stop == .shutdown then ctx.cancel .cancel
++    if stop == .malformed then client.send "ZZ\r\n".toUTF8
++    await serving
++    let elapsed := (← IO.monoMsNow) - start
++    match stop with
++    | .shutdown => check ((← failure.get).isEmpty) "shutdown reported a timeout"
++    | .malformed => check ((← failure.get) == "Bad message") "expected a parse failure"
++    | .timeout =>
++      check ((← failure.get) == "request body timeout" && elapsed ≥ 80) s!"expected upload timeout at {elapsed} ms"
++    check (elapsed < 400) s!"blocked write delayed teardown for {elapsed} ms"
++    check ((← output.isClosed) && (← client.getRecvChan.isClosed)) "blocked write leaked stream or transport"
++  finally
++    output.close
++    client.close
++
++#eval bounded (slowWrite .timeout)
++#eval bounded (slowWrite .shutdown)
++#eval bounded (slowWrite .malformed)
++
++-- A direct echo has no independent reader to express interest in the
++-- upload. Its headers can start flushing before the first body poll.
++-- Errors instead halt the protocol with just the terminal response pending.
++private def blockedFirstWrite (input status expected : String)
++    (fragments : Array String := #[]) : Async Unit := do
++  let (client, server) ← Mock.new
++  let writer : SlowWriter := { server, started := ← Std.Channel.new }
++  let body ← IO.mkRef (none : Option Body.Stream)
++  let failure ← IO.mkRef ""
++  let handler := Http.Server.Handler.ofFns (fun request => do
++    body.set (some request.body)
++    if status == "500" then throw (IO.userError "handler failed")
++    return Response.ok |>.body request.body) (fun err => failure.set (toString err))
++  try
++    client.send input.toUTF8
++    let start ← IO.monoMsNow
++    let serving ← (Http.Server.serveConnection writer handler
++      { lingeringTimeout := 100, generateDate := false }).run.asTask
++    let wire ← await (← writer.started.recv)
++    for fragment in fragments do client.send fragment.toUTF8
++    await serving
++    let elapsed := (← IO.monoMsNow) - start
++    check (wire.startsWith ("HTTP/1.1 " ++ status)) s!"expected {status}, got {wire.quote}"
++    check ((← failure.get) == expected) s!"unexpected failure: {← failure.get}"
++    check (elapsed ≥ 80 && elapsed < 400) s!"blocked {status} write took {elapsed} ms"
++    if let some stream ← body.get then
++      check (← stream.isClosed) s!"blocked {status} write leaked request body"
++    check (← client.getRecvChan.isClosed) s!"blocked {status} write leaked transport"
++  finally client.close
++
++#eval bounded (blockedFirstWrite (post "Content-Length: 1") "200" "request body timeout")
++#eval bounded (blockedFirstWrite (post "Content-Length: 4" ++ "a") "200" "request body timeout" #["b", "c"])
++#eval bounded (blockedFirstWrite (post "Transfer-Encoding: chunked" ++ "4\r") "200" "request body timeout" #["\na", "b"])
++#eval bounded (blockedFirstWrite (post "Transfer-Encoding: chunked" ++ "1\r\na\r\n2\r\nb") "200" "request body timeout")
++#eval bounded (blockedFirstWrite "GET / HTTP/1.1\r\n\r\n" "400" "Bad message")
++#eval bounded (blockedFirstWrite (post "Content-Length: 1") "500" "handler failed")
++
++-- With no write in flight, give the error response one chance to flush.
++private def cancelled (reason : CancellationReason) (status : String) : Async Unit := do
++  let (client, server) ← Mock.new
++  let failures ← IO.mkRef 0
++  let handler := Http.Server.Handler.ofFns
++    (fun _ => throw (IO.userError "unexpected request"))
++    (fun _ => failures.modify (· + 1))
++  let ctx ← CancellationContext.new
++  ctx.cancel reason
++  Http.Server.serveConnection server handler { lingeringTimeout := 100 } |>.runIn ctx
++  let wire := String.fromUTF8! ((← client.recv?).getD .empty)
++  check (wire.startsWith ("HTTP/1.1 " ++ status)) s!"missing error response: {wire.quote}"
++  check ((← failures.get) == (if status == "408" then 1 else 0)) "repeated cancellation"
++
++#eval bounded (cancelled .deadline "408")
++#eval bounded (cancelled .shutdown "503")
++
++-- A known, nonempty body delays the final fixed-length bytes until producer
++-- EOF. The first write must have a deadline even before the machine halts.
++private def blockedError (status : String) : Async Unit := do
++  let (client, server) ← Mock.new
++  let writer : SlowWriter := { server, started := ← Std.Channel.new }
++  let handler := Http.Server.Handler.ofFn fun _ => do
++    if status == "400" then Response.badRequest |>.text "x"
++    else Response.internalServerError |>.text "x"
++  try
++    client.send "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".toUTF8
++    let start ← IO.monoMsNow
++    Http.Server.serveConnection writer handler { lingeringTimeout := 100, generateDate := false } |>.run
++    let elapsed := (← IO.monoMsNow) - start
++    let wire ← await (← writer.started.recv)
++    check (wire.startsWith ("HTTP/1.1 " ++ status)) s!"expected {status}, got {wire.quote}"
++    check (elapsed ≥ 80 && elapsed < 400) s!"blocked {status} write took {elapsed} ms"
++    check (← client.getRecvChan.isClosed) s!"blocked {status} write leaked transport"
++  finally client.close
++
++#eval bounded (blockedError "400")
++#eval bounded (blockedError "500")
+--- /dev/null
++++ b/tests/elab/async_http_duplex_buffered.lean
+@@ -0,0 +1,44 @@
++import Std.Http.Test.Helpers
++
++open Std Async Http Http.Internal Test
++
++-- The complete upload arrived with the headers. Only the handler is slow.
++#eval checkTimed "buffered chunked upload"
++  (raw := mkChunked "/" "1\r\nx\r\n0\r\n\r\n" "Connection: close\r\n")
++  (config := { lingeringTimeout := 100, generateDate := false })
++  (handler := fun request => do
++    sleep 250
++    echoHandler request)
++  (expect := fun wire => do
++    assertStatus wire "HTTP/1.1 200 OK"
++    unless (String.fromUTF8! wire).endsWith "\r\n\r\nx" do
++      throw (IO.userError s!"expected body x, got {(String.fromUTF8! wire).quote}"))
++
++private structure SlowContinue where
++  server : Mock.Server
++
++private def interim := "HTTP/1.1 100 Continue\r\n\r\n"
++
++private instance : Transport SlowContinue where
++  recv w := Transport.recv w.server
++  recvSelector w := Transport.recvSelector w.server
++  close w := Transport.close w.server
++  sendAll w data := do
++    let wire := data.foldl (init := ByteArray.empty) (· ++ ·)
++    w.server.send wire
++    -- The client sees 100 before the write completes.
++    if wire == interim.toUTF8 then sleep 50
++
++private def invalidAfterContinue : Async Unit := do
++  let (client, server) ← Mock.new
++  let serving ← (Http.Server.serveConnection (SlowContinue.mk server) echoHandler
++    { lingeringTimeout := 1000, generateDate := false }).run.asTask
++  try
++    client.send (mkChunked "/" "" "Expect: 100-continue\r\nConnection: close\r\n").toUTF8
++    assertExact ((← client.recv?).getD .empty) interim
++    client.send "ZZ\r\n".toUTF8
++    await serving
++    assertStatus ((← client.recv?).getD .empty) "HTTP/1.1 400 Bad Request"
++  finally client.close
++
++#eval (Async.race invalidAfterContinue (do sleep 3000; throw (IO.userError "continue timed out"))).block

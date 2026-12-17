@@ -1,11 +1,228 @@
 --- a/src/Std/Async/Signal.lean
 +++ b/src/Std/Async/Signal.lean
-@@ -235,7 +235,7 @@
+@@ -9,6 +9,7 @@
+ public import Std.Time
+ public import Std.Internal.UV.Signal
+ public import Std.Async.Select
++public import Std.Sync.Mutex
+
+ public section
+
+@@ -186,12 +187,24 @@
+   | .sigio => 29
+   | .sigsys => 31
+
++/-- One native signal promise can serve both direct waits and multiple selectors. -/
++private structure Pending where
++  task : AsyncTask Int
++  direct : Bool
++  selectors : IO.Ref (Array (Async.Waiter Unit))
++
++private structure ListenerState where
++  pending : Option Pending := none
++  stopped : Bool := false
++
+ /--
+ `Signal.Waiter` can be used to handle a specific signal once.
+ -/
+ structure Waiter where
+   private ofNative ::
+     native : Internal.UV.Signal
++    private repeating : Bool
++    private state : Mutex ListenerState
+
+ namespace Waiter
+
+@@ -202,7 +215,32 @@
+ @[inline]
+ def mk (signum : Signal) (repeating : Bool) : IO Signal.Waiter := do
+   let native ← Internal.UV.Signal.mk signum.toInt32 repeating
+-  return .ofNative native
++  return .ofNative native repeating (← Mutex.new {})
++
++/-- Keep one notification callback per signal, even if selectors repeatedly
++register and lose while a direct wait is in progress. -/
++private def listen (s : Signal.Waiter) (selector : Option (Async.Waiter Unit)) : IO (AsyncTask Int) :=
++  s.state.atomically do
++    if let some pending := (← get).pending then
++      if !s.repeating || !(← IO.hasFinished pending.task) then
++        if let some waiter := selector then
++          pending.selectors.modify (·.push waiter)
++          -- The signal may have arrived between polling and registration.
++          if ← IO.hasFinished pending.task then
++            waiter.race (pure ()) fun p => p.resolve (pending.task.get.map fun _ => ())
++        else
++          modify fun st => { st with pending := some { pending with direct := true } }
++        return pending.task
++
++    let task : AsyncTask Int ←
++      if (← get).stopped then pure (Task.pure (.error (.userError "signal listener stopped")))
++      else pure (AsyncTask.ofPurePromise (← s.native.next))
++    let selectors ← IO.mkRef selector.toArray
++    modify fun st => { st with pending := some { task, direct := selector.isNone, selectors } }
++    BaseIO.chainTask task fun result => do
++      for waiter in (← selectors.get) do
++        waiter.race (pure ()) fun p => p.resolve (result.map fun _ => ())
++    return task
+
+ /--
+ If:
+@@ -213,20 +251,21 @@
+ The resolved `AsyncTask` contains the signal number that was received.
+ -/
+ @[inline]
+-def wait (s : Signal.Waiter) : IO (AsyncTask Int) := do
+-  let promise ← s.native.next
+-  return .ofPurePromise promise
++def wait (s : Signal.Waiter) : IO (AsyncTask Int) :=
++  listen s none
+
+ /--
+-If:
+-- `s` is still running this stops `s` without resolving any remaining `AsyncTask`s that were created
+-  through `wait`. Note that if another `AsyncTask` is binding on any of these it is going hang
+-  forever without further intervention.
+-- `s` is not yet or not anymore running this is a no-op.
++Stop listening. A stopped one-shot listener retains any delivered signal.
++If no signal was delivered, pending and future waits on it fail.
+ -/
+ @[inline]
+ def stop (s : Signal.Waiter) : IO Unit :=
+-  s.native.stop
++  s.state.atomically do
++    if s.repeating then return ← s.native.stop
++    -- Native cancel serializes with delivery but resets a running one-shot
++    -- to its initial state. Stop is permanent at the wrapper level.
++    s.native.cancel
++    modify fun st => { st with stopped := true }
+
+ /--
+ Create a `Selector` that resolves once `s` has received the signal. Note that calling this function
+@@ -234,21 +273,24 @@
+ -/
  def selector (s : Signal.Waiter) : Selector Unit :=
    {
-     tryFn := do
+-    tryFn := do
 -      let signalWaiter : AsyncTask _ ← async s.wait
-+      let signalWaiter ← s.wait
-       if ← IO.hasFinished signalWaiter then
-         return some ()
-       else
+-      if ← IO.hasFinished signalWaiter then
+-        return some ()
+-      else
+-        s.native.cancel
+-        return none
+-
+-    registerFn waiter := do
+-      let signalWaiter ← s.wait
+-      discard <| AsyncTask.mapIO (x := signalWaiter) fun _ => do
+-        let lose := return ()
+-        let win promise := promise.resolve (.ok ())
+-        waiter.race lose win
+-
+-    unregisterFn := s.native.cancel
+-
++    -- Polling must neither start a listener nor cancel another caller's wait.
++    tryFn := s.state.atomically do
++      if let some pending := (← get).pending then
++        if !s.repeating && (← IO.hasFinished pending.task) then
++          -- A stopped waiter can finish with a dropped-promise error.
++          if let .ok _ := pending.task.get then return some ()
++      return none
++
++    registerFn waiter := discard <| listen s (some waiter)
++
++    unregisterFn := s.state.atomically do
++      if let some pending := (← get).pending then
++        let active ← (← pending.selectors.get).filterM fun w => return !(← w.checkFinished)
++        pending.selectors.set active
++        if active.isEmpty && !pending.direct && !(← get).stopped then
++          -- Cancellation and delivery are serialized by the native event loop.
++          -- Only after cancel can we distinguish a delivery from a dropped promise.
++          s.native.cancel
++          unless !s.repeating && (← IO.hasFinished pending.task) && pending.task.get.isOk do
++            modify fun st => { st with pending := none }
+   }
+--- /dev/null
++++ b/tests/elab/async_signal_shared.lean
+@@ -0,0 +1,83 @@
++import Std.Async.Signal
++import Std.Async.Timer
++
++open Std Async
++
++private def shared (repeating : Bool) : Async Unit := do
++  let s ← Signal.Waiter.mk .sigusr1 repeating
++  try
++    let waiting ← s.wait
++    if (← Selectable.tryOne #[.case s.selector pure]).isSome then
++      throw (IO.userError "poll reported a signal before delivery")
++    -- Losing a registered selection must also preserve the direct wait.
++    let early ← Selectable.one #[
++      .case s.selector (fun _ => pure true),
++      .case (← Selector.sleep 10) (fun _ => pure false)]
++    if early then throw (IO.userError "selector woke early")
++    let selected ← (Selectable.one #[.case s.selector pure]).toBaseIO
++    discard <| IO.Process.run { cmd := "kill", args := #["-USR1", toString (← IO.Process.getPID)] }
++    discard <| await waiting
++    await selected
++    if !repeating && (← Selectable.tryOne #[.case s.selector pure]).isNone then
++      throw (IO.userError "one-shot signal did not stay ready")
++  finally s.stop
++
++#eval Async.block do
++  for repeating in [false, true] do
++    Async.race (shared repeating) (do sleep 3000; throw (IO.userError "shared signal timed out"))
++
++#eval Async.block do
++  let s ← Signal.Waiter.mk .sigusr1 false
++  discard <| s.wait
++  s.stop
++  if (← Selectable.tryOne #[.case s.selector pure]).isSome then
++    throw (IO.userError "stopping a listener reported a signal")
++
++-- Finish a competing selection, then race native delivery against its
++-- unregister step. SIGWINCH is harmless even if cancellation wins.
++private def cancelRace (waitForDelivery : Bool) : Async Unit := do
++  let s ← Signal.Waiter.mk .sigwinch false
++  try
++    let loser : Selector Unit := {
++      tryFn := pure none
++      registerFn waiter := do
++        s.selector.registerFn waiter
++        waiter.race (pure ()) fun p => p.resolve (.ok ())
++      unregisterFn := pure () }
++    discard <| Selectable.one #[.case loser pure]
++    -- Observe the existing native task without adding a direct Signal.wait.
++    let delivery := (← s.native.next).result?
++    let child ← IO.Process.spawn { cmd := "kill", args := #["-WINCH", toString (← IO.Process.getPID)] }
++    if (← child.wait) != 0 then throw (IO.userError "could not send SIGWINCH")
++    if waitForDelivery then discard <| await delivery
++    s.selector.unregisterFn
++    let delivered := (← await delivery).isSome
++    let ready := (← Selectable.tryOne #[.case s.selector pure]).isSome
++    unless delivered == ready do throw (IO.userError "cancellation lost one-shot readiness")
++    if delivered then discard <| await (← s.wait)
++  finally s.stop
++
++#eval Async.block do
++  cancelRace true
++  for _ in [:32] do cancelRace false
++
++-- No direct wait holds the native promise. Stopping a registered selector
++-- must survive its cleanup, even though native cancel resets a one-shot.
++#eval Async.block do
++  let s ← Signal.Waiter.mk .sigwinch false
++  let registered : Selector Unit := { s.selector with
++    registerFn := fun waiter => do
++      s.selector.registerFn waiter
++      s.stop }
++  let stopped := fun (sel : Selector Unit) => do
++    let signaled ← try
++      Selectable.one #[.case sel (fun _ => pure true)]
++    catch _ => pure false
++    if signaled then throw (IO.userError "stopping a selector reported a signal")
++  Async.race (do
++    stopped registered
++    let task ← s.wait
++    unless (← IO.hasFinished task) && !task.get.isOk do
++      throw (IO.userError "wait restarted a stopped one-shot listener")
++    stopped s.selector)
++    (do sleep 3000; throw (IO.userError "stopped selector did not finish"))

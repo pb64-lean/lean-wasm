@@ -1,5 +1,6 @@
 import { abortReason, CapabilityError } from "./errors.mjs";
 import type { CapabilityContext } from "./capabilities.mjs";
+import { isUint8Array } from "./worker-protocol.mjs";
 
 export interface VirtualFileSystemCapability {
   readFile(path: string, context?: CapabilityContext): Promise<Uint8Array>;
@@ -55,7 +56,7 @@ export function createEmscriptenVirtualFileSystem(
   return Object.freeze({
     async readFile(filePath: string, context: CapabilityContext = {}): Promise<Uint8Array> {
       const result = await invoke(context, () => fileSystem.readFile(path(filePath), { encoding: "binary" }));
-      if (!(result instanceof Uint8Array)) {
+      if (!isUint8Array(result)) {
         throw new CapabilityError("virtual-filesystem", "failed", "binary file read returned text");
       }
       if (result.byteLength > maxBytes) {
@@ -64,7 +65,7 @@ export function createEmscriptenVirtualFileSystem(
       return Uint8Array.from(result);
     },
     async writeFile(filePath: string, contents: Uint8Array, context: CapabilityContext = {}): Promise<void> {
-      if (!(contents instanceof Uint8Array)) throw new CapabilityError("virtual-filesystem", "invalid-input", "file contents must be a Uint8Array");
+      if (!isUint8Array(contents)) throw new CapabilityError("virtual-filesystem", "invalid-input", "file contents must be a Uint8Array");
       if (contents.byteLength > maxBytes) throw new CapabilityError("virtual-filesystem", "limit", `file exceeds ${maxBytes} bytes`);
       const copy = Uint8Array.from(contents);
       await invoke(context, () => fileSystem.writeFile(path(filePath), copy));

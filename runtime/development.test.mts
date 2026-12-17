@@ -24,7 +24,7 @@ interface BuiltPack {
   readonly compressed: Uint8Array<ArrayBuffer>;
 }
 
-function buildPack(contents: Readonly<Record<string, string | Uint8Array>>, revisionValue = revision, legacyModules: readonly string[] = []): BuiltPack {
+function buildPack(contents: Readonly<Record<string, string | Uint8Array>>, revisionValue = revision, legacyModules: readonly string[] = [], level?: number): BuiltPack {
   const files = Object.entries(contents)
     .sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0);
   let offset = 0;
@@ -52,7 +52,7 @@ function buildPack(contents: Readonly<Record<string, string | Uint8Array>>, revi
   new DataView(raw.buffer).setUint32(0, header.byteLength, true);
   raw.set(header, 4);
   for (const entry of entries) raw.set(entry.bytes, 4 + header.byteLength + entry.offset);
-  const compressed = Uint8Array.from(gzipSync(raw));
+  const compressed = Uint8Array.from(gzipSync(raw, {level}));
   const modules = files.filter(([path]) => path.endsWith(".olean")).length;
   return {
     manifest: {
@@ -373,4 +373,33 @@ test("development initialization releases a ready worker when client constructio
     ...clientOptions(), maxMessageBytes: 0,
   }), /maxMessageBytes/);
   assert.equal(worker.terminated, true);
+});
+
+test("pack decoding mounts the same compressed bytes that were authenticated", async () => {
+  // Stored gzip blocks keep the same length across zlib versions.
+  const built = buildPack(validFiles, revision, [], 0);
+  const replacement = buildPack({...validFiles, "Init/Prelude.ir": "changed"}, revision, [], 0);
+  assert.equal(replacement.compressed.length, built.compressed.length);
+  const decoding = decodeDevelopmentModulePack(built.manifest, built.compressed);
+  built.compressed.set(replacement.compressed);
+  const writes = new Map<string, string>();
+  (await decoding).mount({FS: {
+    mkdirTree() {},
+    writeFile(path: string, bytes: Uint8Array) { writes.set(path, decoder.decode(bytes.subarray(84))); },
+  }} as unknown as EmscriptenLeanWasmModule);
+  assert.equal(writes.get("/lean/lib/lean/Init/Prelude.ir"), "ir-data");
+});
+
+test("prepared module mounts keep the validated pack list", async () => {
+  const built = buildPack(validFiles);
+  const pack = await decodeDevelopmentModulePack(built.manifest, built.compressed);
+  const packs = [pack];
+  const mount = prepareDevelopmentModulePacks(packs);
+  packs.push(pack);
+  const paths: string[] = [];
+  await mount({FS: {
+    mkdirTree() {},
+    writeFile(path: string) { paths.push(path); },
+  }} as unknown as EmscriptenLeanWasmModule);
+  assert.deepEqual(paths, pack.files.map(file => "/lean/lib/lean/" + file.path));
 });

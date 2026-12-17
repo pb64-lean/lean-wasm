@@ -1,4 +1,4 @@
-import { abortReason, ManifestError, WasmAbiError, WasmCallError } from "./errors.mjs";
+import { abortReason, ManifestError, WasmAbiError, WasmCallError, WasmInputLimitError } from "./errors.mjs";
 import { loadLeanWasm } from "./loader.mjs";
 import type {
   EmscriptenLeanWasmModule,
@@ -11,6 +11,7 @@ import type { DispatchType, LeanWasmManifest } from "./manifest.mjs";
 import { RUNTIME_ABI_VERSION } from "./manifest.mjs";
 import { sha256HexAsync } from "./sha256.mjs";
 import { hasUnpairedUtf16Surrogate, parseStrictJson, StrictJsonError } from "./strict-json.mjs";
+import { isUint8Array } from "./worker-protocol.mjs";
 
 const SIDE_MANIFEST_SCHEMA_VERSION = 1 as const;
 const defaultManifestLimit = 1024 * 1024;
@@ -391,8 +392,8 @@ export class LeanWasmSideModule {
 
   invokeBytes(input: Uint8Array): Uint8Array {
     if (this.#closed) throw new WasmAbiError("call", "the Lean WebAssembly side module is closed");
-    if (!(input instanceof Uint8Array)) throw new TypeError("input must be a Uint8Array");
-    if (input.byteLength > this.#maxInputBytes) throw new WasmAbiError("memory", `input exceeds ${this.#maxInputBytes} bytes`);
+    if (!isUint8Array(input)) throw new TypeError("input must be a Uint8Array");
+    if (input.byteLength > this.#maxInputBytes) throw new WasmInputLimitError(this.#maxInputBytes);
     const request = Uint8Array.from(input);
     if (this.manifest.dispatchType !== "bytes") decode(request, "side-module call input");
     const allocationSize = Math.max(1, request.byteLength);

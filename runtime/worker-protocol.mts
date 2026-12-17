@@ -45,11 +45,15 @@ function object(value: unknown): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
+export function isWorkerRequestId(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+}
+
 function id(value: unknown): number {
-  if (!Number.isSafeInteger(value) || (value as number) <= 0) {
+  if (!isWorkerRequestId(value)) {
     throw new WorkerProtocolError("invalid-id", "worker request id must be a positive safe integer");
   }
-  return value as number;
+  return value;
 }
 
 export function validateWorkerMethod(value: unknown): string {
@@ -66,9 +70,9 @@ export function isUint8Array(value: unknown): value is Uint8Array {
   return ArrayBuffer.isView(value) && Reflect.get(typedArrayPrototype, Symbol.toStringTag, value) === "Uint8Array";
 }
 
-function bytes(value: unknown, limit: number): Uint8Array {
+function bytes(value: unknown, limit: number, kind: "request" | "response"): Uint8Array {
   if (!isUint8Array(value)) throw new WorkerProtocolError("invalid-body", "worker message body must be a Uint8Array");
-  if (value.byteLength > limit) throw new WorkerProtocolError("message-limit", `worker message exceeds ${limit} bytes`);
+  if (value.byteLength > limit) throw new WorkerProtocolError(`${kind}-message-limit`, `worker ${kind} exceeds ${limit} bytes`);
   return value;
 }
 
@@ -91,13 +95,13 @@ export function parseWorkerMessage(value: unknown, limit = DEFAULT_WORKER_MESSAG
   switch (input.kind) {
     case "request":
       return Object.freeze({ protocol: WORKER_PROTOCOL, kind: "request", id: requestId,
-        method: validateWorkerMethod(input.method), body: bytes(input.body, limit) });
+        method: validateWorkerMethod(input.method), body: bytes(input.body, limit, input.kind) });
     case "cancel":
       return Object.freeze({ protocol: WORKER_PROTOCOL, kind: "cancel", id: requestId });
     case "response":
       if (input.ok === true) {
         return Object.freeze({ protocol: WORKER_PROTOCOL, kind: "response", id: requestId, ok: true,
-          body: bytes(input.body, limit) });
+          body: bytes(input.body, limit, input.kind) });
       }
       if (input.ok === false) {
         return Object.freeze({ protocol: WORKER_PROTOCOL, kind: "response", id: requestId, ok: false,

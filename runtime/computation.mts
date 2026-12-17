@@ -4,6 +4,7 @@ import type {CapabilityContext} from "./capabilities.mjs";
 import {abortReason, CapabilityError} from "./errors.mjs";
 import {loadLeanWasmManifest} from "./loader.mjs";
 import type {LoadedLeanWasmManifest, ManifestSource} from "./loader.mjs";
+import {isUint8Array} from "./worker-protocol.mjs";
 
 export interface ComputationExecutor {
   run(input: Uint8Array, context?: CapabilityContext): Promise<Uint8Array>;
@@ -65,7 +66,7 @@ export class IsolatedComputation implements ComputationExecutor {
 
   run(input: Uint8Array, context: CapabilityContext = {}): Promise<Uint8Array> {
     if (this.signal.aborted) return Promise.reject(new CapabilityError("computation", "unavailable", "computation executor is disposed"));
-    if (!(input instanceof Uint8Array) || input.byteLength > this.#byteLimit) return Promise.reject(new CapabilityError("computation", "limit", "computation input exceeds its byte limit"));
+    if (!isUint8Array(input) || input.byteLength > this.#byteLimit) return Promise.reject(new CapabilityError("computation", "limit", "computation input exceeds its byte limit"));
     if (context.signal?.aborted) return Promise.reject(abortReason(context.signal));
     if (this.running >= this.#concurrency && this.queued >= this.#queueLimit) return Promise.reject(new CapabilityError("computation", "limit", "computation queue is full"));
     return new Promise((resolve, reject) => {
@@ -126,7 +127,7 @@ export class IsolatedComputation implements ComputationExecutor {
       if (job.signal.aborted) { cancelled(); throw abortReason(job.signal); }
       const result = await Promise.race([worker.invoke(job.input), stopped]);
       if (job.signal.aborted) throw abortReason(job.signal);
-      if (!(result instanceof Uint8Array) || result.byteLength > this.#byteLimit) throw new CapabilityError("computation", "limit", "computation result exceeds its byte limit");
+      if (!isUint8Array(result) || result.byteLength > this.#byteLimit) throw new CapabilityError("computation", "limit", "computation result exceeds its byte limit");
       output = Uint8Array.from(result);
     } catch (error) { failure = error; }
     finally {

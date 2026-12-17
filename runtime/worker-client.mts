@@ -1,7 +1,7 @@
 import { abortReason, WorkerProtocolError } from "./errors.mjs";
 import type { CapabilityContext, WorkerCapability } from "./capabilities.mjs";
 import type { ResourceScope, ScopedResource } from "./scope.mjs";
-import { cancelMessage, DEFAULT_WORKER_MESSAGE_LIMIT, isUint8Array, parseWorkerMessage, requestMessage, validateWorkerMethod } from "./worker-protocol.mjs";
+import { cancelMessage, DEFAULT_WORKER_MESSAGE_LIMIT, isUint8Array, isWorkerRequestId, parseWorkerMessage, requestMessage, validateWorkerMethod } from "./worker-protocol.mjs";
 import type { WorkerTransport } from "./worker-transport.mjs";
 
 export interface WorkerClientOptions {
@@ -16,28 +16,17 @@ interface PendingRequest {
   readonly aborted?: () => void;
 }
 
-// Borrowers in separate realms share the transport, even when their globals differ.
-const nextRequestId = Symbol.for("lean-wasm.workerClient.nextRequestId");
-const fallbackIds = new WeakMap<WorkerTransport, number>();
+// Every module copy in this realm advances the same positive 53-bit sequence.
+// Independent realms start at random offsets, even when they borrow the same wrapper.
+const realmCounter = Symbol.for("lean-wasm.workerClientNextRequestId");
 
-function allocateRequestId(transport: WorkerTransport & { [nextRequestId]?: number }): number | undefined {
-  let id = fallbackIds.get(transport);
-  if (id === undefined) {
-    try {
-      const next = transport[nextRequestId] ?? 1;
-      if (!Number.isSafeInteger(next) || next <= 0) return undefined;
-      transport[nextRequestId] = next + 1;
-      if (transport[nextRequestId] === next + 1) return next;
-    } catch {
-      // Frozen transports and proxies may reject access to the shared counter.
-    }
-    // Start a local sequence with 52 random bits, reserving 1 and leaving room to increment.
-    const [random] = crypto.getRandomValues(new BigUint64Array(1));
-    id = 2 + Number(random >> 12n);
-  }
-  if (id > Number.MAX_SAFE_INTEGER) return undefined;
-  fallbackIds.set(transport, id + 1);
-  return id;
+function allocateRequestId(): number {
+  const realm = globalThis as { [realmCounter]?: number };
+  const next = realm[realmCounter] ??
+    1 + Number(crypto.getRandomValues(new BigUint64Array(1))[0] % BigInt(Number.MAX_SAFE_INTEGER));
+  if (!isWorkerRequestId(next)) throw new WorkerProtocolError("id-exhausted", "invalid worker request counter");
+  realm[realmCounter] = next === Number.MAX_SAFE_INTEGER ? 1 : next + 1;
+  return next;
 }
 
 export class WorkerClient implements ScopedResource, WorkerCapability {
@@ -48,6 +37,8 @@ export class WorkerClient implements ScopedResource, WorkerCapability {
   readonly #removeMessageListener: () => void;
   readonly #removeErrorListener?: () => void;
   #closed = false;
+  #notifyClosed!: (reason: unknown) => void;
+  readonly whenClosed = new Promise<unknown>(resolve => { this.#notifyClosed = resolve; });
 
   constructor(transport: WorkerTransport, options: WorkerClientOptions = {}) {
     this.#transport = transport;
@@ -63,6 +54,7 @@ export class WorkerClient implements ScopedResource, WorkerCapability {
   }
 
   static scoped(scope: ResourceScope, transport: WorkerTransport, options: WorkerClientOptions = {}): WorkerClient {
+    scope.throwIfDisposed();
     return scope.use(new WorkerClient(transport, options));
   }
 
@@ -74,11 +66,11 @@ export class WorkerClient implements ScopedResource, WorkerCapability {
     try { validateWorkerMethod(method); }
     catch (error) { return Promise.reject(error); }
     if (!isUint8Array(body)) return Promise.reject(new WorkerProtocolError("invalid-body", "worker request body must be a Uint8Array"));
-    if (body.byteLength > this.#limit) return Promise.reject(new WorkerProtocolError("message-limit", `worker request exceeds ${this.#limit} bytes`));
+    if (body.byteLength > this.#limit) return Promise.reject(new WorkerProtocolError("request-message-limit", `worker request exceeds ${this.#limit} bytes`));
     if (context.signal?.aborted) return Promise.reject(abortReason(context.signal));
     return new Promise<Uint8Array>((resolve, reject) => {
-      const requestId = allocateRequestId(this.#transport);
-      if (requestId === undefined) throw new WorkerProtocolError("id-exhausted", "worker request IDs exhausted");
+      const requestId = allocateRequestId();
+      if (this.#pending.has(requestId)) throw new WorkerProtocolError("id-exhausted", "worker request IDs exhausted");
       const copy = Uint8Array.from(body);
       const signal = context.signal;
       const aborted = signal === undefined ? undefined : () => {
@@ -110,7 +102,7 @@ export class WorkerClient implements ScopedResource, WorkerCapability {
     try {
       // Other borrowers may accept larger replies than this client.
       if (value !== null && typeof value === "object" && "id" in value &&
-          typeof value.id === "number" && !this.#pending.has(value.id)) return;
+          isWorkerRequestId(value.id) && !this.#pending.has(value.id)) return;
       message = parseWorkerMessage(value, this.#limit);
     } catch (error) { this.#break(error); return; }
     if (message === null || message.kind !== "response") return;
@@ -135,6 +127,7 @@ export class WorkerClient implements ScopedResource, WorkerCapability {
   #break(error: unknown): void {
     if (this.#closed) return;
     this.#closed = true;
+    this.#notifyClosed(error);
     if (!this.#ownWorker) {
       for (const requestId of this.#pending.keys()) {
         try { this.#transport.post(cancelMessage(requestId)); } catch {}

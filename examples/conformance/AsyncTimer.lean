@@ -66,6 +66,24 @@ private def parseDuration (marker input : String) : Except String Nat := do
   | some milliseconds => .ok milliseconds
   | none => .error s!"invalid duration: {value}"
 
+-- Poll an atomic ref because waiting on the task manager's mutex can service
+-- the runtime thread's queue between the pthread's reset and stop.
+private def resetThenStop (cancel : Bool) : IO String := do
+  let timer ← Internal.UV.Timer.mk 60001 false
+  discard timer.next
+  let queued ← IO.mkRef false
+  let task ← IO.asTask do
+    try
+      timer.reset
+      if cancel then timer.cancel else timer.stop
+    finally
+      queued.set true
+  let deadline := (← IO.monoMsNow) + 5000
+  while !(← queued.get) do
+    if (← IO.monoMsNow) ≥ deadline then throw (IO.userError "timer pthread stalled")
+  IO.ofExcept task.get
+  return "queued"
+
 private def nativeErrors : IO String := do
   let operations : Array (String × IO Unit) := #[
     ("tcp", discard Internal.UV.TCP.Socket.new),
@@ -132,6 +150,8 @@ def dispatch (input : String) : IO String :=
     startInterval
   else if input == "interval-status" then
     intervalStatus
+  else if input == "reset-stop" || input == "reset-cancel" then
+    resetThenStop (input == "reset-cancel")
   else if input == "native-errors" then
     nativeErrors
   else

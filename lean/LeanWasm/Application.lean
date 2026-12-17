@@ -298,6 +298,9 @@ structure Description (Model Init Msg View Output : Type) where
   maxResourceScopes : Nat := 4096
   maxPendingEffects : Nat := 1024
   maxSubscriptions : Nat := 4096
+  /-- Allow space for the current and next frames plus any retired decoders still
+      needed by captured events. With N subscriptions and G fully retained older
+      generations, this requires (G + 2) * N bindings. -/
   maxRetainedBindings : Nat := 16384
   maxOutputsPerFrame : Nat := 1024
   maxInputBytes : Nat := 64 * 1024 * 1024
@@ -411,6 +414,7 @@ def Command.decode (source : String) (maxBindingIds : Nat)
     | "subscriptionError" => pure #["version", "kind", "session", "bindingId", "generation", "error"]
     | "release" => pure #["version", "kind", "session", "bindingIds"]
     | "complete" => pure #["version", "kind", "session", "completion"]
+    | "completeLimit" => pure #["version", "kind", "session", "requestId"]
     | "dispose" => pure #["version", "kind", "session"]
     | _ => throw s!"application command.kind has unsupported value {kind}"
   let input ← exact value "application command" fields
@@ -452,6 +456,11 @@ def Command.decode (source : String) (maxBindingIds : Nat)
   | "complete" =>
     let encoded := (← field input "application command" "completion").encode
     pure (.complete session (← LeanWasm.Browser.Wire.HostCompletion.decode encoded { attachments }))
+  | "completeLimit" =>
+    -- Like a single-ID release, this fits any budget that accepted initialize
+    -- for the same session, even with a 20-digit request ID.
+    let requestId ← decimal (← field input "application command" "requestId") "application command.requestId"
+    pure (.complete session (.failure requestId {code := .limit, message := "effect completion exceeds the input limit"}))
   | "dispose" => pure (.dispose session)
   | _ => throw "unreachable application command kind"
 
@@ -524,14 +533,24 @@ private inductive Session (Model Msg : Type) where
   | empty (nextRequestId nextBindingId : UInt64)
   | live (value : Live Model Msg)
 
+-- Both bounded errors have the same wire size. Only input-limit permits a retry.
+private def limitResponse := Wire.error "frame-limit" ""
+private def inputLimitResponse := Wire.error "input-limit" ""
+
 /-- Resident application storage, intended to be constructed in a module initializer. -/
 structure Runtime (Model Init Msg View Output : Type) where
   description : Description Model Init Msg View Output
   private state : IO.Ref (Session Model Msg)
+  private limitPacket : ByteArray
 
 def Runtime.create (description : Description Model Init Msg View Output) : IO
     (Runtime Model Init Msg View Output) := do
-  pure { description, state := ← IO.mkRef (.empty 1 1) }
+  -- Both dispatchers must be able to return at least a canonical limit error.
+  unless withinTextLimit limitResponse description.maxFrameChars do
+    throw (IO.userError "maxFrameChars is too small for an application error")
+  let .ok limitPacket := LeanWasm.Packet.encode {source := limitResponse} description.maxFrameBytes
+    | throw (IO.userError "maxFrameBytes is too small for an application error packet")
+  pure { description, state := ← IO.mkRef (.empty 1 1), limitPacket }
 
 private def nextId (value : UInt64) (label : String) : Except String UInt64 := do
   if value == 18446744073709551615 then throw s!"{label} space is exhausted"
@@ -891,35 +910,40 @@ private def Runtime.process (runtime : Runtime Model Init Msg View Output)
       .complete _ _, .empty _ _ | .dispose _, .empty _ _ =>
     pure (.error "application is not initialized")
 
+private def Runtime.errorResponse (runtime : Runtime Model Init Msg View Output)
+    (binary : Bool) (code message : String) : LeanWasm.Packet.Payload :=
+  let fallback : LeanWasm.Packet.Payload := {
+    source := if code == "input-limit" then inputLimitResponse else limitResponse
+  }
+  if !withinTextLimit message (1024 * 1024) then fallback
+  else (checkedResponse runtime.description binary "error" (Wire.error code message)).toOption.getD fallback
+
+private def Runtime.dispatchCommand (runtime : Runtime Model Init Msg View Output)
+    (source : String) (attachments : Option (Array ByteArray)) : IO LeanWasm.Packet.Payload := do
+  let error := runtime.errorResponse attachments.isSome
+  unless withinTextLimit source runtime.description.maxInputChars do
+    return error "input-limit" s!"application command exceeds {runtime.description.maxInputChars} characters"
+  match Wire.Command.decode source runtime.description.maxSubscriptions attachments with
+  | .error message => return error "protocol" message
+  | .ok command =>
+    match ← runtime.process command attachments with
+    | .ok response => return response
+    | .error message => return error "application" message
+
 /-- Process one command. Callers must serialize access to the resident `IO.Ref` state. -/
 def Runtime.dispatch (runtime : Runtime Model Init Msg View Output) (input : String) : IO String := do
-  if !withinTextLimit input runtime.description.maxInputChars then
-    pure (Wire.error "limit" s!"application command exceeds {runtime.description.maxInputChars} characters")
-  else
-    match Wire.Command.decode input runtime.description.maxSubscriptions with
-    | .error message => pure (Wire.error "protocol" message)
-    | .ok command =>
-      match ← runtime.process command with
-      | .ok response => pure response.source
-      | .error message => pure (Wire.error "application" message)
+  if input.utf8ByteSize > runtime.description.maxInputBytes then
+    return (runtime.errorResponse false "input-limit" "application command exceeds its byte limit").source
+  return (← runtime.dispatchCommand input none).source
 
 /-- Process a packet without converting its binary attachments to text. -/
 def Runtime.dispatchBytes (runtime : Runtime Model Init Msg View Output) (input : ByteArray) : IO ByteArray := do
-  let response ← match LeanWasm.Packet.decode input runtime.description.maxInputBytes with
-    | .error message => pure {source := Wire.error "protocol" message}
-    | .ok packet =>
-      if !withinTextLimit packet.source runtime.description.maxInputChars then
-        pure {source := Wire.error "limit" "application command exceeds its metadata limit"}
-      else
-        match Wire.Command.decode packet.source runtime.description.maxSubscriptions (some packet.attachments) with
-        | .error message => pure {source := Wire.error "protocol" message}
-        | .ok command =>
-          match ← runtime.process command (some packet.attachments) with
-          | .ok response => pure response
-          | .error message => pure {source := Wire.error "application" message}
-  match LeanWasm.Packet.encode response runtime.description.maxFrameBytes with
-  | .ok bytes => pure bytes
-  | .error message => throw (IO.userError message)
+  let response ← if input.size > runtime.description.maxInputBytes then
+    pure (runtime.errorResponse true "input-limit" "application command exceeds its byte limit")
+  else match LeanWasm.Packet.decode input runtime.description.maxInputBytes with
+    | .error message => pure (runtime.errorResponse true "protocol" message)
+    | .ok packet => runtime.dispatchCommand packet.source (some packet.attachments)
+  return (LeanWasm.Packet.encode response runtime.description.maxFrameBytes).toOption.getD runtime.limitPacket
 
 /-- A type-erased entry point suitable for a generated Wasm export. -/
 structure Dispatcher where

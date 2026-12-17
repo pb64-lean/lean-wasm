@@ -949,3 +949,71 @@ test("host byte results and asynchronous inputs have independent ownership", asy
   assert.deepEqual(observed, new Uint8Array([7]));
   await provider.dispose();
 });
+
+test("cancelling a pending Fetch read keeps a rejecting cleanup observable on disposal", async () => {
+  const failure = new Error("transaction cleanup failed");
+  let cleanups = 0;
+  const provider = new BrowserEffectProvider({fetch: {
+    async request() { throw new Error("unexpected buffered request"); },
+    async open() {
+      return {
+        async write() {},
+        async finish() { throw new Error("unexpected finish"); },
+        read() { return new Promise<never>(() => {}); },
+        async dispose() { cleanups++; throw failure; },
+      };
+    },
+  }}, {allowedCapabilities: ["fetch"]});
+  const scope = provider.openScope();
+  const opened = await provider.handle(request(scope, "1", {kind: "fetchOpen", request: fetchRequest()}));
+  assert.equal(opened.kind, "success");
+  assert.equal(opened.value.kind, "handle");
+  const pending = provider.handle(request(scope, "2", {
+    kind: "fetchRead", transaction: opened.value.value, maximumBytes: "1",
+  }));
+  assert.equal(provider.cancel(scope, "2"), true);
+  const completion = await pending;
+  assert.equal(completion.kind, "failure");
+  assert.equal(completion.error.code, "cancelled");
+  await new Promise<void>(resolve => setImmediate(resolve));
+  const containsFailure = (error: unknown): boolean =>
+    error === failure || (error instanceof AggregateError && error.errors.some(containsFailure));
+  await assert.rejects(provider.dispose(), containsFailure);
+  assert.equal(cleanups, 1);
+});
+
+test("worker and DOM handles are restricted to the retaining scope and its descendants", async () => {
+  const dom = createDomCapability({} as Document);
+  const provider = new BrowserEffectProvider({dom}, {allowedCapabilities: ["worker", "dom"]});
+  const owner = provider.openScope();
+  const sibling = provider.openScope();
+  const child = provider.openScope(owner);
+  let calls = 0;
+  const worker = provider.retainWorker(owner, {async call(_method, bytes) { calls++; return bytes; }});
+  const element = {textContent: "original"} as Element;
+  const target = provider.retainDomNode(owner, element);
+  let appends = 0;
+  const parent = provider.retainDomNode(sibling, {appendChild() { appends++; }} as unknown as Element);
+  const operations: HostOperationWire[] = [
+    {kind: "workerCall", worker, payload: Uint8Array.of(3)},
+    {kind: "domCall", target, operation: "setText", payload: {value: "changed"}},
+    {kind: "domCall", target: parent, operation: "appendChild", payload: {child: target}},
+    {kind: "domCall", target, operation: "release", payload: null},
+  ];
+  const results = [];
+  for (const operation of operations) {
+    const result = await provider.handle(request(sibling, "1", operation));
+    results.push(result.kind === "failure" ? result.error.code : result.kind);
+  }
+  assert.deepEqual(results, operations.map(() => "invalidHandle"));
+  assert.equal(element.textContent, "original");
+  assert.equal(calls, 0);
+  assert.equal(appends, 0);
+  for (const operation of [operations[0], operations[1], operations[3]]) {
+    assert.equal((await provider.handle(request(child, "2", operation))).kind, "success");
+  }
+  assert.equal(calls, 1);
+  assert.equal(element.textContent, "changed");
+  assert.equal(dom.handles.has(target), false);
+  await provider.dispose();
+});

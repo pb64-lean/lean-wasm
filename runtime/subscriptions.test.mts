@@ -77,10 +77,14 @@ test("extension setup cancellation suppresses late callbacks and runs late clean
   const subscription = f.start({kind: "extension", name: "delayed", payload: "{}"});
   await turn();
   context.emit({value: 1});
-  await subscription.dispose();
+  const closing = subscription.dispose();
   assert.equal(context.signal.aborted, true);
   context.emit({value: 2});
+  await turn();
+  assert.equal(subscription.state, "disposing");
   finish(() => { cleaned++; });
+  await closing;
+  assert.equal(subscription.state, "disposed");
   await turn();
   assert.deepEqual(f.events, [{value: 1}]);
   assert.equal(cleaned, 1);

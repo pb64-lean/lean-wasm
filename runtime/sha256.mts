@@ -1,4 +1,5 @@
 import { abortReason } from "./errors.mjs";
+import { isUint8Array } from "./worker-protocol.mjs";
 
 const roundConstants = Uint32Array.of(
   0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5,
@@ -26,7 +27,7 @@ const rotateRight = (value: number, amount: number): number =>
   (value >>> amount) | (value << (32 - amount));
 
 function requireBytes(bytes: Uint8Array): void {
-  if (!(bytes instanceof Uint8Array)) throw new TypeError("SHA-256 input must be a Uint8Array");
+  if (!isUint8Array(bytes)) throw new TypeError("SHA-256 input must be a Uint8Array");
 }
 
 function throwIfAborted(signal: AbortSignal | undefined): void {

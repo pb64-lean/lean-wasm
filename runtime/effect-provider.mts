@@ -43,6 +43,7 @@ import type { BrowserCapabilityName } from "./manifest.mjs";
 import { isBrowserCapabilityName, isHostExtensionName } from "./manifest.mjs";
 import { ResourceScope } from "./scope.mjs";
 import type { ScopedResource } from "./scope.mjs";
+import { isUint8Array } from "./worker-protocol.mjs";
 
 export interface BrowserEffectProviderOptions extends HostProtocolLimits {
   readonly allowedCapabilities: readonly BrowserCapabilityName[];
@@ -138,7 +139,6 @@ interface PendingEffect {
 }
 
 interface RetainedFetchTransaction {
-  readonly owner: ResourceScope;
   readonly transaction: FetchTransaction;
   readonly controller: AbortController;
   dispose(reason?: unknown): Promise<void>;
@@ -304,15 +304,22 @@ export class BrowserEffectProvider implements ScopedResource {
     return true;
   }
 
-  async handle(value: unknown): Promise<HostCompletionWire> {
+  /** The caller may cancel until it consumes the completion, including a newly opened handle. */
+  async handle(value: unknown, cancellation?: AbortSignal): Promise<HostCompletionWire> {
     let request: HostRequestWire;
     try { request = decodeHostRequest(value, this.#limits); }
     catch (error) { return failure(tryReadRequestId(value, this.#limits.maxJsonChars) ?? "0", "malformed", this.#message(error)); }
-    return this.#execute(request);
+    return this.#execute(request, cancellation);
   }
 
   async handleJson(value: string): Promise<string> {
-    return encodeHostCompletion(await this.handle(value), this.#limits);
+    const controller = new AbortController();
+    const completion = await this.handle(value, controller.signal);
+    try { return encodeHostCompletion(completion, this.#limits); }
+    catch (error) {
+      controller.abort(error);
+      throw error;
+    }
   }
 
   async dispose(): Promise<void> {
@@ -324,7 +331,7 @@ export class BrowserEffectProvider implements ScopedResource {
     await this.#root.dispose(reason);
   }
 
-  async #execute(request: HostRequestWire): Promise<HostCompletionWire> {
+  async #execute(request: HostRequestWire, cancellation?: AbortSignal): Promise<HostCompletionWire> {
     if (this.#closed) return failure(request.requestId, "disposed", "effect provider is disposed");
     let scope: ResourceScope;
     try { scope = this.#scopeHandles.get<ResourceScope>(request.scope, "host-object"); }
@@ -334,34 +341,45 @@ export class BrowserEffectProvider implements ScopedResource {
     if (this.#pending.has(key)) return failure(request.requestId, "malformed", "requestId is already pending in this scope");
 
     const controller = new AbortController();
+    const signal = cancellation ? AbortSignal.any([controller.signal, cancellation]) : controller.signal;
+    if (signal.aborted) return failure(request.requestId, "cancelled", this.#message(abortReason(signal)));
     const scopeAborted = () => controller.abort(scope.signal.reason ?? abortError("host scope was disposed"));
     scope.signal.addEventListener("abort", scopeAborted, { once: true });
     const removeScopeAbort = () => scope.signal.removeEventListener("abort", scopeAborted);
     this.#pending.set(key, { controller, scope, removeScopeAbort });
     let rejectAborted!: (reason: unknown) => void;
     const aborted = new Promise<never>((_resolve, reject) => { rejectAborted = reject; });
-    const onAbort = () => rejectAborted(abortReason(controller.signal));
-    controller.signal.addEventListener("abort", onAbort, { once: true });
+    const onAbort = () => rejectAborted(abortReason(signal));
+    signal.addEventListener("abort", onAbort, { once: true });
     try {
       const result = await Promise.race([
-        this.#dispatch(request.operation, { signal: controller.signal, scope }),
+        this.#dispatch(request.operation, { signal, scope }),
         aborted,
       ]);
-      if (controller.signal.aborted) throw controller.signal.reason;
+      if (signal.aborted) throw signal.reason;
       try { return decodeHostCompletion(success(request.requestId, result), this.#limits); }
-      catch (error) { return failure(request.requestId, "hostException", this.#message(error)); }
+      catch (error) {
+        if (result.kind === "handle") controller.abort(error);
+        return failure(request.requestId, "hostException", this.#message(error));
+      }
     } catch (error) {
-      return this.#failureFor(request.requestId, error, controller, scope);
+      return this.#failureFor(request.requestId, error, signal, scope);
     } finally {
-      controller.signal.removeEventListener("abort", onAbort);
+      signal.removeEventListener("abort", onAbort);
       removeScopeAbort();
       this.#pending.delete(key);
     }
   }
 
+  #handleResult(handle: OpaqueHandle, signal: AbortSignal): HostValueWire {
+    // Cancellation can still win while the completion waits in the application queue.
+    this.#handles.releaseOnAbort(handle, signal);
+    return {kind: "handle", value: handle};
+  }
+
   async #dispatch(
     operation: HostOperationWire,
-    context: CapabilityContext & { readonly scope: ResourceScope },
+    context: { readonly scope: ResourceScope; readonly signal: AbortSignal },
   ): Promise<HostValueWire> {
     switch (operation.kind) {
       case "compute": {
@@ -432,7 +450,15 @@ export class BrowserEffectProvider implements ScopedResource {
             ? {}
             : { expectedBytes: Number(BigInt(operation.request.body.expectedBytes)) }) };
         const retained = await this.#openFetchTransaction(this.#fetchRequest(operation.request, input), operation.request.policy, context);
-        return { kind: "handle", value: this.#handles.retain(context.scope, "fetch", retained, value => value.dispose()) };
+        const {signal, scope} = context;
+        try {
+          signal.throwIfAborted();
+          const handle = this.#handles.retain(scope, "fetch", retained, value => value.dispose());
+          return this.#handleResult(handle, signal);
+        } catch (error) {
+          await retained.dispose(error);
+          throw error;
+        }
       }
       case "fetchWrite": {
         const retained = this.#fetchTransaction(context.scope, operation.transaction);
@@ -493,7 +519,7 @@ export class BrowserEffectProvider implements ScopedResource {
       }
       case "workerCall": {
         this.#requireAllowed("worker");
-        const worker = this.#handles.get<WorkerCapability>(operation.worker, "worker");
+        const worker = this.#handles.get<WorkerCapability>(operation.worker, "worker", context.scope);
         const result = await worker.call("invoke", Uint8Array.from(operation.payload), context);
         return { kind: "bytes", value: this.#encodeBytes(result, "worker result") };
       }
@@ -528,16 +554,21 @@ export class BrowserEffectProvider implements ScopedResource {
       case "domQuery": {
         this.#requireAllowed("dom");
         const result = this.#required("dom", this.#capabilities.dom).querySelector(operation.selector, context.scope);
-        return result === null ? { kind: "unit" } : { kind: "handle", value: result };
+        return result === null ? { kind: "unit" } : this.#handleResult(result, context.signal);
       }
       case "domCreate": {
         this.#requireAllowed("dom");
         const result = this.#required("dom", this.#capabilities.dom).createElement(operation.tagName, context.scope);
-        return { kind: "handle", value: result };
+        return this.#handleResult(result, context.signal);
       }
       case "domCall": {
         this.#requireAllowed("dom");
-        return this.#dispatchDom(this.#required("dom", this.#capabilities.dom), operation);
+        const dom = this.#required("dom", this.#capabilities.dom);
+        dom.handles.get(operation.target, "dom-node", context.scope);
+        if (operation.operation === "appendChild") {
+          dom.handles.get(operation.payload.child, "dom-node", context.scope);
+        }
+        return this.#dispatchDom(dom, operation);
       }
     }
   }
@@ -607,11 +638,7 @@ export class BrowserEffectProvider implements ScopedResource {
 
   #fetchTransaction(scope: ResourceScope, handle: OpaqueHandle): RetainedFetchTransaction {
     this.#requireAllowed("fetch");
-    const retained = this.#handles.get<RetainedFetchTransaction>(handle, "fetch");
-    if (!scope.isWithin(retained.owner)) {
-      throw new HandleError("invalid-handle", "Fetch transaction belongs to another resource scope");
-    }
-    return retained;
+    return this.#handles.get<RetainedFetchTransaction>(handle, "fetch", scope);
   }
 
   async #fetchTransactionCall<Value>(
@@ -623,7 +650,8 @@ export class BrowserEffectProvider implements ScopedResource {
     const abort = (signal: AbortSignal) => {
       const reason = abortReason(signal);
       controller.abort(reason);
-      void retained.dispose(reason);
+      // The retained handle joins this same promise on close or scope disposal.
+      void retained.dispose(reason).catch(() => undefined);
     };
     const transactionAborted = () => abort(retained.controller.signal);
     const commandAborted = () => abort(context.signal!);
@@ -667,14 +695,14 @@ export class BrowserEffectProvider implements ScopedResource {
       timer = this.#setTimeout(() => controller.abort(timeout), Number(BigInt(policy.timeoutMs)));
     }
     let transaction: FetchTransaction | undefined;
-    let disposed = false;
-    const dispose = async (reason: unknown = abortError("fetch transaction was closed")): Promise<void> => {
-      if (disposed) return;
-      disposed = true;
+    let disposal: Promise<void> | undefined;
+    const dispose = (reason: unknown = abortError("fetch transaction was closed")): Promise<void> => {
+      if (disposal) return disposal;
+      disposal = Promise.resolve().then(() => transaction?.dispose(reason));
       context.signal?.removeEventListener("abort", propagate);
       if (timer !== undefined) this.#clearTimeout(timer);
       controller.abort(reason);
-      await transaction?.dispose(reason);
+      return disposal;
     };
     try {
       let rejectStopped!: (reason?: unknown) => void;
@@ -684,15 +712,18 @@ export class BrowserEffectProvider implements ScopedResource {
       try {
         if (controller.signal.aborted) throw abortReason(controller.signal);
         const opening = Promise.resolve().then(() => capability.open!(request, { ...context, signal: controller.signal }));
-        void opening.then(value => {
-          if (disposed || controller.signal.aborted) void value.dispose(abortReason(controller.signal)).catch(() => undefined);
-        }, () => undefined);
-        transaction = await Promise.race([opening, stopped]);
+        try {
+          transaction = await Promise.race([opening, stopped]);
+        } catch (error) {
+          // Only an open that lost the race needs separate late cleanup.
+          void opening.then(value => value.dispose(error)).catch(() => undefined);
+          throw error;
+        }
         if (controller.signal.aborted) throw abortReason(controller.signal);
       } finally {
         controller.signal.removeEventListener("abort", aborted);
       }
-      return { owner: context.scope, transaction, controller, dispose };
+      return { transaction, controller, dispose };
     } catch (error) {
       await dispose(error);
       throw error;
@@ -770,9 +801,9 @@ export class BrowserEffectProvider implements ScopedResource {
     return value;
   }
 
-  #failureFor(requestId: string, error: unknown, controller?: AbortController, scope?: ResourceScope): HostCompletionWire {
+  #failureFor(requestId: string, error: unknown, signal?: AbortSignal, scope?: ResourceScope): HostCompletionWire {
     if (scope !== undefined && !scope.active) return failure(requestId, "disposed", "host scope is disposed");
-    if (controller?.signal.aborted || (error instanceof Error && error.name === "AbortError")) return failure(requestId, "cancelled", this.#message(error));
+    if (signal?.aborted || (error instanceof Error && error.name === "AbortError")) return failure(requestId, "cancelled", this.#message(error));
     if (error instanceof HostProtocolError) return failure(requestId, "malformed", this.#message(error));
     if (error instanceof HandleError) return failure(requestId, error.code === "table-disposed" ? "disposed" : "invalidHandle", this.#message(error));
     if (error instanceof CapabilityError) {
@@ -786,7 +817,7 @@ export class BrowserEffectProvider implements ScopedResource {
   }
 
   #encodeBytes(value: Uint8Array, label: string): Uint8Array {
-    if (!(value instanceof Uint8Array)) throw new CapabilityError(label, "failed", `${label} must be a Uint8Array`);
+    if (!isUint8Array(value)) throw new CapabilityError(label, "failed", `${label} must be a Uint8Array`);
     if (value.byteLength > this.#maxBinaryBytes) throw new CapabilityError(label, "limit", `${label} exceeds ${this.#maxBinaryBytes} bytes`);
     return Uint8Array.from(value);
   }

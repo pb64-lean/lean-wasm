@@ -19,6 +19,7 @@ import { WorkerHost } from "./worker-host.mjs";
 import { createBrokeredWorkerConstructor } from "./worker-broker.mjs";
 import { browserWorkerTransport, workerGlobalTransport } from "./worker-transport.mjs";
 import type { WorkerGlobalEndpoint } from "./worker-transport.mjs";
+import { isUint8Array } from "./worker-protocol.mjs";
 
 export const APPLICATION_WORKER_PROTOCOL = "lean-wasm/application-worker/1" as const;
 
@@ -288,7 +289,7 @@ export class LeanApplicationWorkerConnection {
   }
 
   invokeBytes(source: Uint8Array): Promise<Uint8Array> {
-    if (!(source instanceof Uint8Array)) return Promise.reject(new TypeError("worker input must be Uint8Array"));
+    if (!isUint8Array(source)) return Promise.reject(new TypeError("worker input must be Uint8Array"));
     return this.#client.call("invoke", source);
   }
 
@@ -306,6 +307,13 @@ export class LeanApplicationWorkerConnection {
     const application = new LeanApplicationClient<View, Output>(this.manifest.dispatchType === "bytes"
       ? {invokeBytes: source => this.invokeBytes(source)} : source => this.invokeText(source), provider, options);
     this.#application = application;
+    void this.#client.whenClosed.then(reason => {
+      if (this.#disposal === undefined) {
+        // Preserve local cleanup failures for a subsequent dispose() call.
+        this.#disposal = application.disconnect(reason);
+        void this.#disposal.catch(() => undefined);
+      }
+    });
     return application;
   }
 
@@ -313,20 +321,17 @@ export class LeanApplicationWorkerConnection {
     if (this.#disposal !== undefined) return this.#disposal;
     this.#disposal = (async () => {
       const controller = new AbortController();
-      let expired!: () => void;
-      const deadline = new Promise<void>(resolve => { expired = resolve; });
       const timer = setTimeout(() => {
         controller.abort(new WorkerProtocolError("shutdown-timeout", "application worker shutdown exceeded its deadline"));
         this.#client.dispose();
-        expired();
       }, this.#shutdownDeadline);
       try {
-        if (this.#application !== undefined) {
-          await Promise.race([this.#application.dispose(), deadline]);
-        }
+        // The deadline breaks stalled remote calls, but local cleanup must finish.
+        await this.#application?.dispose();
         await this.#client.call("dispose", new Uint8Array(), { signal: controller.signal });
       } catch (error) {
-        if (!controller.signal.aborted && !(error instanceof WorkerProtocolError && error.code === "closed")) throw error;
+        if (!(error instanceof WorkerProtocolError && error.code === "closed") &&
+            error !== controller.signal.reason) throw error;
       } finally {
         clearTimeout(timer);
         this.#client.dispose();

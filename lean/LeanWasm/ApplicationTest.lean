@@ -469,7 +469,166 @@ private def controlChecks : IO Unit := do
   let current ← limited.dispatch "{\"version\":2,\"kind\":\"query\",\"session\":\"control\",\"payload\":null}"
   check (contains current "\"payload\":\"4\"") "Rejected control committed its model change"
 
+private def inputByteChecks : IO Unit := do
+  let init := "{\"version\":2,\"kind\":\"initialize\",\"session\":\"λ\",\"scope\":{\"slot\":1,\"generation\":1},\"payload\":\"3\"}"
+  let runtime ← Runtime.create {description with maxInputBytes := init.utf8ByteSize - 1}
+  check (contains (← runtime.dispatch init) "\"code\":\"input-limit\"") "Text input exceeded the UTF-8 byte limit"
+  check (contains (← runtime.dispatch (init.replace "λ" "a")) "\"revision\":\"1\"")
+    "Oversized text committed state or exact byte limit was rejected"
+
+private def bindingCapacityChecks (binary : Bool) : IO Unit := do
+  let init := "{\"version\":2,\"kind\":\"initialize\",\"session\":\"s\",\"scope\":{\"slot\":1,\"generation\":1},\"payload\":\"0\"}"
+  let empty ← Runtime.create {description with
+    init := fun model => pure {model}
+    view := fun _ => pure "null"
+    subscriptions := fun _ => #[]
+    maxInputChars := 100
+    maxFrameChars := 180
+    maxRetainedBindings := 2
+  }
+  let initial ← dispatchCommand empty binary init
+  check (initial.length ≤ 180 && contains initial "\"revision\":\"1\"") "Empty frame exceeded its budget"
+
+  let dispatch := "{\"version\":2,\"kind\":\"dispatch\",\"session\":\"s\",\"payload\":\"increment\"}"
+  let event := "{\"version\":2,\"kind\":\"event\",\"session\":\"s\",\"bindingId\":\"1\",\"generation\":\"1\",\"payload\":{}}"
+  let release := fun (id : Nat) =>
+    "{\"version\":2,\"kind\":\"release\",\"session\":\"s\",\"bindingIds\":[\"" ++ toString id ++ "\"]}"
+  let complete := "{\"version\":2,\"kind\":\"complete\",\"session\":\"s\",\"completion\":" ++
+    Browser.Wire.HostCompletion.encode (.success 1 (.timestamp 7)) ++ "}"
+  for capacity in [2, 3] do
+    let runtime ← Runtime.create {description with maxRetainedBindings := capacity}
+    let call := dispatchCommand runtime binary
+    check (contains (← call init) "\"bindingId\":\"1\"") "Missing initial binding"
+    check (contains (← call (release 1)) "cannot release an active") "Released an active binding"
+    check (contains (← call dispatch) "\"bindingId\":\"2\"") "Failed to rotate binding"
+    if capacity == 2 then
+      check (contains (← call event) "retained event bindings") "Accepted three bindings in two slots"
+    else
+      -- Both queued clicks use the same retired decoder. Only binding 2 is free after the first.
+      check (contains (← call event) "\"count\":\"2\"") "Lost the first captured click"
+      check (contains (← call (release 2)) "\"kind\":\"released\"") "Failed to release binding 2"
+      check (contains (← call event) "\"count\":\"3\"") "Lost the second captured click"
+      check (contains (← call (release 3)) "\"kind\":\"released\"") "Failed to release binding 3"
+    check (contains (← call (release 1)) "\"kind\":\"released\"") "Failed to release the captured binding"
+    check (contains (← call event) "stale or unknown") "Released decoder was still live"
+    let completed ← call complete
+    check (contains completed "\"count\":\"7\"" && contains completed "\"bindingId\":")
+      "Effect did not complete with room for the current and next bindings"
+
+private def boundedCommandChecks (binary : Bool) : IO Unit := do
+  let effect := { clockEffect with resume := fun completion => match completion with
+    | .failure 1 {code := .limit, ..} => pure .increment
+    | _ => throw "Expected a limit failure for the first effect" }
+  let runtime ← Runtime.create {description with
+    maxInputBytes := 128
+    maxRetainedBindings := 64
+    init := fun initial => pure {model := initial, effects := #[effect]}
+    subscriptions := fun _ => (Array.range 32).map fun i =>
+      {key := toString i, source := .dom "#increment" "click", decode := fun _ => pure .increment}
+  }
+  let call := fun (source : String) => do
+    if !binary then return ← runtime.dispatch source
+    let input ← IO.ofExcept (Packet.encode {source})
+    return (← IO.ofExcept (Packet.decode (← runtime.dispatchBytes input))).source
+  let init := "{\"version\":2,\"kind\":\"initialize\",\"session\":\"s\",\"scope\":{\"slot\":1,\"generation\":1},\"payload\":\"3\"}"
+  check (contains (← call init) "\"bindingId\":\"32\"") "Bounded initialization failed"
+  let dispatch := "{\"version\":2,\"kind\":\"dispatch\",\"session\":\"s\",\"payload\":\"increment\"}"
+  check (contains (← call dispatch) "\"bindingId\":\"64\"") "Bounded dispatch failed"
+  let release := fun (first count : Nat) =>
+    let ids := (List.range count).map fun i => LeanWasm.Wire.jsonString (toString (first + i))
+    "{\"version\":2,\"kind\":\"release\",\"session\":\"s\",\"bindingIds\":[" ++ String.intercalate "," ids ++ "]}"
+  check (contains (← call (release 1 32)) "\"code\":\"input-limit\"") "Oversized release did not report the input limit"
+  for i in [:4] do
+    check (contains (← call (release (1 + i * 8) 8)) "\"kind\":\"released\"") "Bounded release failed"
+  let oversized := "{\"version\":2,\"kind\":\"complete\",\"session\":\"s\",\"completion\":" ++
+    Browser.Wire.HostCompletion.encode (.success 1 (.timestamp 7)) ++ "}"
+  check (contains (← call oversized) "\"code\":\"input-limit\"") "Oversized completion did not report the input limit"
+  let fallback := "{\"version\":2,\"kind\":\"completeLimit\",\"session\":\"s\",\"requestId\":\"1\"}"
+  let completed ← call fallback
+  check (contains completed "\"count\":\"5\"" && contains completed "\"bindingId\":\"96\"")
+    "Bounded failure did not settle the continuation and advance the subscribed frame"
+  check (contains (← call fallback) "stale, duplicate, or unknown") "Bounded failure replayed the continuation"
+
+private def errorFrameChecks (binary : Bool) : IO Unit := do
+  let limit := 96
+  let runtime ← Runtime.create {description with
+    maxFrameBytes := limit
+    init := fun _ => .error ("".pushn '🙂' 200)
+  }
+  let init := "{\"version\":2,\"kind\":\"initialize\",\"session\":\"test\",\"scope\":{\"slot\":1,\"generation\":1},\"payload\":\"3\"}"
+  let source ← if binary then do
+    let input ← IO.ofExcept (Packet.encode {source := init})
+    let output ← runtime.dispatchBytes input
+    check (output.size ≤ limit) "Binary error exceeded maxFrameBytes"
+    pure (← IO.ofExcept (Packet.decode output limit)).source
+  else do
+    let output ← runtime.dispatch init
+    check (output.utf8ByteSize ≤ limit) "Text error exceeded maxFrameBytes"
+    pure output
+  discard <| IO.ofExcept (LeanWasm.Json.Parser.parse source)
+  check (contains source "\"kind\":\"error\"" && contains source "\"code\":\"frame-limit\"")
+    "Oversized error did not yield a bounded limit response"
+  -- Even the diagnostic for an input rejection may exceed this frame budget.
+  for byteLimit in [true, false] do
+    let bounded ← Runtime.create {description with
+      maxFrameBytes := limit
+      maxInputBytes := if byteLimit then 1 else 1024
+      maxInputChars := if byteLimit then 1024 else 1
+    }
+    let rejected ← if binary then do
+      let input ← IO.ofExcept (Packet.encode {source := init})
+      pure (← IO.ofExcept (Packet.decode (← bounded.dispatchBytes input) limit)).source
+    else bounded.dispatch init
+    check (rejected.utf8ByteSize ≤ limit && contains rejected "\"code\":\"input-limit\"")
+      "A bounded input rejection lost its retry signal"
+
+private def completionErrorChecks (binary : Bool) : IO Unit := do
+  let init := "{\"version\":2,\"kind\":\"initialize\",\"session\":\"s\",\"scope\":{\"slot\":1,\"generation\":1},\"payload\":\"3\"}"
+  let complete := "{\"version\":2,\"kind\":\"complete\",\"session\":\"s\",\"completion\":" ++
+    Browser.Wire.HostCompletion.encode (.success 1 (.timestamp 7)) ++ "}"
+  let compact := "{\"version\":2,\"kind\":\"completeLimit\",\"session\":\"s\",\"requestId\":\"1\"}"
+  let .complete "s" (.failure 1 {code := .limit, message := "effect completion exceeds the input limit", ..}) ←
+      IO.ofExcept (Wire.Command.decode compact 1)
+    | throw (IO.userError "Compact completion did not deliver the typed limit failure")
+  for limited in [false, true] do
+    let effect := {clockEffect with resume := fun _ => throw ("".pushn 'x' 2048)}
+    let runtime ← Runtime.create {description with
+      maxInputBytes := if limited then 128 else 1024
+      maxFrameBytes := 1024
+      init := fun initial => pure {model := initial, effects := #[effect]}
+    }
+    let call := fun (source : String) => do
+      if !binary then return ← runtime.dispatch source
+      let packet ← IO.ofExcept (Packet.encode {source})
+      return (← IO.ofExcept (Packet.decode (← runtime.dispatchBytes packet) 1024)).source
+    check (contains (← call init) "\"requestId\":\"1\"") "Missing effect before oversized error"
+    if limited then
+      check (contains (← call complete) "\"code\":\"input-limit\"") "Input rejection lost its wire code"
+    check (contains (← call (if limited then compact else complete)) "\"code\":\"frame-limit\"")
+      "An oversized continuation error looked retryable"
+    check (contains (← call compact) "stale, duplicate, or unknown") "Oversized error did not consume the continuation"
+    let next ← call "{\"version\":2,\"kind\":\"dispatch\",\"session\":\"s\",\"payload\":\"increment\"}"
+    check (contains next "\"revision\":\"2\"") "Failed continuation changed the session"
+
+private def fetchStatusChecks : IO Unit := do
+  for status in [42, 99, 100, 599, 600, 999] do
+    let source := "{\"version\":2,\"requestId\":\"1\",\"kind\":\"success\"," ++
+      "\"value\":{\"kind\":\"fetchResponseHead\",\"value\":{" ++
+      "\"url\":\"\",\"status\":" ++ toString status ++ ",\"statusText\":\"\",\"responseType\":\"basic\",\"headers\":[]}}}"
+    let decoded := Browser.Wire.HostCompletion.decode source
+    check (decoded.isOk == (100 ≤ status && status ≤ 599)) s!"Incorrect Fetch status validation for {status}"
+
 def testMain : IO Unit := do
+  completionErrorChecks false
+  completionErrorChecks true
+  inputByteChecks
+  bindingCapacityChecks false
+  bindingCapacityChecks true
+  boundedCommandChecks false
+  boundedCommandChecks true
+  errorFrameChecks false
+  errorFrameChecks true
+  fetchStatusChecks
   disposalChecks
   controlChecks
   queryChecks
@@ -487,6 +646,7 @@ def testMain : IO Unit := do
     "{\"version\":2,\"kind\":\"initialize\",\"session\":\"test\"," ++
     "\"scope\":{\"slot\":4,\"generation\":2},\"payload\":\"3\"}")
   check (contains initialized "\"kind\":\"frame\"") "initialization did not return a frame"
+  check (!contains initialized "maxRetainedBindings") "Legacy initialization received an unknown field"
   check (contains initialized "\"revision\":\"1\"") "initial revision changed"
   check (contains initialized "\"count\":\"3\"") "initial view changed"
   check (contains initialized "\"requestId\":\"1\"") "initial effect was not scheduled"

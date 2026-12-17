@@ -413,3 +413,44 @@ test("application-aware shutdown terminates a worker stuck in a Lean invocation"
   assert.equal(client.disposed, true);
   assert.equal(worker.terminated, 1);
 });
+
+for (const failure of ["termination", "transport error"]) {
+  test(`idle worker ${failure} closes its resident subscriptions`, async () => {
+    const worker = new FakeBrowserWorker();
+    worker.respond = value => {
+      const request = value as Record<string, unknown>;
+      if (request.protocol === APPLICATION_WORKER_PROTOCOL) worker.emit(ready(request));
+      else if (request.method === "invoke") {
+        const frame = {
+          version: 2, kind: "frame", session: "idle", revision: "1", generation: "1", view: null,
+          resourceScopes: [], effects: [], cancellations: [], outputs: [],
+          subscriptions: [{bindingId: "1", generation: "1", key: "watch", resourceScope: null,
+            source: {kind: "extension", name: "watch", payload: ""}}],
+        };
+        worker.emit(successMessage(request.id as number, encoder.encode(JSON.stringify(frame))));
+      }
+    };
+    const connection = await connectLeanApplicationWorker(worker as unknown as Worker, manifest(),
+      {baseUrl: "https://example.test/app.json"});
+    let signal!: AbortSignal;
+    let cleaned = 0;
+    const provider = new BrowserEffectProvider({}, {allowedCapabilities: ["extension:watch"],
+      subscriptions: new Map([["watch", (_, context) => {
+        signal = context.signal;
+        return () => { cleaned++; };
+      }]])});
+    const client = connection.createClient(provider, {session: "idle"});
+    await client.initialize(null);
+    assert.equal(signal.aborted, false);
+    if (failure === "termination") connection.terminate();
+    else worker.dispatchEvent(new Event("error"));
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.equal(signal.aborted, true);
+    assert.equal(client.disposed, true);
+    assert.equal(cleaned, 1);
+    await connection.dispose();
+    await provider.dispose();
+    assert.equal(worker.terminated, 1);
+    assert.equal(cleaned, 1);
+  });
+}

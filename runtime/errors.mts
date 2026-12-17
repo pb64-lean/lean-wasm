@@ -26,6 +26,24 @@ export class WasmAbiError extends LeanWasmError {
   }
 }
 
+const wasmInputLimitError = Symbol.for("lean-wasm.wasmInputLimitError");
+
+/** The request was rejected before the dispatcher could change its state. */
+export class WasmInputLimitError extends WasmAbiError {
+  readonly [wasmInputLimitError] = true;
+  readonly code = "input-limit";
+
+  static is(error: unknown): error is WasmInputLimitError {
+    return typeof error === "object" && error !== null &&
+      wasmInputLimitError in error && error[wasmInputLimitError] === true;
+  }
+
+  constructor(limit: number) {
+    super("memory", `input exceeds ${limit} bytes`);
+    this.name = "WasmInputLimitError";
+  }
+}
+
 export class WasmCallError extends LeanWasmError {
   readonly status: number;
 
@@ -67,8 +85,16 @@ export class HostProtocolError extends LeanWasmError {
   }
 }
 
+const workerProtocolError = Symbol.for("lean-wasm.workerProtocolError");
+
 export class WorkerProtocolError extends LeanWasmError {
+  readonly [workerProtocolError] = true;
   readonly code: string;
+
+  static is(error: unknown): error is WorkerProtocolError {
+    return typeof error === "object" && error !== null &&
+      workerProtocolError in error && error[workerProtocolError] === true;
+  }
 
   constructor(code: string, message: string, cause?: unknown) {
     super("worker", message, cause);

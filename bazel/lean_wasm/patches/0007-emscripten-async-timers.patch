@@ -88,7 +88,7 @@
  
  namespace lean {
  #ifndef LEAN_EMSCRIPTEN
-@@ -295,36 +305,473 @@
+@@ -295,36 +305,475 @@
  
  #else
  
@@ -233,8 +233,10 @@
 +
 +    {
 +        lock_guard<mutex> lock(timer->m_mutex);
++        // A queued reset may have advanced the generation without rearming.
++        // Only a later restart after cancel can own a newer timeout.
 +        if (timer->m_pending != nullptr &&
-+            timer->m_pending->m_generation == command->m_generation) {
++            timer->m_pending->m_generation <= command->m_generation) {
 +            pending = timer->m_pending;
 +            timer->m_pending = nullptr;
 +            emscripten_clear_timeout(pending->m_timeout_id);
@@ -386,9 +388,9 @@
 +                timer->m_state = EMSCRIPTEN_TIMER_FINISHED;
 +                promise = timer->m_promise;
 +                timer->m_promise = nullptr;
-+                pending = timer->m_pending;
-+                timer->m_pending = nullptr;
 +            }
++            pending = timer->m_pending;
++            timer->m_pending = nullptr;
 +        }
 +        if (pending != nullptr) {
 +            emscripten_clear_timeout(pending->m_timeout_id);

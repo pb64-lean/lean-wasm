@@ -12,6 +12,7 @@ export type HandleCleanup<Value> = (value: Value) => void | Promise<void>;
 
 interface HandleSlot {
   generation: number;
+  owner: ResourceScope | undefined;
   kind: OpaqueHandleKind | undefined;
   value: unknown | undefined;
   cleanup: HandleCleanup<unknown> | undefined;
@@ -59,11 +60,13 @@ export class OpaqueHandleTable implements ScopedResource {
     const slotIndex = this.#free.pop() ?? this.#slots.length;
     const slot = this.#slots[slotIndex] ?? {
       generation: 1,
+      owner: undefined,
       kind: undefined,
       value: undefined,
       cleanup: undefined,
       unregister: undefined,
     };
+    slot.owner = scope;
     slot.kind = kind;
     slot.value = value;
     slot.cleanup = cleanup as HandleCleanup<unknown> | undefined;
@@ -73,10 +76,13 @@ export class OpaqueHandleTable implements ScopedResource {
     return handle;
   }
 
-  get<Value>(handle: OpaqueHandle, expectedKind?: OpaqueHandleKind): Value {
+  get<Value>(handle: OpaqueHandle, expectedKind?: OpaqueHandleKind, scope?: ResourceScope): Value {
     const slot = this.#resolve(handle);
     if (expectedKind !== undefined && slot.kind !== expectedKind) {
       throw new HandleError("wrong-kind", `opaque handle is ${String(slot.kind)}, expected ${expectedKind}`);
+    }
+    if (scope !== undefined && (!slot.owner || !scope.isWithin(slot.owner))) {
+      throw new HandleError("invalid-handle", `${slot.kind} handle belongs to another resource scope`);
     }
     return slot.value as Value;
   }
@@ -94,6 +100,25 @@ export class OpaqueHandleTable implements ScopedResource {
   async release(handle: OpaqueHandle): Promise<void> {
     const slot = this.#resolve(handle);
     await this.#releaseSlot(handle.slot, slot);
+  }
+
+  /** Invalidate an undelivered handle on cancellation, joining any unfinished cleanup on scope disposal. */
+  releaseOnAbort(handle: OpaqueHandle, signal: AbortSignal): void {
+    const slot = this.#resolve(handle);
+    const scope = slot.owner!;
+    const discard = () => {
+      if (!scope.active) return;
+      const detach = scope.defer(() => release);
+      const release = this.release(handle);
+      void release.then(detach, () => undefined);
+    };
+    if (signal.aborted) return discard();
+    const unregister = slot.unregister!;
+    slot.unregister = () => {
+      signal.removeEventListener("abort", discard);
+      unregister();
+    };
+    signal.addEventListener("abort", discard, {once: true});
   }
 
   async dispose(): Promise<void> {
@@ -133,6 +158,7 @@ export class OpaqueHandleTable implements ScopedResource {
     const cleanup = slot.cleanup;
     slot.unregister?.();
     slot.value = undefined;
+    slot.owner = undefined;
     slot.kind = undefined;
     slot.cleanup = undefined;
     slot.unregister = undefined;

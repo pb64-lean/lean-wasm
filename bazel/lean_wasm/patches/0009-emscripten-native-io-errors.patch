@@ -23,7 +23,7 @@ diff --git a/src/runtime/uv/dns.cpp b/src/runtime/uv/dns.cpp
 diff --git a/src/runtime/uv/tcp.cpp b/src/runtime/uv/tcp.cpp
 --- a/src/runtime/uv/tcp.cpp
 +++ b/src/runtime/uv/tcp.cpp
-@@ -771,57 +771,40 @@
+@@ -830,63 +830,44 @@
  // TCP Socket Operations
  
  extern "C" LEAN_EXPORT lean_obj_res lean_uv_tcp_new() {
@@ -83,6 +83,13 @@ diff --git a/src/runtime/uv/tcp.cpp b/src/runtime/uv/tcp.cpp
 +    return io_result_mk_error("native TCP sockets are unavailable in the browser");
  }
  
+ extern "C" LEAN_EXPORT lean_obj_res lean_uv_tcp_close(b_obj_arg socket) {
+-    lean_always_assert(
+-        false && ("Please build a version of Lean4 with libuv to invoke this.")
+-    );
++    return io_result_mk_error("native TCP sockets are unavailable in the browser");
+ }
+
  extern "C" LEAN_EXPORT lean_obj_res lean_uv_tcp_shutdown(b_obj_arg socket) {
 -    lean_always_assert(
 -        false && ("Please build a version of Lean4 with libuv to invoke this.")
@@ -91,7 +98,7 @@ diff --git a/src/runtime/uv/tcp.cpp b/src/runtime/uv/tcp.cpp
  }
  
  
-@@ -829,27 +812,19 @@
+@@ -894,27 +875,19 @@
  // TCP Socket Utility Functions
  
  extern "C" LEAN_EXPORT lean_obj_res lean_uv_tcp_getpeername(b_obj_arg socket) {

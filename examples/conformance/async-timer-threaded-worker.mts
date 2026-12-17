@@ -3,6 +3,22 @@ import { loadLeanWasm } from "../../runtime/loader.mjs";
 const delay = (milliseconds: number): Promise<void> =>
   new Promise(resolve => setTimeout(resolve, milliseconds));
 
+// Emscripten captures clearTimeout when the module loads. Track actual
+// browser timeouts from that point, independently of Lean promise state.
+const schedule = globalThis.setTimeout;
+const clear = globalThis.clearTimeout;
+const armed = new Set<number>();
+let scheduled = 0;
+globalThis.setTimeout = new Proxy(schedule, {apply(target, receiver, args) {
+  const id = Reflect.apply(target, receiver, args);
+  if (args[1] === 60001) { armed.add(id); scheduled++; }
+  return id;
+}});
+globalThis.clearTimeout = new Proxy(clear, {apply(target, receiver, args) {
+  armed.delete(args[0]);
+  return Reflect.apply(target, receiver, args);
+}});
+
 const loaded = await loadLeanWasm(new URL("./async_timer_threaded_wasm.manifest.json", import.meta.url));
 try {
   const invoke = (input: string): string => loaded.runtime.invokeText(input);
@@ -27,6 +43,13 @@ try {
   const stopped = invoke("stop");
   await waitFor("cancellable-status", "cancelled");
 
+  for (const operation of ["reset-stop", "reset-cancel"]) {
+    if (invoke(operation) !== "queued") throw new Error(`${operation} was not queued`);
+    for (let attempt = 0; armed.size && attempt < 100; attempt++) await delay(1);
+    if (armed.size) throw new Error(`${operation} left the original browser timeout armed`);
+  }
+  if (scheduled !== 2) throw new Error(`expected two original timeouts, observed ${scheduled}`);
+
   const intervalStart = invoke("interval");
   await waitFor("interval-status", "completed:3");
   await delay(30);
@@ -49,4 +72,7 @@ try {
 } catch (error) {
   loaded.runtime.dispose();
   globalThis.postMessage({ error: String(error) });
+} finally {
+  globalThis.setTimeout = schedule;
+  globalThis.clearTimeout = clear;
 }

@@ -15,6 +15,7 @@ import { WorkerClient } from "./worker-client.mjs";
 import type { WorkerGlobalEndpoint } from "./worker-transport.mjs";
 import { createBrokeredWorkerConstructor } from "./worker-broker.mjs";
 import { browserWorkerTransport, workerGlobalTransport } from "./worker-transport.mjs";
+import { isUint8Array } from "./worker-protocol.mjs";
 
 export const DEVELOPMENT_PROTOCOL = "lean-wasm/development/1" as const;
 export { DEVELOPMENT_MODULE_PACK_SCHEMA } from "./module-artifacts.mjs";
@@ -220,7 +221,7 @@ async function boundedResponse(
 }
 
 async function decompressGzip(
-  compressed: Uint8Array,
+  compressed: Uint8Array<ArrayBuffer>,
   maximum: number,
   signal?: AbortSignal,
 ): Promise<Uint8Array<ArrayBuffer>> {
@@ -228,8 +229,7 @@ async function decompressGzip(
     throw new DevelopmentRuntimeError("pack", "gzip DecompressionStream is unavailable");
   }
   try {
-    const owned = Uint8Array.from(compressed);
-    const stream = new Blob([owned]).stream().pipeThrough(new DecompressionStream("gzip"));
+    const stream = new Blob([compressed]).stream().pipeThrough(new DecompressionStream("gzip"));
     return await boundedResponse(new Response(stream), maximum, "decompressed module pack", signal);
   } catch (cause) {
     if (cause instanceof DevelopmentRuntimeError || signal?.aborted) throw cause;
@@ -371,17 +371,18 @@ export async function decodeDevelopmentModulePack(
   compressed: Uint8Array,
   options: DevelopmentModulePackLoadOptions = {},
 ): Promise<DevelopmentModulePack> {
-  if (!(compressed instanceof Uint8Array)) throw new TypeError("module pack must be a Uint8Array");
+  if (!isUint8Array(compressed)) throw new TypeError("module pack must be a Uint8Array");
   const resolved = packLimits(options);
   const manifest = validateDevelopmentModulePackManifest(manifestValue, options);
   if (compressed.byteLength !== manifest.bytes || compressed.byteLength > resolved.maxCompressedBytes) {
     throw new DevelopmentRuntimeError("pack", `module pack has ${compressed.byteLength} bytes, expected ${manifest.bytes}`);
   }
-  const actual = await sha256HexAsync(compressed, options.signal);
+  const owned = new Uint8Array(compressed);
+  const actual = await sha256HexAsync(owned, options.signal);
   if (actual !== manifest.sha256) {
     throw new DevelopmentRuntimeError("pack", `module pack SHA-256 mismatch: expected ${manifest.sha256}, received ${actual}`);
   }
-  const raw = await decompressGzip(compressed, resolved.maxUncompressedBytes, options.signal);
+  const raw = await decompressGzip(owned, resolved.maxUncompressedBytes, options.signal);
   return createDevelopmentModulePack(manifest, parsePackFiles(raw, manifest, resolved));
 }
 
@@ -444,9 +445,10 @@ export function prepareDevelopmentModulePacks(
   options: { readonly libraryRoot?: string } = {},
 ): NonNullable<LoadOptions["prepareModule"]> {
   const root = validateLibraryRoot(options.libraryRoot ?? "/lean");
+  const snapshot = Object.freeze([...packs]);
   const paths = new Set<string>();
   let revision: string | undefined;
-  for (const pack of packs) {
+  for (const pack of snapshot) {
     if (!(pack instanceof DevelopmentModulePack)) throw new TypeError("module packs must be DevelopmentModulePack values");
     revision ??= pack.manifest.revision;
     if (pack.manifest.revision !== revision) throw new DevelopmentRuntimeError("pack", "module packs use different Lean revisions");
@@ -455,7 +457,7 @@ export function prepareDevelopmentModulePacks(
       paths.add(file.path);
     }
   }
-  return module => { for (const pack of packs) pack.mount(module, root || "/"); };
+  return module => { for (const pack of snapshot) pack.mount(module, root || "/"); };
 }
 
 export interface DevelopmentDiagnostic {

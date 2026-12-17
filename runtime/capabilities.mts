@@ -5,6 +5,7 @@ import { OpaqueHandleTable } from "./handles.mjs";
 import type { OpaqueHandle } from "./handles.mjs";
 import type { ResourceScope } from "./scope.mjs";
 import type { VirtualFileSystemCapability } from "./vfs.mjs";
+import { isUint8Array } from "./worker-protocol.mjs";
 
 export interface CapabilityContext {
   readonly signal?: AbortSignal;
@@ -379,8 +380,8 @@ async function prepareFetch(
   if (["CONNECT", "TRACE", "TRACK"].includes(method.toUpperCase())) {
     throw new CapabilityError("fetch", "invalid-input", `${normalizedMethod} is forbidden by browser Fetch`);
   }
-  const streamBody = input.body !== undefined && !(input.body instanceof Uint8Array);
-  const bufferedLength = input.body instanceof Uint8Array ? input.body.byteLength : 0;
+  const streamBody = input.body !== undefined && !isUint8Array(input.body);
+  const bufferedLength = isUint8Array(input.body) ? input.body.byteLength : 0;
   if ((normalizedMethod === "GET" || normalizedMethod === "HEAD") && (streamBody || bufferedLength !== 0)) {
     throw new CapabilityError("fetch", "invalid-input", `${normalizedMethod} requests cannot contain a body`);
   }
@@ -547,13 +548,13 @@ class BrowserFetchTransaction implements FetchTransaction {
     if (parentSignal?.aborted) abort();
     else parentSignal?.addEventListener("abort", abort, { once: true });
     this.#removeParentAbort = () => parentSignal?.removeEventListener("abort", abort);
-    const streaming = prepared.body !== undefined && !(prepared.body instanceof Uint8Array);
+    const streaming = prepared.body !== undefined && !isUint8Array(prepared.body);
     if (streaming && !streams) {
       this.#removeParentAbort();
       throw new CapabilityError("fetch", "unavailable", "streaming fetch request bodies are unavailable in this browser");
     }
     this.#upload = streaming ? new UploadSource() : undefined;
-    const body = this.#upload?.stream ?? (prepared.body instanceof Uint8Array && prepared.body.byteLength !== 0
+    const body = this.#upload?.stream ?? (isUint8Array(prepared.body) && prepared.body.byteLength !== 0
       ? Uint8Array.from(prepared.body).buffer
       : undefined);
     const init: RequestInit & { duplex?: "half" } = {
@@ -580,13 +581,13 @@ class BrowserFetchTransaction implements FetchTransaction {
   async write(chunk: Uint8Array, context: CapabilityContext = {}): Promise<void> {
     this.#assertActive();
     if (this.#upload === undefined) throw new CapabilityError("fetch", "invalid-input", "fetch request body is not streaming");
-    if (!(chunk instanceof Uint8Array)) throw new CapabilityError("fetch", "invalid-input", "fetch upload chunk must be bytes");
+    if (!isUint8Array(chunk)) throw new CapabilityError("fetch", "invalid-input", "fetch upload chunk must be bytes");
     if (this.#finished) throw new CapabilityError("fetch", "invalid-input", "fetch upload is finished");
     if (this.#writeBusy) throw new CapabilityError("fetch", "invalid-input", "a fetch upload write is already pending");
     this.#writeBusy = true;
     try {
       const next = this.#requestBytes + chunk.byteLength;
-      const expected = this.#prepared.body instanceof Uint8Array ? undefined : this.#prepared.body?.expectedBytes;
+      const expected = isUint8Array(this.#prepared.body) ? undefined : this.#prepared.body?.expectedBytes;
       if (next > this.#prepared.requestByteLimit || (expected !== undefined && next > expected)) {
         const error = new CapabilityError("fetch", "limit", `fetch request exceeds ${this.#prepared.requestByteLimit} bytes`);
         await this.dispose(error);
@@ -603,7 +604,7 @@ class BrowserFetchTransaction implements FetchTransaction {
     this.#assertActive();
     if (this.#writeBusy) throw new CapabilityError("fetch", "invalid-input", "cannot finish fetch upload while a write is pending");
     if (!this.#finished) {
-      const expected = this.#prepared.body instanceof Uint8Array ? undefined : this.#prepared.body?.expectedBytes;
+      const expected = isUint8Array(this.#prepared.body) ? undefined : this.#prepared.body?.expectedBytes;
       if (expected !== undefined && this.#requestBytes !== expected) {
         const error = new CapabilityError("fetch", "invalid-input", `fetch upload produced ${this.#requestBytes} bytes instead of ${expected}`);
         await this.dispose(error);
@@ -670,7 +671,7 @@ class BrowserFetchTransaction implements FetchTransaction {
         try { reader?.releaseLock(); } catch {}
         return null;
       }
-      if (!(result.value instanceof Uint8Array)) {
+      if (!isUint8Array(result.value)) {
         throw new CapabilityError("fetch", "failed", "fetch response stream returned a non-byte chunk");
       }
       if (result.value.byteLength > this.#prepared.responseByteLimit - this.#responseBytes) {
@@ -734,7 +735,7 @@ export function createFetchCapability(
   return Object.freeze({
     open,
     async request(input: FetchRequest, context: CapabilityContext = {}): Promise<FetchReply> {
-      if (input.body !== undefined && !(input.body instanceof Uint8Array)) {
+      if (input.body !== undefined && !isUint8Array(input.body)) {
         throw new CapabilityError("fetch", "invalid-input", "buffered Fetch cannot consume a streaming request body");
       }
       const transaction = await open(input, context);

@@ -69,9 +69,6 @@ export class ResourceScope implements ScopedResource {
     // Install the single disposal promise before abort dispatch. Abort listeners
     // run synchronously and are allowed to call dispose themselves.
     this.#disposal = Promise.resolve().then(() => this.#runCleanups());
-    this.#detachParent?.();
-    this.#detachParent = undefined;
-    this.#parent = undefined;
     this.#controller.abort(reason);
     return this.#disposal;
   }
@@ -86,6 +83,10 @@ export class ResourceScope implements ScopedResource {
         failures.push(error);
       }
     }
+    // The parent must still join a child whose cleanup started independently.
+    this.#detachParent?.();
+    this.#detachParent = undefined;
+    this.#parent = undefined;
     this.#state = "disposed";
     if (failures.length !== 0) throw new AggregateError(failures, "resource scope cleanup failed");
   }

@@ -9,6 +9,10 @@ import { parseStrictJson } from "./strict-json.mjs";
 
 export const APPLICATION_PROTOCOL_VERSION = 2 as const;
 export const DEFAULT_APPLICATION_JSON_LIMIT = 16 * 1024 * 1024;
+/** The dispatcher rejected the input before processing the command. */
+export const APPLICATION_INPUT_LIMIT = "input-limit";
+/** The error frame exceeded the output budget. The command may have consumed state. */
+export const APPLICATION_FRAME_LIMIT = "frame-limit";
 
 export class ApplicationProtocolError extends Error {
   readonly code: "malformed" | "remote";
@@ -439,6 +443,11 @@ export function encodeEventCommand<Encoded = string>(session: string, bindingId:
 export function encodeCompletionCommand<Encoded = string>(session: string, completion: HostCompletionWire,
     serialize: CommandEncoder<Encoded> = textCommand as CommandEncoder<Encoded>): Encoded {
   return encode("complete", session, {completion}, serialize);
+}
+export function encodeCompletionLimitCommand<Encoded = string>(session: string, requestId: string,
+    serialize: CommandEncoder<Encoded> = textCommand as CommandEncoder<Encoded>): Encoded {
+  parseUInt64(requestId, "requestId");
+  return encode("completeLimit", session, {requestId}, serialize);
 }
 export function encodeDisposeCommand<Encoded = string>(session: string,
     serialize: CommandEncoder<Encoded> = textCommand as CommandEncoder<Encoded>): Encoded {

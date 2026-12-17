@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { getEventListeners } from "node:events";
 import test from "node:test";
 import { ManifestError, WasmAbiError, WasmCallError } from "./errors.mjs";
 import { LeanWasmRuntime, loadLeanWasm, loadLeanWasmManifest } from "./loader.mjs";
@@ -385,4 +386,106 @@ test("the AOT loader fails closed for dynamic and development manifests", async 
     baseUrl: "https://example.test/fixture.manifest.json",
     importModule: async () => { throw new Error("must not import glue"); },
   }), /threaded applications must load in a cross-origin isolated browser worker/);
+});
+
+for (const failure of ["oversized glue", "HTTP error", "network failure"]) {
+  test(`${failure} cancels and unlocks a pending Wasm body`, async () => {
+    let cancelled = false;
+    const body = new ReadableStream<Uint8Array>({cancel() { cancelled = true; }});
+    await assert.rejects(loadLeanWasm(validManifest(), {
+      baseUrl: "https://example.test/fixture.manifest.json",
+      fetch: async input => {
+        if (String(input).endsWith(".wasm")) return new Response(body);
+        if (failure === "network failure") throw new Error("network failure");
+        return new Response(fixtureGlue, {status: failure === "HTTP error" ? 503 : 200});
+      },
+      maxGlueBytes: fixtureGlue.length - 1,
+    }), /Emscripten glue exceeds|HTTP 503|network failure/);
+    assert.equal(cancelled, true);
+    assert.equal(body.locked, false);
+  });
+}
+
+test("cancellation during glue import prevents factory invocation", async () => {
+  const controller = new AbortController();
+  const reason = new Error("stopped while importing");
+  let calls = 0;
+  await assert.rejects(loadLeanWasm(validManifest(), {
+    baseUrl: "https://example.test/fixture.manifest.json",
+    fetch: fetchFixture,
+    signal: controller.signal,
+    importModule: async () => {
+      controller.abort(reason);
+      return {default: () => { calls++; return emscriptenEchoFixture(); }};
+    },
+  }), error => error === reason);
+  assert.equal(calls, 0);
+});
+
+test("aborting a stalled glue import immediately revokes the threaded script URL", async t => {
+  for (const [name, value] of Object.entries({crossOriginIsolated: true, Worker: class {}})) {
+    const previous = Object.getOwnPropertyDescriptor(globalThis, name);
+    Object.defineProperty(globalThis, name, {configurable: true, value});
+    t.after(() => {
+      if (previous) Object.defineProperty(globalThis, name, previous);
+      else Reflect.deleteProperty(globalThis, name);
+    });
+  }
+  const create = t.mock.method(URL, "createObjectURL", () => "blob:thread-script");
+  const revoke = t.mock.method(URL, "revokeObjectURL", () => {});
+  const manifest = validManifest();
+  manifest.features.threads = true;
+  const controller = new AbortController();
+  const reason = new Error("import stalled");
+  let started!: () => void;
+  const importing = new Promise<void>(resolve => { started = resolve; });
+  const load = loadLeanWasm(manifest, {
+    baseUrl: "https://example.test/fixture.manifest.json",
+    fetch: fetchFixture,
+    signal: controller.signal,
+    importModule() { started(); return new Promise(() => {}); },
+  });
+  await importing;
+  assert.equal(create.mock.callCount(), 1);
+  controller.abort(reason);
+  await assert.rejects(Promise.race([load, new Promise(resolve => setImmediate(resolve))]), error => error === reason);
+  assert.deepEqual(revoke.mock.calls.map(call => call.arguments), [["blob:thread-script"]]);
+  assert.equal(getEventListeners(controller.signal, "abort").length, 0);
+});
+
+test("an abandoned importer can reject after cancellation without an unhandled rejection", async () => {
+  const controller = new AbortController();
+  const reason = new Error("cancel import");
+  let fail!: (error: Error) => void;
+  await assert.rejects(loadLeanWasm(validManifest(), {
+    baseUrl: "https://example.test/fixture.manifest.json",
+    fetch: fetchFixture,
+    signal: controller.signal,
+    importModule() {
+      controller.abort(reason);
+      return new Promise((_, reject) => { fail = reject; });
+    },
+  }), error => error === reason);
+  fail(new Error("late rejection"));
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(getEventListeners(controller.signal, "abort").length, 0);
+});
+
+test("cancellation during module preparation terminates threads before Lean initialization", async () => {
+  const controller = new AbortController();
+  const reason = new Error("stopped during preparation");
+  const module = await emscriptenEchoFixture();
+  const events: string[] = [];
+  await assert.rejects(loadLeanWasm(validManifest(), {
+    baseUrl: "https://example.test/fixture.manifest.json",
+    fetch: fetchFixture,
+    signal: controller.signal,
+    importModule: async () => ({default: () => ({
+      ...module,
+      _lean_wasm_initialize() { events.push("initialize"); return module._lean_wasm_initialize(); },
+      PThread: {terminateAllThreads() { events.push("terminate"); }},
+    })}),
+    prepareModule() { controller.abort(reason); },
+  }), error => error === reason);
+  assert.deepEqual(events, ["terminate"]);
 });
